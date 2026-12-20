@@ -1,4 +1,5 @@
 mod admin;
+mod auth;
 mod config;
 mod db;
 mod github;
@@ -18,7 +19,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use base64::Engine;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -26,6 +26,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+use crate::auth::ct_eq;
 use crate::config::{Config, Secrets};
 use crate::service::AppState;
 
@@ -40,7 +41,7 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("CLUSTER_CONFIG").ok())
         .unwrap_or_else(|| "/etc/ai-cluster/master.toml".into());
     let cfg = Config::load(&PathBuf::from(&path))?;
-    let secrets = Secrets::from_env()?;
+    let secrets = Secrets::from_env(&cfg)?;
 
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(20)
@@ -118,8 +119,7 @@ fn app(st: AppState, shutdown: CancellationToken) -> Router {
             st.clone(),
             require_worker_token,
         ));
-    let admin_routes =
-        admin::router().route_layer(middleware::from_fn_with_state(st.clone(), require_admin));
+    let admin_routes = admin::router(st.clone());
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -148,13 +148,6 @@ async fn reaper(st: AppState, shutdown: CancellationToken) {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
@@ -174,30 +167,5 @@ async fn require_worker_token(State(st): State<AppState>, req: Request, next: Ne
     match bearer(req.headers()) {
         Some(t) if ct_eq(t.as_bytes(), st.secrets.worker_token.as_bytes()) => next.run(req).await,
         _ => StatusCode::UNAUTHORIZED.into_response(),
-    }
-}
-
-/// HTTP basic auth; the user name is ignored.
-async fn require_admin(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    let ok = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|s| s.split_once(':').map(|(_, p)| p.to_string()))
-        .is_some_and(|p| ct_eq(p.as_bytes(), st.secrets.admin_password.as_bytes()));
-    if ok {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                "Basic realm=\"ai-cluster\", charset=\"UTF-8\"",
-            )],
-        )
-            .into_response()
     }
 }

@@ -4,21 +4,30 @@ use axum::{
     Json, Router,
     extract::State,
     http::StatusCode,
+    middleware,
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use serde_json::{Value, json};
 
+use crate::auth;
 use crate::db;
 use crate::service::AppState;
 
 const PAGE: &str = include_str!("../static/index.html");
 
-pub fn router() -> Router<AppState> {
-    Router::new()
+/// The admin page and its API (guarded), plus the login routes (public).
+pub fn router(st: AppState) -> Router<AppState> {
+    let guarded = Router::new()
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/overview", get(overview))
+        .route_layer(middleware::from_fn_with_state(st, auth::require_admin));
+    Router::new()
+        .route("/login", get(auth::login_page))
+        .route("/auth/telegram", get(auth::telegram_callback))
+        .route("/logout", post(auth::logout))
+        .merge(guarded)
 }
 
 async fn overview(State(st): State<AppState>) -> impl IntoResponse {
@@ -88,6 +97,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         .map(|(id, e)| json!({ "task_id": id, "at": e.at, "kind": e.kind, "message": e.message }))
         .collect();
     Ok(
-        json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now }),
+        json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
+               "telegram_login": auth::telegram_enabled(st) }),
     )
 }

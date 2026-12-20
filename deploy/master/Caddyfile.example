@@ -1,0 +1,26 @@
+# Add this block to the Caddyfile on the master; Caddy gets the certificate itself.
+# Public: /mcp (bearer token) and the admin (Telegram login).
+# The worker API stays on Tailscale: workers talk to the master directly, not through Caddy.
+cluster.example.com {
+	handle /api/worker/* {
+		respond 404
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			# wait_tasks holds a request for up to max_wait_sec (240 s by default).
+			transport http {
+				response_header_timeout 300s
+			}
+		}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+	log {
+		output file /var/log/caddy/ai-cluster.log
+	}
+}

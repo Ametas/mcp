@@ -19,6 +19,9 @@
   header { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
   header h1 { font-size: 18px; margin: 0; }
   header .upd { color: var(--muted); font-size: 12px; margin-left: auto; }
+  header button { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 1px solid var(--line);
+                  border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  header button:hover { color: var(--fg); }
   main { padding: 20px 24px; display: grid; gap: 20px; max-width: 1400px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -56,6 +59,7 @@
   <h1>AI Cluster</h1>
   <span class="muted" id="summary"></span>
   <span class="upd" id="upd"></span>
+  <form method="post" action="logout" id="logout" hidden><button type="submit">Выйти</button></form>
 </header>
 <main>
   <section>
@@ -97,6 +101,7 @@ const ago = iso => {
 const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
 
 function render(d) {
+  document.getElementById("logout").hidden = !d.telegram_login;
   const c = d.counts || {};
   document.getElementById("counts").innerHTML = STATUSES.map(([k, l]) =>
     `<div class="card stat"><div class="n s-${k}">${c[k] || 0}</div><div class="l">${l}</div></div>`).join("");
@@ -141,6 +146,7 @@ async function tick() {
   const upd = document.getElementById("upd");
   try {
     const r = await fetch("api/overview", {cache: "no-store"});
+    if (r.status === 401) { location.href = "login"; return; }
     if (!r.ok) throw new Error(r.status + " " + r.statusText);
     render(await r.json());
     upd.textContent = "обновлено " + new Date().toLocaleTimeString("ru-RU");

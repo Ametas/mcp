@@ -14,8 +14,16 @@ lease_sec = 90            # a running task without heartbeats for this long is r
 worker_offline_sec = 45
 max_wait_sec = 240        # upper bound for wait_tasks
 
-# Host names Claude Code uses to reach /mcp. Empty = any (the bearer token still applies).
-mcp_allowed_hosts = []
+# Host names Claude Code uses to reach /mcp (the Host header, as Caddy passes it through).
+# Empty = any; the bearer token applies either way.
+mcp_allowed_hosts = ["cluster.example.com", "ai-master"]   # public name + Tailscale name/IP
 
 delete_branch_on_merge = true
 # prompt_template = "/etc/ai-cluster/developer.md"
+
+# Telegram login for the web admin. Without this section the admin asks for
+# CLUSTER_ADMIN_PASSWORD (HTTP basic auth) instead.
+[telegram]
+bot_username = "my_cluster_bot"   # bot from @BotFather; /setdomain → cluster.example.com
+allowed_ids = [123456789]         # your Telegram user id (the login page shows it if it is missing)
+session_days = 7

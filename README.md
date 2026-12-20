@@ -54,7 +54,7 @@ queued ──▶ running ──▶ review ──merge_task──▶ merged
 
 ## Развёртывание
 
-Нужно 3 сервера в одной сети Tailscale. Наружу ничего не открывается.
+Нужно 3 сервера в одной сети Tailscale. Наружу открыты только `/mcp` (с токеном) и админка (вход через Telegram), обе через Caddy на мастере. Воркеры общаются с мастером внутри tailnet.
 
 ### Управляющий сервер
 
@@ -67,7 +67,7 @@ docker compose up -d --build
 
 `GITHUB_TOKEN` мастера: fine-grained token на репозитории агентов с правами **Pull requests: read/write** и **Contents: read/write** (нужно для merge и удаления веток).
 
-Админка доступна по `http://<master>:8080/`: логин любой, пароль `CLUSTER_ADMIN_PASSWORD`.
+Админка доступна по `https://cluster.example.com/` (вход через Telegram, см. ниже).
 
 ### Рабочие серверы (на каждом)
 
@@ -91,14 +91,40 @@ sudo systemctl enable --now cluster-worker
 
 Образ агента (`docker/agent`) должен содержать тулчейн твоего проекта, потому что `verify_cmd` выполняется в нём же.
 
+### Публикация через Caddy
+
+Наружу по HTTPS через Caddy на мастере выходят `/mcp` (с bearer-токеном) и админка (со входом через Telegram). API воркеров (`/api/worker/*`) Caddy не проксирует: воркеры ходят к мастеру напрямую через tailnet.
+
+1. Добавь в Caddyfile блок из [`deploy/master/Caddyfile.example`](deploy/master/Caddyfile.example), заменив `cluster.example.com` на свой поддомен, и выполни `caddy reload`. Compose уже публикует мастер на `127.0.0.1:8080` для Caddy.
+2. В `master.toml` впиши тот же поддомен в `mcp_allowed_hosts`.
+3. Проверка: `https://cluster.example.com/mcp` без токена должен вернуть `401`, `https://cluster.example.com/api/worker/claim` — `404`, а `https://cluster.example.com/` — перенаправить на `/login`.
+
+Если DNS домена проксирует Cloudflare (оранжевое облако), запрос там обрывается через 100 с: поставь `max_wait_sec = 90` или сделай запись DNS-only.
+
+### Вход в админку через Telegram
+
+1. В @BotFather создай бота (`/newbot`) и привяжи к нему домен: `/setdomain` → `cluster.example.com`.
+2. В `.env` впиши `TELEGRAM_BOT_TOKEN` и `CLUSTER_SESSION_SECRET` (`openssl rand -hex 32`).
+3. В `master.toml` заполни секцию `[telegram]`: `bot_username` и `allowed_ids`. Свой ID можно не искать: зайди на `/login`, и если тебя нет в списке, страница покажет твой Telegram ID.
+
+Мастер проверяет подпись Telegram (HMAC от токена бота) и возраст входа (не старше суток), затем ставит подписанную cookie `tg_session` (HttpOnly, Secure, SameSite=Lax) на `session_days`. ID сверяется со списком на каждом запросе: убрал ID из `allowed_ids` и перезапустил мастер — доступ закрыт. Если секции `[telegram]` нет, админка спрашивает пароль `CLUSTER_ADMIN_PASSWORD` (HTTP basic auth).
+
 ### Подключение Claude Code
 
+Локально:
+
 ```bash
-claude mcp add --transport http ai-cluster http://<master>:8080/mcp \
+claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
   --header "Authorization: Bearer <CLUSTER_MCP_TOKEN>"
 ```
 
-Так работает из локального Claude Code, если компьютер в tailnet. Облачные сессии Claude Code в tailnet не попадают: для них `/mcp` нужно опубликовать по HTTPS (например, Tailscale Funnel или reverse proxy). Токен проверяется в любом случае, а в `mcp_allowed_hosts` стоит указать публичное имя.
+Облачные сессии не видят `claude mcp add` с твоего компьютера. Для них сервер описывается в `.mcp.json` репозитория (без токена):
+
+```json
+{ "mcpServers": { "ai-cluster": { "type": "http", "url": "https://cluster.example.com/mcp" } } }
+```
+
+Токен сохраняется в настройках облачного окружения как *network secret* для хоста `cluster.example.com` (Bearer), и прокси окружения сам подставляет его в запросы. Хост нужно разрешить в сетевых настройках окружения. Новая сессия подхватит оба изменения.
 
 ## Безопасность
 
@@ -107,6 +133,7 @@ claude mcp add --transport http ai-cluster http://<master>:8080/mcp \
 - Всё, что агент мог подложить в `.git`, на хосте не исполняется: хуки отключены (`core.hooksPath=/dev/null`, `--no-verify`), `.git/config` восстанавливается из копии, сделанной до запуска агента, а символические ссылки в его файлах не разыменовываются.
 - Каталог `.cluster/` (промпт, HOME агента, отчёт) удаляется до коммита.
 - Мержит только мастер и только по `merge_task`. Авто-мержа нет.
+- Наружу через Caddy торчат только `/mcp` (bearer-токен) и админка (Telegram + подписанная cookie). API воркеров снаружи недоступен.
 - Ключ модели (`DEEPSEEK_API_KEY`) пока лежит в окружении контейнера. Следующий шаг — LLM-прокси на воркере (см. ниже).
 
 ## Локальная разработка

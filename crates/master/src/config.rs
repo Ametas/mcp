@@ -53,6 +53,26 @@ pub struct Config {
 
     /// Optional path to a prompt template replacing the built-in one.
     pub prompt_template: Option<String>,
+
+    /// Telegram login for the web admin. Without this section the admin uses
+    /// HTTP basic auth with `CLUSTER_ADMIN_PASSWORD`.
+    pub telegram: Option<TelegramConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    /// The login bot's username, without `@`. Its domain must be set in
+    /// @BotFather (`/setdomain`) to the admin's public domain.
+    pub bot_username: String,
+    /// Telegram user ids allowed into the admin.
+    pub allowed_ids: Vec<i64>,
+    #[serde(default = "default_session_days")]
+    pub session_days: i64,
+}
+
+fn default_session_days() -> i64 {
+    7
 }
 
 fn default_listen() -> String {
@@ -103,6 +123,11 @@ impl Config {
         {
             bail!("default_repo {d} is not in `repos`");
         }
+        if let Some(tg) = &cfg.telegram
+            && tg.allowed_ids.is_empty()
+        {
+            bail!("[telegram] allowed_ids is empty: nobody could log in");
+        }
         Ok(cfg)
     }
 
@@ -122,26 +147,48 @@ pub struct Secrets {
     pub mcp_token: String,
     /// Bearer token workers send to `/api/worker/*`.
     pub worker_token: String,
-    /// Password for the web admin (HTTP basic auth, any user name).
-    pub admin_password: String,
     /// Token used to open, comment on and merge PRs. Workers never see it.
     pub github_token: String,
+    pub admin: AdminAuth,
+}
+
+#[derive(Clone)]
+pub enum AdminAuth {
+    /// HTTP basic auth (any user name, this password).
+    Basic { password: String },
+    /// Telegram login; sessions are signed with `session_key`.
+    Telegram {
+        bot_token: String,
+        session_key: String,
+    },
+}
+
+fn need(name: &str, min_len: usize) -> Result<String> {
+    let v = std::env::var(name).with_context(|| format!("{name} is not set"))?;
+    let v = v.trim().to_string();
+    if v.len() < min_len {
+        bail!("{name} must be at least {min_len} characters");
+    }
+    Ok(v)
 }
 
 impl Secrets {
-    pub fn from_env() -> Result<Self> {
-        fn need(name: &str) -> Result<String> {
-            let v = std::env::var(name).with_context(|| format!("{name} is not set"))?;
-            if v.trim().len() < 16 && name != "GITHUB_TOKEN" {
-                bail!("{name} must be at least 16 characters");
+    pub fn from_env(cfg: &Config) -> Result<Self> {
+        let admin = if cfg.telegram.is_some() {
+            AdminAuth::Telegram {
+                bot_token: need("TELEGRAM_BOT_TOKEN", 20)?,
+                session_key: need("CLUSTER_SESSION_SECRET", 32)?,
             }
-            Ok(v.trim().to_string())
-        }
+        } else {
+            AdminAuth::Basic {
+                password: need("CLUSTER_ADMIN_PASSWORD", 16)?,
+            }
+        };
         Ok(Self {
-            mcp_token: need("CLUSTER_MCP_TOKEN")?,
-            worker_token: need("CLUSTER_WORKER_TOKEN")?,
-            admin_password: need("CLUSTER_ADMIN_PASSWORD")?,
-            github_token: need("GITHUB_TOKEN")?,
+            mcp_token: need("CLUSTER_MCP_TOKEN", 16)?,
+            worker_token: need("CLUSTER_WORKER_TOKEN", 16)?,
+            github_token: need("GITHUB_TOKEN", 1)?,
+            admin,
         })
     }
 }
