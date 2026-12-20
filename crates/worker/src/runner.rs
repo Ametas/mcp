@@ -78,6 +78,7 @@ impl Runner<'_> {
             duration_sec: 0,
             model: None,
             usage: None,
+            base_sync: None,
         };
         let res = self.run_inner(&ws, &mut report).await;
         report.duration_sec = started.elapsed().as_secs();
@@ -143,7 +144,7 @@ impl Runner<'_> {
             _ => (self.cfg.agent.image.clone(), None),
         };
         // The agent learns what is installed instead of guessing.
-        let prompt = match &tools {
+        let mut prompt = match &tools {
             Some(t) => format!(
                 "{}\n\n# Installed in this sandbox\n\n```\n{t}\n```\n",
                 a.prompt.trim_end()
@@ -195,6 +196,17 @@ impl Runner<'_> {
             .await?;
         git.run(&repo, &["config", "user.email", &self.cfg.git.author_email])
             .await?;
+        // A revision continues an existing branch: bring it up to date with
+        // the base branch first, or tell the agent to resolve the conflicts.
+        if a.branch_exists {
+            self.activity.lock().unwrap().set_phase("syncing");
+            let base_ref = format!("origin/{}", a.base_branch);
+            let sync = sync_base(&git, &repo, &base_ref).await?;
+            if let SyncResult::Conflicts { files } = &sync {
+                prompt = with_conflict_section(&prompt, &a.base_branch, files);
+            }
+            report.base_sync = Some(sync.report());
+        }
         let start_sha = git
             .run(&repo, &["rev-parse", "HEAD"])
             .await?
@@ -680,6 +692,87 @@ impl Git<'_> {
     }
 }
 
+enum SyncResult {
+    UpToDate,
+    Merged,
+    Conflicts { files: Vec<String> },
+}
+
+impl SyncResult {
+    fn report(&self) -> String {
+        match self {
+            Self::UpToDate => "up to date".to_string(),
+            Self::Merged => "merged".to_string(),
+            Self::Conflicts { files } => format!("conflicts: {}", files.join(", ")),
+        }
+    }
+}
+
+/// Merges `origin/<base>` into the task branch with the configured author.
+/// On conflicts the merge is aborted and the conflicting paths are returned;
+/// the working tree is clean either way.
+async fn sync_base(git: &Git<'_>, repo: &Path, base_ref: &str) -> Result<SyncResult> {
+    let old = git.run(repo, &["rev-parse", "HEAD"]).await?;
+    let old = old.trim();
+    let res = git
+        .run(
+            repo,
+            &[
+                "merge",
+                "--no-edit",
+                "-m",
+                &format!(
+                    "Merge {} into {}",
+                    base_ref,
+                    git.run(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                        .await?
+                        .trim(),
+                ),
+                base_ref,
+            ],
+        )
+        .await;
+    match res {
+        Ok(_) => {
+            let new = git.run(repo, &["rev-parse", "HEAD"]).await?;
+            if new.trim() == old {
+                Ok(SyncResult::UpToDate)
+            } else {
+                Ok(SyncResult::Merged)
+            }
+        }
+        Err(e) => {
+            let files = git
+                .run(repo, &["diff", "--name-only", "--diff-filter=U"])
+                .await
+                .unwrap_or_default();
+            let files: Vec<String> = files
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+            if files.is_empty() {
+                // Not a conflict (e.g. unrelated histories or a missing ref):
+                // abort just in case and fail the run.
+                let _ = git.run(repo, &["merge", "--abort"]).await;
+                return Err(e);
+            }
+            git.run(repo, &["merge", "--abort"]).await?;
+            Ok(SyncResult::Conflicts { files })
+        }
+    }
+}
+
+/// Adds the conflict instructions to the prompt (only used on conflicts).
+fn with_conflict_section(prompt: &str, base_branch: &str, files: &[String]) -> String {
+    format!(
+        "{}\n\n## The base branch moved\n\nThe base branch `{base_branch}` has new commits that conflict with this branch in: {}. Start by running `git merge origin/{base_branch}`, resolve the conflicts keeping the intent of both sides, commit the merge, then continue with the task.\n",
+        prompt.trim_end(),
+        files.join(", ")
+    )
+}
+
 /// Keeps the last `cap` bytes written.
 struct Tail {
     cap: usize,
@@ -842,5 +935,179 @@ mod tests {
     fn utf8_safe_cuts() {
         assert_eq!(truncate("привет", 3), "п");
         assert_eq!(tail("привет", 3), "т");
+    }
+
+    #[test]
+    fn conflict_section_only_when_requested() {
+        let files = vec!["a.rs".to_string(), "b.rs".to_string()];
+        let p = with_conflict_section("Do the task.\n", "main", &files);
+        assert!(p.starts_with("Do the task.\n\n## The base branch moved\n"));
+        assert!(p.contains("`main`"));
+        assert!(p.contains("a.rs, b.rs"));
+        assert!(p.contains("git merge origin/main"));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "init.defaultBranch=main"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    async fn test_cfg(root: &Path, remote: &Path) -> Config {
+        let remote_url = format!("file://{}", remote.display());
+        let text = format!(
+            r#"
+name = "test"
+master_url = "http://localhost"
+workspace_dir = "{}"
+[git]
+url = "{}"
+token_from_master = false
+author_name = "Cluster"
+author_email = "cluster@example.com"
+[agent]
+isolation = "none"
+default_model = "m"
+"#,
+            root.join("ws").display(),
+            remote_url.replace("{repo}", "r")
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    /// Bare remote with `main` and a task branch `task` diverging from it.
+    fn remote_with_branch(root: &Path) -> std::path::PathBuf {
+        let remote = root.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-q"]);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let url = remote.to_str().unwrap();
+        git(&work, &["init", "-q"]);
+        git(&work, &["remote", "add", "origin", url]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "base"]);
+        git(&work, &["push", "-q", "origin", "main"]);
+        git(&work, &["checkout", "-qb", "task"]);
+        std::fs::write(work.join("b.txt"), "task\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "task"]);
+        git(&work, &["push", "-q", "origin", "task"]);
+        remote
+    }
+
+    fn push_main_change(root: &Path, file: &str, content: &str) {
+        let clone = root.join("other");
+        let url = format!("file://{}", root.join("remote.git").display());
+        git(root, &["clone", "-q", &url, "other"]);
+        git(&clone, &["checkout", "-q", "main"]);
+        std::fs::write(clone.join(file), content).unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-qm", "main change"]);
+        git(&clone, &["push", "-q", "origin", "main"]);
+    }
+
+    /// Clones like the worker does, checks out the task branch and returns the repo dir.
+    async fn checkout_revision(cfg: &Config, remote: &Path, branch: &str) -> std::path::PathBuf {
+        let ws = cfg.workspace_dir.join("t");
+        std::fs::create_dir_all(&ws).unwrap();
+        let url = format!("file://{}", remote.display());
+        let dir = ws.join("repo");
+        let out = std::process::Command::new("git")
+            .current_dir(&ws)
+            .args([
+                "clone",
+                "-q",
+                "--no-tags",
+                "--filter=blob:none",
+                &url,
+                "repo",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        git(
+            &dir,
+            &["checkout", "-q", "-B", branch, &format!("origin/{branch}")],
+        );
+        git(&dir, &["config", "user.name", "Cluster"]);
+        git(&dir, &["config", "user.email", "cluster@example.com"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn sync_reports_up_to_date() {
+        let root = std::env::temp_dir().join(format!("cluster-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let remote = remote_with_branch(&root);
+        let cfg = test_cfg(&root, &remote).await;
+        let repo = checkout_revision(&cfg, &remote, "task").await;
+        let g = Git {
+            token: None,
+            cfg: &cfg,
+        };
+        let res = sync_base(&g, &repo, "origin/main").await.unwrap();
+        assert_eq!(res.report(), "up to date");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sync_merges_cleanly() {
+        let root = std::env::temp_dir().join(format!("cluster-sync-m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let remote = remote_with_branch(&root);
+        push_main_change(&root, "a.txt", "base2\n");
+        let cfg = test_cfg(&root, &remote).await;
+        let repo = checkout_revision(&cfg, &remote, "task").await;
+        let before = git(&repo, &["rev-parse", "HEAD"]);
+        let g = Git {
+            token: None,
+            cfg: &cfg,
+        };
+        let res = sync_base(&g, &repo, "origin/main").await.unwrap();
+        assert_eq!(res.report(), "merged");
+        let after = git(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(before, after);
+        let parents = git(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert_eq!(parents.split_whitespace().count(), 3);
+        assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sync_aborts_on_conflict() {
+        let root = std::env::temp_dir().join(format!("cluster-sync-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let remote = remote_with_branch(&root);
+        push_main_change(&root, "b.txt", "main\n");
+        let cfg = test_cfg(&root, &remote).await;
+        let repo = checkout_revision(&cfg, &remote, "task").await;
+        let g = Git {
+            token: None,
+            cfg: &cfg,
+        };
+        let res = sync_base(&g, &repo, "origin/main").await.unwrap();
+        assert_eq!(res.report(), "conflicts: b.txt");
+        assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
