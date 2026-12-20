@@ -652,4 +652,35 @@ mod tests {
         };
         assert!(bad.validate().is_err());
     }
+
+    /// The admin form posts the sandbox with its memory value; 2048 → 3072 must
+    /// survive deserialization and validation, and the sandbox's resources (sent
+    /// to the worker in the assignment) must carry 3072.
+    #[test]
+    fn sandbox_memory_survives_the_form() {
+        let form = r#"{
+            "name": "rust", "image": "ai-cluster-rust", "description": "",
+            "setup_script": "", "instructions": "",
+            "memory_mb": 3072, "cpus": 3,
+            "models": ["m"], "default_model": null, "enabled": true
+        }"#;
+        let input: SandboxInput = serde_json::from_str(form).unwrap();
+        assert_eq!(input.memory_mb, 3072);
+        let s = input.validate().unwrap();
+        assert_eq!(s.memory_mb, 3072);
+        let sb = Sandbox {
+            name: s.name.clone(),
+            image: s.image.clone(),
+            description: s.description.clone(),
+            models: s.models.clone(),
+            default_model: s.default_model.clone().unwrap_or_default(),
+            enabled: s.enabled,
+            setup_script: s.setup_script.clone(),
+            instructions: s.instructions.clone(),
+            memory_mb: s.memory_mb,
+            cpus: s.cpus,
+        };
+        assert_eq!(sb.resources().memory_mb, 3072);
+        assert_eq!(sb.resources().cpus, 3.0);
+    }
 }

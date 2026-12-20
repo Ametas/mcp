@@ -1,6 +1,7 @@
 mod agent_output;
 mod config;
 mod images;
+mod memory;
 mod runner;
 
 use std::collections::HashMap;
@@ -20,9 +21,15 @@ use tracing_subscriber::EnvFilter;
 
 use crate::agent_output::ActivityTracker;
 use crate::config::{Config, Secrets};
+use crate::memory::MemoryTracker;
 use crate::runner::Runner;
 
-type Running = (i32, CancellationToken, Arc<Mutex<ActivityTracker>>);
+type Running = (
+    i32,
+    CancellationToken,
+    Arc<Mutex<ActivityTracker>>,
+    Option<Arc<MemoryTracker>>,
+);
 
 struct Worker {
     cfg: Config,
@@ -145,17 +152,36 @@ impl Worker {
     }
 
     async fn heartbeat(&self) -> Result<()> {
-        let running: Vec<RunningTask> = self
+        // Sample the agent containers at most once per heartbeat (and only
+        // with Docker isolation: there is nothing to sample otherwise).
+        let tracked: Vec<(i64, i32, Option<Arc<MemoryTracker>>)> = self
             .running
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, (attempt, _, activity))| RunningTask {
-                task_id: *id,
-                attempt: *attempt,
-                activity: Some(activity.lock().unwrap().snapshot()),
-            })
+            .map(|(id, (attempt, _, _, memory))| (*id, *attempt, memory.clone()))
             .collect();
+        let mut running: Vec<RunningTask> = Vec::with_capacity(tracked.len());
+        for (id, attempt, memory) in tracked {
+            let sample = match &memory {
+                Some(m) => m.sample(&self.cfg.agent.docker).await,
+                None => Default::default(),
+            };
+            let mut activity = {
+                let running = self.running.lock().unwrap();
+                running
+                    .get(&id)
+                    .map(|(_, _, a, _)| a.lock().unwrap().snapshot())
+                    .unwrap_or_default()
+            };
+            activity.memory_used_mb = sample.current_mb;
+            activity.memory_peak_mb = sample.peak_mb;
+            running.push(RunningTask {
+                task_id: id,
+                attempt,
+                activity: Some(activity),
+            });
+        }
         let hb = Heartbeat {
             worker: self.cfg.name.clone(),
             instance: self.instance.clone(),
@@ -184,7 +210,7 @@ impl Worker {
         {
             let running = self.running.lock().unwrap();
             for id in &r.cancel {
-                if let Some((_, token, _)) = running.get(id) {
+                if let Some((_, token, _, _)) = running.get(id) {
                     tracing::warn!(task = id, "master says stop");
                     token.cancel();
                 }
@@ -313,10 +339,12 @@ async fn claim_loop(w: Arc<Worker>) {
 async fn execute(w: &Worker, a: Assignment) {
     let cancel = CancellationToken::new();
     let activity = Arc::new(Mutex::new(ActivityTracker::new()));
-    w.running
-        .lock()
-        .unwrap()
-        .insert(a.task_id, (a.attempt, cancel.clone(), activity.clone()));
+    let memory = (w.cfg.agent.isolation == config::Isolation::Docker)
+        .then(|| Arc::new(MemoryTracker::new()));
+    w.running.lock().unwrap().insert(
+        a.task_id,
+        (a.attempt, cancel.clone(), activity.clone(), memory.clone()),
+    );
     tracing::info!(task = a.task_id, attempt = a.attempt, iteration = a.iteration, title = %a.title, "task claimed");
     let runner = Runner {
         cfg: &w.cfg,
@@ -329,6 +357,7 @@ async fn execute(w: &Worker, a: Assignment) {
         shutdown: w.shutdown.clone(),
         usage: Default::default(),
         activity,
+        memory,
         images: &w.images,
     };
     let report = runner.run().await;

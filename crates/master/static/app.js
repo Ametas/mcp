@@ -282,10 +282,21 @@ function renderWorkers(d) {
     const slots = Array.from({ length: w.slots_total }, (_, i) =>
       `<div class="slot ${i < w.slots_busy ? "busy" : ""}"></div>`).join("");
     let mem = "";
-    if (w.memory_capacity_mb != null && w.memory_capacity_mb > 0) {
-      const pct = Math.min(100, Math.round(w.memory_used_mb / w.memory_capacity_mb * 100));
+    const cap = w.memory_capacity_mb;
+    if (cap != null && cap > 0) {
+      const reserved = w.memory_reserved_mb || 0;
+      const used = w.memory_used_mb;
+      const pct = Math.min(100, Math.round(reserved / cap * 100));
       const cls = pct >= 90 ? "full" : pct >= 70 ? "high" : "";
-      mem = `<div class="mem"><span>память агентов</span><div class="meter ${cls}"><i style="width:${pct}%"></i></div><span>${gb(w.memory_used_mb)} / ${gb(w.memory_capacity_mb)}</span></div>`;
+      const usedTxt = used != null ? `используется ${gb(used)} / зарезервировано ${gb(reserved)}` : `зарезервировано ${gb(reserved)} (потребление не измеряется)`;
+      mem = `<div class="mem" title="Общий бюджет воркера на всех агентов: RAM минус reserve_mb"><span>резерв ${gb(reserved)} / ${gb(cap)}</span><div class="meter ${cls}"><i style="width:${pct}%"></i></div></div>
+        <div class="mem-sub">${usedTxt}</div>`;
+      const sbx = (d.sandboxes || []).filter(s => s.enabled).map(s => {
+        const per = s.memory_mb;
+        const fits = per > 0 ? Math.min(Math.floor(cap / per), w.slots_total) : 0;
+        return `<span class="mem-sb" title="жёсткий лимит контейнера на задачу; влезает ${fits} из ${w.slots_total} слотов">${esc(s.name)}: ${gb(per)} на задачу${fits ? `, влезает ${fits}` : " (не помещается)"}</span>`;
+      }).join(" · ");
+      if (sbx) mem += `<div class="mem-sbs">${sbx}</div>`;
     }
     return `<div class="card worker">
       <div class="whead">
@@ -454,6 +465,12 @@ function renderTasks(d) {
       ? `<div class="cell-sub">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
       : `<div class="cell-sub">${esc(t.repo)}</div>`;
     let act = "";
+    if (t.status === "running" && t.memory_mb != null) {
+      const a = t.activity || {};
+      const used = a.memory_used_mb != null ? `используется ${gb(a.memory_used_mb)} / ` : "";
+      const peak = (a.memory_peak_mb ?? t.memory_peak_mb);
+      act = `<div class="act act-mem">${used}зарезервировано ${gb(t.memory_mb)}${peak != null ? ` · пик ${gb(peak)}` : ""}</div>`;
+    }
     if (state.showActivity && t.activity) {
       const a = t.activity;
       const stall = a.stalled ? `<span class="stall">⚠ ${esc(a.stalled)}</span>` : "";
@@ -463,7 +480,7 @@ function renderTasks(d) {
         ? `<span class="act-idle muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">${esc(secs(idle))} назад</span>` : "";
       const line = a.last_line ? `<span class="act-text">${esc(a.last_line)}</span>` : "";
       const parts = [a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "", step, idleEl, line, stall].filter(Boolean).join("");
-      act = parts ? `<div class="act">${parts}</div>` : "";
+      if (parts) act += `<div class="act">${parts}</div>`;
     }
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
@@ -551,6 +568,20 @@ async function loadDrawer(id, keepScroll) {
 $("drawer-close").addEventListener("click", () => closeDrawer());
 $("drawer-backdrop").addEventListener("click", () => closeDrawer());
 
+/* Used vs reserved memory for a task: current usage from the live activity,
+   peak from the activity or the report. */
+function memDetail(t) {
+  const a = t.activity || {};
+  const r = t.report || {};
+  const used = a.memory_used_mb;
+  const peak = a.memory_peak_mb ?? t.memory_peak_mb ?? r.memory_peak_mb;
+  const parts = [];
+  if (used != null) parts.push(`используется ${gb(used)}`);
+  parts.push(`зарезервировано ${gb(t.memory_mb)}`);
+  if (peak != null) parts.push(`пик ${gb(peak)}`);
+  return esc(parts.join(" · "));
+}
+
 function renderDrawer(t) {
   $("drawer-id").textContent = `#${t.id} · ${t.repo}`;
   $("drawer-title").textContent = t.title;
@@ -582,6 +613,7 @@ function renderDrawer(t) {
     ${kv("Песочница", t.sandbox ? esc(t.sandbox) : '<span class="muted">—</span>')}
     ${kv("Модель", t.model ? esc(t.model) : '<span class="muted">—</span>')}
     ${kv("Затраты", u.runs ? `${money(u.cost_usd, cur)} · ${tok(u.tokens)} ток. · прогонов ${u.runs}` : '<span class="muted">—</span>')}
+    ${t.memory_mb != null ? kv("Память", memDetail(t)) : ""}
     ${kv("Создана", `<span data-ago="${esc(t.created_at)}"></span>`)}
     ${kv("Обновлена", `<span data-ago="${esc(t.updated_at)}"></span>`)}
     ${t.started_at ? kv("Начата", esc(dateTime(t.started_at))) : ""}
@@ -608,6 +640,7 @@ function renderDrawer(t) {
     const v = r.verify;
     html += `<div class="d-block">
       <div class="d-bhead">Отчёт агента${r.worker ? ` · ${esc(r.worker)}` : ""}<span class="grow"></span>
+        ${r.memory_peak_mb != null ? `<span class="tag" title="пик памяти контейнера агента">пик ${gb(r.memory_peak_mb)}</span>` : ""}
         ${r.outcome ? `<span class="tag">${esc(r.outcome)}</span>` : ""}
         ${r.duration_sec != null ? `<span class="muted">${Math.round(r.duration_sec)} с</span>` : ""}</div>
       <div class="d-bbody">
@@ -681,7 +714,7 @@ function render(d) {
   const sections = {
     counts: [d.counts, d.tasks.length, state.taskFilter, cur],
     usage: [d.usage, cur],
-    workers: [d.workers],
+    workers: [d.workers, d.sandboxes],
     github: [d.github],
     keys: [d.keys, cur],
     sandboxes: [d.sandboxes, d.models, d.builds, cur, d.builds.some(b => b.state === "building") ? Math.floor(Date.now() / 1000) : 0],

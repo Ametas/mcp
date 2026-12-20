@@ -44,6 +44,12 @@ pub struct TaskRow {
     pub pinned_worker: Option<String>,
     /// Live progress while the task is running.
     pub activity: Option<Json<Activity>>,
+    /// Memory reserved for the task when it was claimed (the sandbox's
+    /// `memory_mb`, or the worker's default for tasks without a sandbox).
+    pub memory_mb: Option<i32>,
+    /// Peak memory the agent container used, in MB (from the report or the
+    /// running task's samples); `None` when not measured.
+    pub memory_peak_mb: Option<i64>,
 }
 
 impl TaskRow {
@@ -56,7 +62,7 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id, pinned_worker, activity";
+    sandbox, key_id, pinned_worker, activity, memory_mb, memory_peak_mb";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -68,8 +74,12 @@ pub struct WorkerRow {
     pub last_seen: DateTime<Utc>,
     /// `None`: an old worker that does not report memory.
     pub memory_capacity_mb: Option<i64>,
-    /// Memory held by this worker's running tasks.
-    pub memory_used_mb: i64,
+    /// Memory this worker's running tasks are actually using right now, in MB
+    /// (summed from the workers' container samples). `None` when no task on
+    /// this worker reported usage (isolation "none" or an old worker).
+    pub memory_used_mb: Option<i64>,
+    /// Memory reserved by this worker's running tasks (`SUM(tasks.memory_mb)`).
+    pub memory_reserved_mb: i64,
     /// Two live processes recently used this name.
     pub conflict: bool,
 }
@@ -250,6 +260,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
     let row: Option<TaskRow> = sqlx::query_as(&format!(
         "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, key_id = $4, memory_mb = $5, \
              started_at = now(), updated_at = now(), failure_reason = NULL, activity = NULL, \
+             memory_peak_mb = NULL, \
              lease_until = now() + make_interval(secs => $2) \
          WHERE id = $3 AND status = 'queued' \
          RETURNING {TASK_COLS}"
@@ -470,10 +481,14 @@ pub async fn heartbeat(
         .map(|r| r.activity.clone().map(Json))
         .collect();
     // Extend leases where the worker still owns the run, and store live
-    // progress when the worker reports it (old workers send none).
+    // progress when the worker reports it (old workers send none). The peak
+    // memory in the activity is kept on the task itself, so it survives the
+    // activity being cleared.
     sqlx::query(
         "UPDATE tasks t SET lease_until = now() + make_interval(secs => $2), \
-             activity = COALESCE(r.activity, t.activity) \
+             activity = COALESCE(r.activity, t.activity), \
+             memory_peak_mb = GREATEST(t.memory_peak_mb, \
+                 NULLIF(r.activity->>'memory_peak_mb', '')::bigint) \
          FROM unnest($3::bigint[], $4::int[], $5::jsonb[]) AS r(id, attempt, activity) \
          WHERE t.id = r.id AND t.attempt = r.attempt AND t.worker = $1 AND t.status = 'running'",
     )
@@ -545,7 +560,10 @@ pub async fn list_workers(db: &Db, offline_sec: i64) -> sqlx::Result<Vec<WorkerR
                 AND w.conflict_at > now() - make_interval(secs => $1)) AS conflict, \
             (SELECT count(*) FROM tasks t WHERE t.worker = w.name AND t.status = 'running')::int AS slots_busy, \
             (SELECT COALESCE(SUM(t.memory_mb), 0) FROM tasks t \
-               WHERE t.worker = w.name AND t.status = 'running')::bigint AS memory_used_mb \
+               WHERE t.worker = w.name AND t.status = 'running')::bigint AS memory_reserved_mb, \
+            (SELECT SUM(COALESCE((t.activity->>'memory_used_mb')::bigint, 0)) \
+               FROM tasks t WHERE t.worker = w.name AND t.status = 'running' \
+                  AND t.activity->>'memory_used_mb' IS NOT NULL)::bigint AS memory_used_mb \
          FROM workers w ORDER BY w.name",
     )
     .bind(offline_sec as f64)
@@ -632,6 +650,7 @@ pub async fn store_report(
         "UPDATE tasks SET status = $1, failure_reason = $2, report = $3, \
              diff = CASE WHEN $4::text IS NULL THEN diff ELSE $4 END, \
              head_sha = COALESCE($5, head_sha), lease_until = NULL, activity = NULL, updated_at = now(), \
+             memory_peak_mb = GREATEST(memory_peak_mb, $9), \
              finished_at = CASE WHEN $8 THEN now() ELSE NULL END \
          WHERE id = $6 AND attempt = $7 AND status = 'running'",
     )
@@ -643,6 +662,7 @@ pub async fn store_report(
     .bind(report.task_id)
     .bind(report.attempt)
     .bind(terminal)
+    .bind(report.memory_peak_mb.map(|v| v as i64))
     .execute(db)
     .await?;
     Ok(res.rows_affected() == 1)

@@ -206,6 +206,11 @@ section.sec { scroll-margin-top: 70px; min-width: 0; }
 .worker .slot { width: 18px; height: 7px; border-radius: 2px; background: var(--line-2); }
 .worker .slot.busy { background: var(--info); box-shadow: 0 0 8px rgba(10, 132, 255, .5); }
 .worker .mem { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); }
+.worker .mem > span { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.worker .mem-sub { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.worker .mem-sbs { font-size: 11.5px; color: var(--fg-2); line-height: 1.45; }
+.worker .mem-sb { white-space: nowrap; }
+.act.act-mem { color: var(--fg-2); }
 .meter { flex: 1; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .meter > i { display: block; height: 100%; background: var(--info); border-radius: 2px; transition: width .3s; }
 .meter.high > i { background: var(--warn); }

@@ -218,7 +218,7 @@
     <label class="wide">Инструкции для агента (попадут в промпт)<textarea name="instructions" rows="4"
       placeholder="Сборка: cargo build. Тесты: cargo test --workspace. Перед отчётом прогони cargo clippy."></textarea></label>
     <label class="wide">Готовый образ вместо скрипта (необязательно)<input name="image" placeholder="ghcr.io/me/agent-rust:1"></label>
-    <label>Память агента, МБ<input name="memory_mb" type="number" min="256" step="any" value="2048" required></label>
+    <label class="wide">Память агента, МБ — жёсткий лимит контейнера для задач этой песочницы; важнее `agent.memory_mb` воркера (он только для задач без песочницы)<input name="memory_mb" type="number" min="256" step="any" value="2048" required></label>
     <label>CPU агента, ядер<input name="cpus" type="number" min="0.1" step="any" value="2" required></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
     <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>

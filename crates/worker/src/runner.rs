@@ -24,6 +24,7 @@ use crate::RefusalTracker;
 use crate::agent_output::{self, ActivityTracker};
 use crate::config::{Config, Isolation, OutputFormat, Secrets};
 use crate::images::Images;
+use crate::memory::{MemoryTracker, container_oom_killed, oom_message};
 
 const LOG_TAIL_BYTES: usize = 48 * 1024;
 const SUMMARY_MAX_BYTES: usize = 8 * 1024;
@@ -53,10 +54,22 @@ pub struct Runner<'a> {
     pub usage: Arc<Mutex<Usage>>,
     /// Live progress of the run, sent by the worker's heartbeat.
     pub activity: Arc<Mutex<ActivityTracker>>,
+    /// Memory of the agent container (current/peak), sampled by the heartbeat;
+    /// `None` when isolation is "none" (there is nothing to sample).
+    pub memory: Option<Arc<MemoryTracker>>,
     pub images: &'a Images,
 }
 
 impl Runner<'_> {
+    /// The memory limit for this run: the master's sandbox limit (`resources`),
+    /// or the worker's `agent.memory_mb` for tasks without a sandbox.
+    fn effective_memory_mb(&self) -> u64 {
+        match self.a.resources {
+            Some(r) => r.memory_mb,
+            None => self.cfg.agent.memory_mb,
+        }
+    }
+
     /// Returns `None` when the worker is shutting down (no report is sent).
     pub async fn run(&self) -> Option<Report> {
         let started = Instant::now();
@@ -83,9 +96,13 @@ impl Runner<'_> {
             model: None,
             usage: None,
             base_sync: None,
+            memory_peak_mb: None,
         };
         let res = self.run_inner(&ws, &mut report).await;
         report.duration_sec = started.elapsed().as_secs();
+        if let Some(m) = &self.memory {
+            report.memory_peak_mb = m.peak_mb();
+        }
         let usage = self.usage.lock().unwrap().clone();
         report.usage = (!usage.is_empty()).then_some(usage);
         // Work that never reached the remote stays on disk, so it can be recovered.
@@ -259,6 +276,12 @@ impl Runner<'_> {
             })
             .collect();
         tracing::info!(task = a.task_id, attempt = a.attempt, %model, "agent started");
+        if let Some(m) = &self.memory {
+            m.set_container(Some(format!(
+                "ai-cluster-{}-t{}-a{}-agent",
+                self.cfg.name, a.task_id, a.attempt
+            )));
+        }
         let run = self
             .exec(
                 &repo,
@@ -268,7 +291,11 @@ impl Runner<'_> {
                 true,
                 &image,
             )
-            .await?;
+            .await;
+        if let Some(m) = &self.memory {
+            m.set_container(None);
+        }
+        let run = run?;
         report.agent_exit_code = run.exit_code;
         report.model = Some(model.clone());
         report.agent_log_tail = run.output;
@@ -330,9 +357,13 @@ impl Runner<'_> {
             report.outcome = Outcome::NoChanges;
             if run.exit_code != Some(0) {
                 report.outcome = Outcome::Error;
-                report.error = Some(match run.exit_code {
-                    Some(c) => format!("agent exited with code {c} and changed nothing"),
-                    None => "agent was killed by a signal and changed nothing".to_string(),
+                report.error = Some(if run.oom_killed {
+                    oom_message(self.effective_memory_mb())
+                } else {
+                    match run.exit_code {
+                        Some(c) => format!("agent exited with code {c} and changed nothing"),
+                        None => "agent was killed by a signal and changed nothing".to_string(),
+                    }
                 });
             }
             return Ok(());
@@ -529,38 +560,26 @@ impl Runner<'_> {
             Isolation::Docker => {
                 let meta = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(repo)?);
                 let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(repo)?);
+                let args = docker_run_args(
+                    ag,
+                    self.cfg,
+                    &self.a.repo,
+                    repo,
+                    &container,
+                    image,
+                    argv,
+                    llm,
+                    meta,
+                    gid,
+                    agent_events,
+                    memory_mb,
+                    cpus,
+                );
                 let mut c = Command::new(&ag.docker);
-                c.args(["run", "--rm", "--init", "--name", &container])
-                    .args(["--user", &format!("{meta}:{gid}")])
-                    .args(["--cpus", &cpus.to_string()])
-                    .args(["--cpu-shares", &ag.cpu_shares.to_string()])
-                    .args(["--memory", &format!("{memory_mb}m")])
-                    .args(["--oom-score-adj", &ag.oom_score_adj.to_string()])
-                    .args(["--pids-limit", "1024"])
-                    .args(["--security-opt", "no-new-privileges"])
-                    .args(["--cap-drop", "ALL"])
-                    .args(["--network", &ag.network])
-                    .args(["-v", &format!("{}:/workspace", repo.display())])
-                    .args(["-w", "/workspace", "-e", "HOME=/workspace/.cluster/home"])
-                    // OpenCode reads its working directory from $PWD.
-                    .args(["-e", "PWD=/workspace"]);
-                if agent_events {
-                    // OpenCode reads its config dir from $XDG_CONFIG_HOME: the image
-                    // pre-installs the plugin there, read-only, so a fresh HOME needs
-                    // no npm install (about a minute and 23 MB per run otherwise).
-                    c.args(["-e", "XDG_CONFIG_HOME=/opt/opencode-xdg"]);
-                }
-                for var in &ag.env {
-                    // `-e NAME` makes docker read the value from our environment.
-                    c.args(["-e", var]);
-                }
-                c.args(ag.cache_docker_args(&self.cfg.workspace_dir, &self.a.repo));
+                c.args(&args);
                 if let Some(llm) = llm {
-                    c.args(["-e", "OPENCODE_CONFIG=/workspace/.cluster/opencode.json"])
-                        .args(["-e", agent_output::KEY_ENV])
-                        .env(agent_output::KEY_ENV, &llm.api_key);
+                    c.env(agent_output::KEY_ENV, &llm.api_key);
                 }
-                c.arg(image).args(argv);
                 c
             }
             Isolation::None => {
@@ -636,6 +655,22 @@ impl Runner<'_> {
         for r in readers {
             let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
         }
+        // The container is not started with `--rm`, so it is still there to ask
+        // whether the kernel killed it for exceeding its memory limit (`OOMKilled`).
+        let oom_killed =
+            if ag.isolation == Isolation::Docker && status.and_then(|s| s.code()) != Some(0) {
+                container_oom_killed(&ag.docker, &container)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+        if ag.isolation == Isolation::Docker {
+            let _ = Command::new(&ag.docker)
+                .args(["rm", "-f", &container])
+                .output()
+                .await;
+        }
         if let Some(s) = stopped {
             return Err(StopErr(s).into());
         }
@@ -643,6 +678,7 @@ impl Runner<'_> {
         Ok(ExecResult {
             exit_code: status.and_then(|s| s.code()),
             timed_out,
+            oom_killed,
             output,
         })
     }
@@ -651,7 +687,76 @@ impl Runner<'_> {
 struct ExecResult {
     exit_code: Option<i32>,
     timed_out: bool,
+    oom_killed: bool,
     output: String,
+}
+
+/// Arguments for `docker run` of one agent/verify container, with the memory
+/// and CPU limit decided by the master (the sandbox) or the worker's fallback.
+#[allow(clippy::too_many_arguments)]
+fn docker_run_args(
+    ag: &crate::config::AgentConfig,
+    cfg: &Config,
+    repo_name: &str,
+    repo: &Path,
+    container: &str,
+    image: &str,
+    argv: &[String],
+    llm: Option<&cluster_protocol::LlmEndpoint>,
+    uid: u32,
+    gid: u32,
+    agent_events: bool,
+    memory_mb: u64,
+    cpus: f64,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "run".into(),
+        "--init".into(),
+        "--name".into(),
+        container.into(),
+    ];
+    a.extend(["--user".into(), format!("{uid}:{gid}")]);
+    a.extend(["--cpus".into(), cpus.to_string()]);
+    a.extend(["--cpu-shares".into(), ag.cpu_shares.to_string()]);
+    a.extend(["--memory".into(), format!("{memory_mb}m")]);
+    a.extend(["--oom-score-adj".into(), ag.oom_score_adj.to_string()]);
+    a.extend(["--pids-limit".into(), "1024".into()]);
+    a.extend(["--security-opt".into(), "no-new-privileges".into()]);
+    a.extend(["--cap-drop".into(), "ALL".into()]);
+    a.extend(["--network".into(), ag.network.clone()]);
+    a.extend(["-v".into(), format!("{}:/workspace", repo.display())]);
+    a.extend([
+        "-w".into(),
+        "/workspace".into(),
+        "-e".into(),
+        "HOME=/workspace/.cluster/home".into(),
+        // OpenCode reads its working directory from $PWD.
+        "-e".into(),
+        "PWD=/workspace".into(),
+    ]);
+    if agent_events {
+        // OpenCode reads its config dir from $XDG_CONFIG_HOME: the image
+        // pre-installs the plugin there, read-only, so a fresh HOME needs
+        // no npm install (about a minute and 23 MB per run otherwise).
+        a.extend(["-e".into(), "XDG_CONFIG_HOME=/opt/opencode-xdg".into()]);
+    }
+    for var in &ag.env {
+        // `-e NAME` makes docker read the value from our environment.
+        a.extend(["-e".into(), var.clone()]);
+    }
+    a.extend(ag.cache_docker_args(&cfg.workspace_dir, repo_name));
+    if let Some(llm) = llm {
+        a.extend([
+            "-e".into(),
+            "OPENCODE_CONFIG=/workspace/.cluster/opencode.json".into(),
+            "-e".into(),
+            agent_output::KEY_ENV.into(),
+        ]);
+        let _ = llm;
+    }
+    a.push(image.to_string());
+    a.extend(argv.iter().cloned());
+    a
 }
 
 /// The master refused a git token: the task was cancelled or moved elsewhere.
@@ -964,6 +1069,50 @@ mod tests {
         assert_eq!(f.len(), 2);
         assert_eq!((f[0].added, f[0].removed), (Some(3), Some(1)));
         assert_eq!(f[1].added, None);
+    }
+
+    #[test]
+    fn docker_run_uses_assignment_resources() {
+        // The master sends the sandbox's memory/CPU in `resources`; the container must
+        // get exactly that as --memory (matching tasks.memory_mb) and --cpus.
+        let cfg: Config = toml::from_str(
+            r#"
+name = "w1"
+master_url = "http://localhost"
+workspace_dir = "/work"
+[agent]
+default_model = "m"
+memory_mb = 2048
+cpus = 1.5
+"#,
+        )
+        .unwrap();
+        let ag = &cfg.agent;
+        let argv = vec!["echo".to_string(), "hi".to_string()];
+        let args = docker_run_args(
+            ag,
+            &cfg,
+            "owner/repo",
+            Path::new("/work/ws/repo"),
+            "ai-cluster-w1-t1-a1-agent",
+            "img",
+            &argv,
+            None,
+            1000,
+            1000,
+            true,
+            3072,
+            3.0,
+        );
+        let pos = |needle: &str| args.iter().position(|a| a == needle);
+        let mem = pos("--memory").unwrap();
+        assert_eq!(args[mem + 1], "3072m");
+        let cpus = pos("--cpus").unwrap();
+        assert_eq!(args[cpus + 1], "3");
+        assert_eq!(
+            args[pos("--name").unwrap() + 1],
+            "ai-cluster-w1-t1-a1-agent"
+        );
     }
 
     #[test]

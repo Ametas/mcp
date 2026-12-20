@@ -151,6 +151,14 @@ pub struct Activity {
     /// Last ~30 rendered lines, each cut to 300 chars.
     #[serde(default)]
     pub tail: Vec<String>,
+    /// Memory the task's agent container is using right now, in MB (sampled
+    /// by the worker). `None`: not sampled (isolation "none", no container yet,
+    /// or an old worker).
+    #[serde(default)]
+    pub memory_used_mb: Option<u64>,
+    /// Peak memory the task's agent container used during this run, in MB.
+    #[serde(default)]
+    pub memory_peak_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -329,6 +337,10 @@ pub struct Report {
     /// "conflicts: a.rs, b.rs". `None` for the first iteration.
     #[serde(default)]
     pub base_sync: Option<String>,
+    /// Peak memory the agent container used during the run, in MB (sampled
+    /// by the worker); `None` when not measured or with isolation "none".
+    #[serde(default)]
+    pub memory_peak_mb: Option<u64>,
 }
 
 /// Token usage and cost of one agent run (summed over its steps).
