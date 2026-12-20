@@ -13,6 +13,7 @@ use axum::{
     routing::{get, post, put},
 };
 use chrono::Utc;
+use cluster_protocol::TaskStatus;
 use serde_json::{Value, json};
 
 use crate::auth;
@@ -22,12 +23,23 @@ use crate::github_setup;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
 
 const PAGE: &str = include_str!("../static/index.html");
+const APP_CSS: &str = include_str!("../static/app.css");
+const APP_JS: &str = include_str!("../static/app.js");
 
 /// The admin page and its API (guarded), plus the login routes (public).
 pub fn router(st: AppState) -> Router<AppState> {
     let guarded = Router::new()
         .route("/", get(|| async { Html(PAGE) }))
+        .route(
+            "/assets/app.css",
+            get(|| async { asset(APP_CSS, "text/css") }),
+        )
+        .route(
+            "/assets/app.js",
+            get(|| async { asset(APP_JS, "text/javascript") }),
+        )
         .route("/api/overview", get(overview))
+        .route("/api/tasks/{id}", get(task_detail))
         .route("/github/connect", get(github_setup::connect))
         .route("/github/callback", get(github_setup::callback))
         .route("/github/setup", get(github_setup::setup))
@@ -40,6 +52,7 @@ pub fn router(st: AppState) -> Router<AppState> {
                     "/api/sandboxes/{name}",
                     put(update_sandbox).delete(delete_sandbox),
                 )
+                .route("/api/tasks/{id}/cancel", post(cancel_task))
                 .route_layer(middleware::from_fn(same_origin)),
         )
         .route_layer(middleware::from_fn_with_state(st, auth::require_admin));
@@ -48,6 +61,10 @@ pub fn router(st: AppState) -> Router<AppState> {
         .route("/auth/telegram", get(auth::telegram_callback))
         .route("/logout", post(auth::logout))
         .merge(guarded)
+}
+
+fn asset(body: &'static str, content_type: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 async fn overview(State(st): State<AppState>) -> impl IntoResponse {
@@ -157,6 +174,120 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
     )
 }
 
+/// Read-only task details for the admin drawer: the full report, changed
+/// files, verification output, review feedback, events and live activity.
+async fn task_detail(State(st): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
+    match build_task_detail(&st, id).await {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "задача не найдена").into_response(),
+        Err(e) => {
+            tracing::error!("task {id}: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+    }
+}
+
+async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Value>> {
+    let Some(t) = db::get_task(&st.db, id).await? else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    let running = t.status() == TaskStatus::Running;
+    let activity = t.activity.as_ref().filter(|_| running).map(|a| {
+        let a = &a.0;
+        json!({
+            "phase": a.phase,
+            "last_line": a.last_line,
+            "last_event_unix": a.last_event_unix,
+            "idle_sec": activity_idle_sec(a, now),
+            "steps": a.steps,
+            "tokens": a.tokens,
+            "tail": a.tail,
+            "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
+        })
+    });
+    let report = t.report.as_ref().map(|r| {
+        let r = &r.0;
+        json!({
+            "iteration": r.iteration,
+            "worker": r.worker,
+            "outcome": r.outcome,
+            "head_sha": r.head_sha,
+            "agent_summary": r.agent_summary,
+            "agent_exit_code": r.agent_exit_code,
+            "agent_log_tail": r.agent_log_tail,
+            "files": r.files,
+            "diff_truncated": r.diff_truncated,
+            "verify": r.verify,
+            "error": r.error,
+            "duration_sec": r.duration_sec,
+            "model": r.model,
+            "usage": r.usage,
+        })
+    });
+    let usage = db::task_usage(&st.db, id).await?;
+    let events: Vec<Value> = db::events(&st.db, id, 200)
+        .await?
+        .into_iter()
+        .map(|e| json!({ "at": e.at, "kind": e.kind, "message": e.message }))
+        .collect();
+    let feedback: Vec<Value> = db::feedback(&st.db, id)
+        .await?
+        .into_iter()
+        .map(|f| json!({ "iteration": f.iteration, "feedback": f.feedback, "created_at": f.created_at }))
+        .collect();
+    Ok(Some(json!({
+        "id": t.id,
+        "title": t.title,
+        "repo": t.repo,
+        "base_branch": t.base_branch,
+        "branch": t.branch,
+        "spec": t.spec,
+        "acceptance": t.acceptance.0,
+        "verify_cmd": t.verify_cmd,
+        "model": t.model,
+        "timeout_sec": t.timeout_sec,
+        "priority": t.priority,
+        "status": t.status,
+        "failure_reason": t.failure_reason,
+        "worker": t.worker,
+        "attempt": t.attempt,
+        "iteration": t.iteration,
+        "lease_until": t.lease_until,
+        "head_sha": t.head_sha,
+        "pr_number": t.pr_number,
+        "pr_url": t.pr_url,
+        "merge_sha": t.merge_sha,
+        "sandbox": t.sandbox,
+        "pinned_worker": t.pinned_worker,
+        "created_at": t.created_at,
+        "updated_at": t.updated_at,
+        "started_at": t.started_at,
+        "finished_at": t.finished_at,
+        "activity": activity,
+        "report": report,
+        "usage": { "cost_usd": usage.cost_usd(), "tokens": usage.tokens(), "runs": usage.runs },
+        "events": events,
+        "feedback": feedback,
+        "now": now,
+    })))
+}
+
+async fn cancel_task(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+    let reason = "отменено из админки";
+    match st.cancel(id, reason).await {
+        Ok(()) => {
+            st.queued.notify_waiters();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Changes come only from the admin page itself: the browser's `Origin` must
 /// match the host it talks to (stops cross-site requests riding on the cookie
 /// or on cached basic-auth credentials).
@@ -237,8 +368,29 @@ async fn delete_sandbox(State(st): State<AppState>, Path(name): Path<String>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::origin_matches;
+    use super::{APP_CSS, APP_JS, PAGE, origin_matches};
     use axum::http::{HeaderMap, HeaderValue, header};
+
+    /// The admin runs behind our own proxy and must not fetch anything external.
+    #[test]
+    fn static_assets_load_no_external_resources() {
+        for (name, body) in [
+            ("index.html", PAGE),
+            ("app.css", APP_CSS),
+            ("app.js", APP_JS),
+        ] {
+            // An http(s) URL may only come from API data at runtime (e.g. PR
+            // links), never as a literal in the markup, styles or script.
+            for line in body.lines() {
+                let line = line.trim();
+                let placeholder = line.contains("placeholder=");
+                assert!(
+                    placeholder || (!line.contains("http://") && !line.contains("https://")),
+                    "{name}: external URL in static asset: {line}"
+                );
+            }
+        }
+    }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut h = HeaderMap::new();

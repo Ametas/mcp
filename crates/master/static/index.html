@@ -2,146 +2,191 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
-<title>AI Cluster</title>
-<style>
-  /* AMOLED: pure black, separation by thin borders only. */
-  :root {
-    color-scheme: dark;
-    --bg: #000; --card: #000; --fg: #e8e8ea; --muted: #8b8b90; --line: #1f1f23; --hover: #0c0c0e;
-    --ok: #30d158; --warn: #ffd60a; --bad: #ff453a; --info: #0a84ff; --idle: #6e6e73;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
-  header { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
-  header h1 { font-size: 18px; margin: 0; }
-  header .upd { color: var(--muted); font-size: 12px; margin-left: auto; }
-  header button { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 1px solid var(--line);
-                  border-radius: 6px; padding: 3px 10px; cursor: pointer; }
-  header button:hover { color: var(--fg); border-color: var(--muted); }
-  main { padding: 20px 24px; display: grid; gap: 20px; max-width: 1400px; }
-  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
-  .row { display: flex; flex-wrap: wrap; gap: 12px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
-  .stat { min-width: 110px; }
-  #usage .stat { min-width: 200px; }
-  .stat .n { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .stat .l { color: var(--muted); font-size: 12px; }
-  .worker { min-width: 220px; }
-  .worker .name { font-weight: 600; }
-  .worker .meta { color: var(--muted); font-size: 12px; }
-  .slots { display: flex; gap: 4px; margin-top: 8px; }
-  .slot { width: 22px; height: 8px; border-radius: 2px; background: var(--line); }
-  .slot.busy { background: var(--info); }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-size: 12px; color: var(--muted); font-weight: 500; }
-  tr:last-child td { border-bottom: 0; }
-  tbody tr:hover td { background: var(--hover); }
-  td.num { font-variant-numeric: tabular-nums; color: var(--muted); }
-  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
-  .s-queued { color: var(--idle); } .s-running { color: var(--info); } .s-review { color: var(--warn); }
-  .s-merged { color: var(--ok); } .s-failed { color: var(--bad); } .s-cancelled { color: var(--idle); }
-  .muted { color: var(--muted); }
-  a { color: var(--info); text-decoration: none; } a:hover { text-decoration: underline; }
-  .events { font-size: 13px; }
-  .events div { padding: 3px 0; border-bottom: 1px dashed var(--line); }
-  .events div:last-child { border-bottom: 0; }
-  .err { color: var(--bad); }
-  .act { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
-  .act .stall { color: var(--warn); }
-  .gh form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-top: 10px; }
-  .gh label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
-  .gh input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 220px; }
-  .btn { font: inherit; display: inline-block; background: var(--info); color: #fff; border: 0; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
-  .btn:hover { text-decoration: none; filter: brightness(1.08); }
-  .gh .line { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-  .chip { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; font-size: 13px; }
-  .chip.def { border-color: var(--info); }
-  .chip.nokey { border-color: var(--bad); color: var(--bad); }
-  .head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
-  .head h2 { margin: 0; }
-  .ghost { font: inherit; font-size: 12px; color: var(--fg); background: none; border: 1px solid var(--line);
-           border-radius: 6px; padding: 3px 10px; cursor: pointer; }
-  .ghost:hover { border-color: var(--muted); }
-  .ghost.danger:hover { border-color: var(--bad); color: var(--bad); }
-  td .actions { display: flex; gap: 6px; justify-content: flex-end; }
-  .bar { display: flex; gap: 3px; margin-top: 4px; }
-  .bar i { width: 10px; height: 6px; border-radius: 2px; background: var(--line); }
-  .bar i.on { background: var(--info); }
-  dialog { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px;
-           width: min(560px, calc(100vw - 32px)); }
-  dialog::backdrop { background: rgba(0, 0, 0, .7); }
-  dialog h3 { margin: 0 0 14px; font-size: 16px; }
-  dialog form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  dialog label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-  dialog label.wide { grid-column: 1 / -1; }
-  dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--fg); font-size: 14px; }
-  dialog select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
-  dialog input, dialog textarea { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line);
-           border-radius: 6px; padding: 6px 8px; }
-  dialog textarea { min-height: 60px; resize: vertical; }
-  dialog textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  dialog { max-height: calc(100vh - 32px); overflow: auto; }
-  .build { font-size: 12px; white-space: nowrap; }
-  dialog .buttons { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
-  dialog .buttons .err { margin-right: auto; }
-  .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1.2fr); gap: 20px; }
-  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
-</style>
+<meta name="color-scheme" content="dark">
+<title>AI Cluster — админка</title>
+<link rel="stylesheet" href="assets/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http%3A//www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230a84ff%27/%3E%3Cpath d=%27M9 22 16 9l7 13%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%272.5%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
 </head>
 <body>
-<header>
-  <h1>AI Cluster</h1>
-  <span class="muted" id="summary"></span>
-  <span class="upd" id="upd"></span>
-  <form method="post" action="logout" id="logout" hidden><button type="submit">Выйти</button></form>
-</header>
-<main>
-  <section>
-    <h2>Задачи</h2>
-    <div class="row" id="counts"></div>
-  </section>
-  <section>
-    <h2>Затраты на агентов</h2>
-    <div class="row" id="usage"></div>
-  </section>
-  <section>
-    <h2>Воркеры</h2>
-    <div class="row" id="workers"></div>
-  </section>
-  <section>
-    <h2>GitHub</h2>
-    <div class="card gh" id="github"></div>
-  </section>
-  <section>
-    <div class="head"><h2>Ключи моделей</h2><button class="ghost" type="button" onclick="editKey()">+ ключ</button></div>
-    <div id="keys"></div>
-  </section>
-  <section>
-    <div class="head"><h2>Песочницы</h2><button class="ghost" type="button" onclick="editSandbox()">+ песочница</button></div>
-    <div id="sandboxes"></div>
-  </section>
-  <div class="cols">
-    <section>
-      <h2>Последние задачи</h2>
-      <table>
-        <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th>Воркер</th><th>Проверка</th><th>Затраты</th><th>PR</th><th>Обновлено</th></tr></thead>
-        <tbody id="tasks"></tbody>
-      </table>
-    </section>
-    <section>
-      <h2>События</h2>
-      <div class="card events" id="events"></div>
-    </section>
+<div class="shell">
+  <aside class="side" id="side">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M5 19 12 5l7 14"/><path d="M8.5 14h7"/></svg>
+      </span>
+      <div>
+        <div class="brand-name">AI Cluster</div>
+        <div class="brand-sub">панель управления</div>
+      </div>
+    </div>
+    <nav class="nav" aria-label="Разделы">
+      <div class="nav-label">Обзор</div>
+      <a href="#tasks" data-nav="tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Задачи<span class="count" id="nav-tasks"></span></a>
+      <a href="#workers" data-nav="workers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>Воркеры<span class="count" id="nav-workers"></span></a>
+      <a href="#events" data-nav="events"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>События</a>
+      <div class="nav-label" style="margin-top:10px">Настройка</div>
+      <a href="#github" data-nav="github"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 19c-4 1.5-4-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg>GitHub</a>
+      <a href="#keys" data-nav="keys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>Ключи моделей<span class="count" id="nav-keys"></span></a>
+      <a href="#sandboxes" data-nav="sandboxes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8 12 3 3 8l9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg>Песочницы<span class="count" id="nav-sandboxes"></span></a>
+    </nav>
+    <div class="side-foot">
+      <div class="pulse" id="pulse"><span class="dot" id="pulse-dot" style="background:var(--idle)"></span><span id="pulse-text">загрузка…</span></div>
+      <form method="post" action="logout" id="logout" hidden><button class="btn-ghost" type="submit">Выйти</button></form>
+    </div>
+  </aside>
+  <div class="side-backdrop" id="side-backdrop"></div>
+
+  <div class="main">
+    <header class="top">
+      <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="Меню">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <h1>Обзор кластера</h1>
+      <span class="summary" id="summary"></span>
+      <span class="spacer"></span>
+      <span class="upd" id="upd"></span>
+      <button class="icon-btn" id="refresh-btn" type="button" title="Обновить сейчас (r)" aria-label="Обновить">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
+      </button>
+    </header>
+
+    <main class="content">
+      <section class="sec" id="tasks">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="tasks" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="tasks">Задачи</h2>
+          <span class="hint" id="counts-hint"></span>
+        </div>
+        <div class="sec-body">
+          <div class="stat-grid" id="counts"></div>
+        </div>
+      </section>
+
+      <section class="sec" id="usage-sec">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="usage-sec" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="usage-sec">Затраты на агентов</h2>
+        </div>
+        <div class="sec-body">
+          <div class="stat-grid usage" id="usage"></div>
+        </div>
+      </section>
+
+      <section class="sec" id="workers">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="workers" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="workers">Воркеры</h2>
+          <span class="hint" id="workers-hint"></span>
+        </div>
+        <div class="sec-body">
+          <div class="worker-grid" id="worker-list"></div>
+        </div>
+      </section>
+
+      <section class="sec" id="github">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="github" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="github">GitHub</h2>
+        </div>
+        <div class="sec-body">
+          <div class="card gh" id="github-box"></div>
+        </div>
+      </section>
+
+      <section class="sec" id="keys">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="keys" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="keys">Ключи моделей</h2>
+          <span class="hint" id="keys-hint"></span>
+          <span class="grow"></span>
+          <button class="btn-ghost sm" type="button" id="add-key-btn">+ ключ</button>
+        </div>
+        <div class="sec-body">
+          <div id="keys-box"></div>
+        </div>
+      </section>
+
+      <section class="sec" id="sandboxes">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="sandboxes" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="sandboxes">Песочницы</h2>
+          <span class="hint" id="sandboxes-hint"></span>
+          <span class="grow"></span>
+          <button class="btn-ghost sm" type="button" id="add-sb-btn">+ песочница</button>
+        </div>
+        <div class="sec-body">
+          <div id="sandboxes-box"></div>
+        </div>
+      </section>
+
+      <div class="cols">
+        <section class="sec" id="recent">
+          <div class="sec-head">
+            <button class="collapse-btn" type="button" data-collapse="recent" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+            <h2 data-collapse="recent">Последние задачи</h2>
+            <span class="hint" id="recent-hint"></span>
+            <span class="grow"></span>
+            <span class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px"><span class="live-dot" id="live-dot"></span><span id="live-text">онлайн</span></span>
+          </div>
+          <div class="sec-body">
+            <div class="toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input type="search" id="task-search" placeholder="Поиск по задачам: номер, название, репо, воркер… (/)" autocomplete="off">
+              </div>
+              <div class="filters" id="task-filters"></div>
+              <span class="grow"></span>
+              <button class="btn-ghost sm" id="toggle-activity" type="button" title="Показывать живую активность">Живая активность</button>
+            </div>
+            <div class="table-wrap">
+              <div class="table-scroll">
+                <table>
+                  <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th class="hide-sm">Воркер</th><th class="hide-sm">Проверка</th><th>Затраты</th><th class="hide-sm">PR</th><th>Обновлено</th></tr></thead>
+                  <tbody id="tasks-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="events">
+          <div class="sec-head">
+            <button class="collapse-btn" type="button" data-collapse="events" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+            <h2 data-collapse="events">События</h2>
+            <span class="grow"></span>
+            <button class="btn-ghost sm" id="events-clear" type="button" hidden>Показать все</button>
+          </div>
+          <div class="sec-body">
+            <div class="card feed" id="events-box"></div>
+          </div>
+        </section>
+      </div>
+    </main>
   </div>
-</main>
+</div>
+
+<!-- Task details drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop"></div>
+<aside class="drawer" id="drawer" aria-hidden="true" aria-label="Детали задачи">
+  <div class="drawer-head">
+    <div class="t">
+      <div class="tid" id="drawer-id"></div>
+      <h3 id="drawer-title"></h3>
+      <div id="drawer-badges" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center"></div>
+    </div>
+    <button class="icon-btn" id="drawer-close" type="button" aria-label="Закрыть (Esc)" title="Закрыть (Esc)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<!-- Key dialog -->
 <dialog id="keyDialog">
-  <h3 id="keyTitle">Ключ</h3>
-  <form id="keyForm">
+  <div class="dlg-head"><h3 id="keyTitle">Ключ</h3><button class="icon-btn" type="button" onclick="keyDialog.close()" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+  <form id="keyForm" autocomplete="off">
     <label>Имя<input name="name" required placeholder="ahub-1"></label>
     <label>Одновременных запросов<input name="max_concurrent" type="number" min="1" max="64" value="4" required></label>
     <label class="wide">Base URL<input name="base_url" required placeholder="https://aethel-store.com/v1"></label>
@@ -150,7 +195,7 @@
       <option value="anthropic">Anthropic messages (/v1/messages) — Base URL как для Claude Code, без /v1</option>
       <option value="openai-responses">OpenAI responses (…/v1/responses)</option>
     </select></label>
-    <label class="wide">Ключ<input name="api_key" type="password" autocomplete="off" placeholder="sk-…"></label>
+    <label class="wide">Ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="sk-…"></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required placeholder="deepseek-v4.1-flash-1214-uncensored"></textarea></label>
     <label><span>Цена входа за 1M, <span class="cur"></span></span><input name="price_input" type="number" step="any" min="0" value="0"></label>
     <label><span>Цена выхода за 1M, <span class="cur"></span></span><input name="price_output" type="number" step="any" min="0" value="0"></label>
@@ -158,12 +203,14 @@
     <label>Макс. ответ, токенов<input name="output_limit" type="number" min="1" placeholder="65536"></label>
     <label class="check wide"><input name="enabled" type="checkbox" checked> Включён</label>
     <div class="buttons"><span class="err" id="keyErr"></span>
-      <button class="ghost" type="button" onclick="keyDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+      <button class="btn-ghost" type="button" onclick="keyDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
   </form>
 </dialog>
+
+<!-- Sandbox dialog -->
 <dialog id="sbDialog">
-  <h3 id="sbTitle">Песочница</h3>
-  <form id="sbForm">
+  <div class="dlg-head"><h3 id="sbTitle">Песочница</h3><button class="icon-btn" type="button" onclick="sbDialog.close()" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+  <form id="sbForm" autocomplete="off">
     <label>Имя<input name="name" required placeholder="rust"></label>
     <label>Описание<input name="description" placeholder="Rust, cargo, clippy"></label>
     <label class="wide">Скрипт установки (bash, от root; образ собирается на воркерах сам)<textarea name="setup_script" class="code" rows="6"
@@ -177,269 +224,11 @@
     <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>
     <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
     <div class="buttons"><span class="err" id="sbErr"></span>
-      <button class="ghost" type="button" onclick="sbDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+      <button class="btn-ghost" type="button" onclick="sbDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
   </form>
 </dialog>
-<script>
-const STATUSES = [
-  ["queued", "в очереди"], ["running", "в работе"], ["review", "на ревью"],
-  ["merged", "смержено"], ["failed", "ошибка"], ["cancelled", "отменено"],
-];
-const LABEL = Object.fromEntries(STATUSES);
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const ago = iso => secs(Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000)));
-const secs = s => {
-  if (s < 60) return s + " с";
-  if (s < 3600) return Math.round(s / 60) + " мин";
-  if (s < 86400) return Math.round(s / 3600) + " ч";
-  return Math.round(s / 86400) + " д";
-};
-const gb = mb => (mb / 1024).toFixed(mb % 1024 ? 1 : 0) + " ГБ";
-const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k"
-  : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
-const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
 
-let state = { keys: [], sandboxes: [], currency: "$" };
-const money = (v, cur) => {
-  const n = v !== 0 && Math.abs(v) < 0.01 ? v.toFixed(4) : v.toFixed(2);
-  return cur === "$" ? "$" + n : n + " " + cur;
-};
-const listOf = text => text.split(/[,\n]/).map(x => x.trim()).filter(Boolean);
-const numOrNull = v => v === "" ? null : Number(v);
-
-let lastCatalog = "";
-function renderCatalog(d) {
-  const key = JSON.stringify([d.keys, d.sandboxes, d.models, d.currency, d.builds]);
-  if (key === lastCatalog) return;
-  lastCatalog = key;
-  state = { keys: d.keys, sandboxes: d.sandboxes, currency: d.currency };
-  const cur = d.currency;
-  document.querySelectorAll(".cur").forEach(e => e.textContent = cur);
-
-  document.getElementById("keys").innerHTML = d.keys.length ? `<table>
-    <thead><tr><th>Ключ</th><th>Модели</th><th>Занято</th><th>Цена за 1M</th><th>Потрачено</th><th></th></tr></thead>
-    <tbody>${d.keys.map(k => `<tr>
-      <td><b>${esc(k.name)}</b>${k.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
-        <div class="muted">${esc(k.base_url)} · ${esc(k.api_format)} · ${esc(k.api_key_masked)}</div></td>
-      <td>${k.models.map(m => `<div>${esc(m)}</div>`).join("")}</td>
-      <td>${k.busy}/${k.max_concurrent}<div class="bar">${Array.from({length: Math.min(k.max_concurrent, 16)}, (_, i) =>
-        `<i class="${i < k.busy ? "on" : ""}"></i>`).join("")}</div></td>
-      <td>${k.price_input || k.price_output ? `${money(k.price_input, cur)} / ${money(k.price_output, cur)}` : '<span class="muted">—</span>'}</td>
-      <td>${tok(k.tokens_used)} ток.<div class="muted">${money(k.cost_used, cur)}</div></td>
-      <td><div class="actions"><button class="ghost" onclick="editKey(${k.id})">Изменить</button>
-        <button class="ghost danger" onclick="removeKey(${k.id}, '${esc(k.name)}')">Удалить</button></div></td>
-    </tr>`).join("")}</tbody></table>`
-    : `<div class="card muted">Ключей нет. Без них задачи идут на агента из конфига воркера.</div>`;
-
-  document.getElementById("sandboxes").innerHTML = d.sandboxes.length ? `<table>
-    <thead><tr><th>Песочница</th><th>Образ</th><th>Модели</th><th>Сборка</th><th></th></tr></thead>
-    <tbody>${d.sandboxes.map(s => `<tr>
-      <td><b>${esc(s.name)}</b>${s.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
-        ${s.description ? `<div class="muted">${esc(s.description)}</div>` : ""}</td>
-      <td>${s.image ? `<code>${esc(s.image)}</code>` : `<span class="muted">из скрипта${s.setup_script ? "" : " (базовый)"}</span>`}
-        <div class="muted">${gb(s.memory_mb)} · ${s.cpus} CPU</div></td>
-      <td><div class="chips" style="margin:0">${s.models.map(m => {
-        const c = d.models[m] || {keys: 0, slots: 0, busy: 0, queued: 0};
-        const cls = c.keys === 0 ? "nokey" : m === s.default_model ? "def" : "";
-        const info = c.keys === 0 ? "нет ключа" : `${c.busy}/${c.slots}${c.queued ? " · ждут " + c.queued : ""}`;
-        return `<span class="chip ${cls}" title="${m === s.default_model ? "по умолчанию" : ""}">${esc(m)} · ${info}</span>`;
-      }).join("")}</div></td>
-      <td>${buildCell(d.builds.filter(b => b.sandbox === s.name))}</td>
-      <td><div class="actions"><button class="ghost" onclick="editSandbox('${esc(s.name)}')">Изменить</button>
-        <button class="ghost danger" onclick="removeSandbox('${esc(s.name)}')">Удалить</button></div></td>
-    </tr>`).join("")}</tbody></table>`
-    : `<div class="card muted">Песочниц нет. Добавь хотя бы одну: образ агента и модели, которые в нём доступны.</div>`;
-}
-
-function buildCell(bs) {
-  if (!bs.length) return '<span class="muted">—</span>';
-  return bs.map(b => {
-    const [cls, mark] = b.state === "ready" ? ["s-merged", "✓"] : b.state === "building" ? ["s-running", "⏳"] : ["s-failed", "✗"];
-    const title = b.state === "failed" ? (b.error || "") : (b.tools || "");
-    return `<div class="build ${cls}" title="${esc(title)}">${mark} ${esc(b.worker)}</div>`;
-  }).join("");
-}
-
-async function send(method, url, body, errEl) {
-  errEl.textContent = "";
-  const r = await fetch(url, { method, headers: {"Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined });
-  if (r.ok) { lastCatalog = ""; tick(); return true; }
-  let msg = r.status + " " + r.statusText;
-  try { msg = (await r.json()).error || msg; } catch (_) {}
-  if (errEl) errEl.textContent = msg; else alert(msg);
-  return false;
-}
-
-let editingKey = null;
-function editKey(id) {
-  const k = state.keys.find(x => x.id === id);
-  editingKey = k ? k.id : null;
-  const f = document.getElementById("keyForm");
-  f.reset();
-  document.getElementById("keyErr").textContent = "";
-  document.getElementById("keyTitle").textContent = k ? "Ключ " + k.name : "Новый ключ";
-  f.api_key.placeholder = k ? "пусто: оставить " + k.api_key_masked : "sk-…";
-  if (k) {
-    f.name.value = k.name; f.base_url.value = k.base_url; f.api_format.value = k.api_format; f.models.value = k.models.join("\n");
-    f.max_concurrent.value = k.max_concurrent; f.price_input.value = k.price_input; f.price_output.value = k.price_output;
-    f.context_limit.value = k.context_limit ?? ""; f.output_limit.value = k.output_limit ?? ""; f.enabled.checked = k.enabled;
-  }
-  keyDialog.showModal();
-}
-document.getElementById("keyForm").addEventListener("submit", async e => {
-  e.preventDefault();
-  const f = e.target;
-  const body = {
-    name: f.name.value, base_url: f.base_url.value, api_format: f.api_format.value, api_key: f.api_key.value, models: listOf(f.models.value),
-    max_concurrent: Number(f.max_concurrent.value), price_input: Number(f.price_input.value || 0),
-    price_output: Number(f.price_output.value || 0), context_limit: numOrNull(f.context_limit.value),
-    output_limit: numOrNull(f.output_limit.value), enabled: f.enabled.checked,
-  };
-  const ok = editingKey === null ? await send("POST", "api/keys", body, keyErr)
-                                 : await send("PUT", "api/keys/" + editingKey, body, keyErr);
-  if (ok) keyDialog.close();
-});
-async function removeKey(id, name) {
-  if (confirm(`Удалить ключ ${name}?`)) await send("DELETE", "api/keys/" + id, null, null);
-}
-
-let editingSandbox = null;
-function editSandbox(name) {
-  const s = state.sandboxes.find(x => x.name === name);
-  editingSandbox = s ? s.name : null;
-  const f = document.getElementById("sbForm");
-  f.reset();
-  document.getElementById("sbErr").textContent = "";
-  document.getElementById("sbTitle").textContent = s ? "Песочница " + s.name : "Новая песочница";
-  if (s) {
-    f.name.value = s.name; f.image.value = s.image; f.description.value = s.description;
-    f.setup_script.value = s.setup_script; f.instructions.value = s.instructions;
-    f.memory_mb.value = s.memory_mb; f.cpus.value = s.cpus;
-    f.models.value = s.models.join("\n"); f.default_model.value = s.default_model; f.enabled.checked = s.enabled;
-  }
-  sbDialog.showModal();
-}
-document.getElementById("sbForm").addEventListener("submit", async e => {
-  e.preventDefault();
-  const f = e.target;
-  const body = { name: f.name.value, image: f.image.value, description: f.description.value,
-    setup_script: f.setup_script.value, instructions: f.instructions.value,
-    memory_mb: Number(f.memory_mb.value), cpus: Number(f.cpus.value),
-    models: listOf(f.models.value), default_model: f.default_model.value || null, enabled: f.enabled.checked };
-  const ok = editingSandbox === null ? await send("POST", "api/sandboxes", body, sbErr)
-                                     : await send("PUT", "api/sandboxes/" + encodeURIComponent(editingSandbox), body, sbErr);
-  if (ok) sbDialog.close();
-});
-async function removeSandbox(name) {
-  if (confirm(`Удалить песочницу ${name}?`)) await send("DELETE", "api/sandboxes/" + encodeURIComponent(name), null, null);
-}
-
-function render(d) {
-  document.getElementById("logout").hidden = !d.telegram_login;
-  renderGithub(d.github);
-  renderCatalog(d);
-  const c = d.counts || {};
-  document.getElementById("counts").innerHTML = STATUSES.map(([k, l]) =>
-    `<div class="card stat"><div class="n s-${k}">${c[k] || 0}</div><div class="l">${l}</div></div>`).join("");
-
-  const u = d.usage;
-  document.getElementById("usage").innerHTML = [["today", "сегодня (UTC)"], ["week", "за 7 дней"], ["total", "всего"]]
-    .map(([k, l]) => `<div class="card stat"><div class="n">${money(u[k].cost_usd, d.currency)}</div>
-      <div class="l">${l} · ${tok(u[k].tokens)} ток. · прогонов ${u[k].runs}</div></div>`).join("");
-
-  const online = d.workers.filter(w => w.online);
-  const busy = online.reduce((a, w) => a + w.slots_busy, 0);
-  const total = online.reduce((a, w) => a + w.slots_total, 0);
-  document.getElementById("summary").textContent =
-    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total} · сегодня ${money(u.today.cost_usd, d.currency)}`;
-
-  document.getElementById("workers").innerHTML = d.workers.length ? d.workers.map(w => `
-    <div class="card worker">
-      <div class="name"><span class="dot" style="background:var(${w.online ? "--ok" : "--bad"})"></span>${esc(w.name)}</div>
-      ${w.conflict ? '<div><span class="badge s-failed">конфликт имён</span></div>' : ""}
-      <div class="meta">${w.online ? "online" : "offline"} · heartbeat ${secs(w.last_seen_sec)} назад · v${esc(w.version)}</div>
-      ${w.memory_capacity_mb != null ? `<div class="meta">память агентов ${gb(w.memory_used_mb)} из ${gb(w.memory_capacity_mb)}</div>` : ""}
-      <div class="slots">${Array.from({length: w.slots_total}, (_, i) =>
-        `<div class="slot ${i < w.slots_busy ? "busy" : ""}"></div>`).join("")}</div>
-    </div>`).join("") : `<div class="card muted">Ни один воркер ещё не подключился</div>`;
-
-  document.getElementById("tasks").innerHTML = d.tasks.length ? d.tasks.map(t => {
-    const v = t.verify_passed === null ? '<span class="muted">—</span>'
-      : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
-    const cost = t.cost_usd == null ? '<span class="muted">—</span>'
-      : `${money(t.cost_usd, d.currency)}<div class="muted">${tok(t.tokens)} ток.</div>`;
-    const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">#${t.pr_number}</a>` : '<span class="muted">—</span>';
-    const it = t.iteration > 1 ? ` <span class="muted">· итерация ${t.iteration}</span>` : "";
-    const reason = t.failure_reason ? `<div class="err">${esc(t.failure_reason)}</div>` : "";
-    const meta = t.files != null ? `<div class="muted">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
-      : `<div class="muted">${esc(t.repo)}</div>`;
-    const act = t.activity ? (() => {
-      const a = t.activity;
-      const tail = [a.phase, ...(a.tail || [])].join("\n");
-      const stall = a.stalled ? ` · <span class="stall">${esc(a.stalled)}</span>` : "";
-      return `<div class="act" title="${esc(tail)}">${esc(a.phase)}${a.steps ? " · шаг " + a.steps : ""}${a.last_line ? " · " + esc(a.last_line) : ""}${stall}</div>`;
-    })() : "";
-    return `<tr>
-      <td class="num">${t.id}</td>
-      <td>${esc(t.title)}${it}${meta}${act}${reason}</td>
-      <td><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
-      <td>${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
-      <td>${v}</td><td>${cost}</td><td>${pr}</td>
-      <td class="num">${ago(t.updated_at)}</td></tr>`;
-  }).join("") : `<tr><td colspan="8" class="muted">Задач пока нет</td></tr>`;
-
-  document.getElementById("events").innerHTML = d.events.length ? d.events.map(e =>
-    `<div><span class="muted">${time(e.at)}</span> <b>#${e.task_id}</b> ${esc(e.message)}</div>`).join("")
-    : `<span class="muted">Пусто</span>`;
-}
-
-let lastGithub = "";
-function renderGithub(g) {
-  const key = JSON.stringify(g);
-  if (key === lastGithub) return;          // keep the form intact while typing
-  lastGithub = key;
-  const el = document.getElementById("github");
-  if (!g || !g.connected) {
-    el.innerHTML = `
-      <div>GitHub не подключён. Создай GitHub App, и GitHub сразу предложит выбрать репозитории для агентов.</div>
-      ${g && !g.public_url_set ? '<div class="err">Сначала впиши public_url в master.toml и перезапусти мастер.</div>' : ""}
-      <form action="github/connect" method="get">
-        <label>Название приложения (уникальное на GitHub)<input name="name" placeholder="ai-cluster-…"></label>
-        <label>Организация<input name="org" placeholder="пусто: личный аккаунт"></label>
-        <button class="btn" type="submit">Подключить GitHub</button>
-      </form>`;
-    return;
-  }
-  const insts = (g.installations || []).map(i =>
-    `<span>${esc(i.account)} · ${i.repository_selection === "all" ? "все репозитории" : "выбранные"}
-     · <a href="${esc(i.settings_url)}" target="_blank" rel="noopener">настроить</a></span>`).join("");
-  const repos = (g.repos || []).map(r => `<span class="chip">${esc(r.full_name)}</span>`).join("");
-  el.innerHTML = `
-    <div class="line">
-      <span>Приложение <a href="${esc(g.app.html_url)}" target="_blank" rel="noopener"><b>${esc(g.app.name)}</b></a></span>
-      ${insts || '<span class="muted">ещё не установлено</span>'}
-      <a class="btn" href="${esc(g.install_url)}">Выбрать репозитории</a>
-    </div>
-    ${g.error ? `<div class="err">${esc(g.error)}</div>` : ""}
-    <div class="chips">${repos || '<span class="muted">Нет доступных репозиториев</span>'}</div>`;
-}
-
-async function tick() {
-  const upd = document.getElementById("upd");
-  try {
-    const r = await fetch("api/overview", {cache: "no-store"});
-    if (r.status === 401) { location.href = "login"; return; }
-    if (!r.ok) throw new Error(r.status + " " + r.statusText);
-    render(await r.json());
-    upd.textContent = "обновлено " + new Date().toLocaleTimeString("ru-RU");
-    upd.className = "upd";
-  } catch (e) {
-    upd.textContent = "нет связи с мастером: " + e.message;
-    upd.className = "upd err";
-  }
-}
-tick();
-setInterval(tick, 5000);
-</script>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="assets/app.js"></script>
 </body>
 </html>

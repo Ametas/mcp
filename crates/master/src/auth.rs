@@ -220,7 +220,7 @@ fn message(code: StatusCode, text: &str) -> Response {
     let body = LOGIN_PAGE.replace("{{bot}}", "").replace(
         "<!--msg-->",
         &format!(
-            "<p class=\"err\">{}</p><p><a href=\"/login\">Попробовать снова</a></p>",
+            "<div class=\"msg err\">{}</div><p><a href=\"/login\">Попробовать снова</a></p>",
             html_escape(text)
         ),
     );
@@ -237,23 +237,53 @@ fn html_escape(s: &str) -> String {
 
 const LOGIN_PAGE: &str = r##"<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#000000">
+<meta name="theme-color" content="#000000"><meta name="color-scheme" content="dark">
 <title>AI Cluster — вход</title>
 <style>
-  :root { color-scheme: dark; --bg:#000; --card:#000; --fg:#e8e8ea; --muted:#8b8b90; --line:#1f1f23; --bad:#ff453a; }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--fg);
-         font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:28px 32px; text-align:center; max-width:380px; }
-  h1 { font-size:20px; margin:0 0 6px; } p { color:var(--muted); margin:0 0 18px; } .err { color:var(--bad); }
-  a { color:inherit; }
+  :root { color-scheme: dark; --bg:#000; --surface:#050506; --surface-2:#0a0a0c; --fg:#ececef; --muted:#7c7c85;
+          --line:#1b1b20; --line-2:#2a2a31; --bad:#ff453a; --info:#0a84ff; --accent:#5e5ce6;
+          --sans: system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; padding:24px 16px; background:var(--bg); color:var(--fg);
+         font:15px/1.5 var(--sans); -webkit-font-smoothing:antialiased;
+         background-image: radial-gradient(600px 300px at 50% -10%, rgba(10,132,255,.10), transparent 70%); }
+  .wrap { width: min(400px, 100%); display: flex; flex-direction: column; gap: 18px; align-items: center; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-mark { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
+                background: linear-gradient(135deg, var(--info), var(--accent)); box-shadow: 0 0 28px rgba(10,132,255,.4); }
+  .brand-mark svg { width: 20px; height: 20px; color: #fff; }
+  .brand-name { font-weight: 650; font-size: 18px; letter-spacing: .01em; }
+  .card { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+          padding: 28px 26px; text-align: center; box-shadow: 0 18px 50px rgba(0,0,0,.6); }
+  h1 { font-size: 17px; margin: 0 0 6px; font-weight: 620; }
+  p { color: var(--muted); margin: 0 0 20px; font-size: 13.5px; }
+  .msg { border: 1px solid var(--line-2); border-radius: 9px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px; text-align: left; }
+  .msg.err { color: var(--bad); border-color: rgba(255,69,58,.45); background: rgba(255,69,58,.06); }
+  .err { color: var(--bad); }
+  a { color: var(--info); text-decoration: none; } a:hover { text-decoration: underline; }
+  .tg { display: flex; justify-content: center; min-height: 40px; }
+  .foot { color: var(--muted); font-size: 11.5px; letter-spacing: .02em; }
 </style></head>
-<body><div class="card">
-  <h1>AI Cluster</h1>
-  <p>Вход через Telegram</p>
-  <!--msg-->
-  <script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="{{bot}}"
-          data-size="large" data-userpic="false" data-auth-url="/auth/telegram"></script>
-</div></body></html>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M5 19 12 5l7 14"/><path d="M8.5 14h7"/></svg>
+    </span>
+    <span class="brand-name">AI Cluster</span>
+  </div>
+  <div class="card">
+    <h1>Вход в админку</h1>
+    <p>Подтверди вход через Telegram</p>
+    <!--msg-->
+    <div class="tg">
+      <script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="{{bot}}"
+              data-size="large" data-userpic="false" data-auth-url="/auth/telegram"></script>
+    </div>
+  </div>
+  <div class="foot">Доступ только для ID из allowed_ids</div>
+</div>
+</body></html>
 "##;
 
 #[cfg(test)]
