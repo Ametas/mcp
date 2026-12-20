@@ -41,9 +41,37 @@ fn random_hex(bytes: usize) -> String {
 
 fn page(status: StatusCode, title: &str, body: &str) -> Response {
     let html = format!(
-        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>{title}</title>
-<style>:root{{color-scheme:dark}}body{{font:15px/1.5 system-ui,sans-serif;max-width:560px;margin:15vh auto;padding:0 20px;background:#000;color:#e8e8ea}}
-a{{color:#0a84ff}}.err{{color:#ff453a}}</style></head><body><h1>{title}</h1>{body}<p><a href="/">← в админку</a></p></body></html>"#
+        r##"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000"><meta name="color-scheme" content="dark">
+<title>{title} — AI Cluster</title>
+<style>
+:root{{color-scheme:dark;--bg:#000;--surface:#050506;--fg:#ececef;--muted:#7c7c85;--line:#1b1b20;--bad:#ff453a;--info:#0a84ff;--accent:#5e5ce6}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg);color:var(--fg);
+font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;
+background-image:radial-gradient(600px 300px at 50% -10%,rgba(10,132,255,.10),transparent 70%)}}
+.wrap{{width:min(520px,100%);display:flex;flex-direction:column;gap:16px}}
+.brand{{display:flex;align-items:center;gap:10px}}
+.brand-mark{{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;
+background:linear-gradient(135deg,var(--info),var(--accent));box-shadow:0 0 24px rgba(10,132,255,.4)}}
+.brand-mark svg{{width:18px;height:18px;color:#fff}}
+.brand-name{{font-weight:650;font-size:16px}}
+.card{{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:24px 26px;box-shadow:0 18px 50px rgba(0,0,0,.6)}}
+h1{{font-size:18px;margin:0 0 10px;font-weight:620;line-height:1.3}}
+p{{color:#b4b4bb;margin:0 0 12px;font-size:14px}} p:last-child{{margin-bottom:0}}
+a{{color:var(--info);text-decoration:none}} a:hover{{text-decoration:underline}}
+code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;background:#0a0a0c;border:1px solid var(--line);
+border-radius:5px;padding:1px 5px}}
+.err{{color:var(--bad)}}
+.back{{color:var(--muted);font-size:13px}}
+</style></head><body><div class="wrap">
+<div class="brand"><span class="brand-mark" aria-hidden="true">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M5 19 12 5l7 14"/><path d="M8.5 14h7"/></svg>
+</span><span class="brand-name">AI Cluster</span></div>
+<div class="card"><h1>{title}</h1>{body}</div>
+<p class="back"><a href="/">← в админку</a></p>
+</div></body></html>"##
     );
     (status, Html(html)).into_response()
 }
@@ -92,12 +120,31 @@ pub async fn connect(State(st): State<AppState>, Query(p): Query<ConnectParams>)
     let action = st.gh.manifest_url(org.as_deref(), &state);
     let manifest = github::manifest(&name, public_url).to_string();
     let html = format!(
-        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>GitHub…</title></head>
-<body style="font:15px system-ui,sans-serif;margin:20vh auto;max-width:480px;background:#000;color:#e8e8ea;color-scheme:dark">
+        r##"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000"><meta name="color-scheme" content="dark">
+<title>GitHub — AI Cluster</title>
+<style>
+:root{{color-scheme:dark;--bg:#000;--surface:#050506;--fg:#ececef;--muted:#7c7c85;--line:#1b1b20;--info:#0a84ff;--accent:#5e5ce6}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg);color:var(--fg);
+font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;
+background-image:radial-gradient(600px 300px at 50% -10%,rgba(10,132,255,.10),transparent 70%)}}
+.card{{width:min(460px,100%);background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:24px 26px;
+text-align:center;box-shadow:0 18px 50px rgba(0,0,0,.6)}}
+.spinner{{width:28px;height:28px;margin:0 auto 14px;border-radius:50%;border:2.5px solid var(--line);border-top-color:var(--info);
+animation:spin 1s linear infinite}}
+@keyframes spin{{to{{transform:rotate(360deg)}}}}
+p{{margin:0 0 14px;color:#b4b4bb;font-size:14px}} b{{color:var(--fg)}}
+button{{font:inherit;background:var(--info);color:#fff;border:0;border-radius:8px;padding:8px 16px;cursor:pointer}}
+</style></head>
+<body>
+<div class="card"><div class="spinner" aria-hidden="true"></div>
 <p>Переходим на GitHub, чтобы создать приложение <b>{name}</b>…</p>
 <form id="f" method="post" action="{action}"><input type="hidden" name="manifest" value="{manifest}">
 <noscript><button>Продолжить</button></noscript></form>
-<script>document.getElementById("f").submit()</script></body></html>"#,
+</div>
+<script>document.getElementById("f").submit()</script></body></html>"##,
         name = esc(&name),
         action = esc(&action),
         manifest = esc(&manifest),
