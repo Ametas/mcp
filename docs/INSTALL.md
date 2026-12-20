@@ -1,0 +1,269 @@
+# Установка ai-cluster
+
+Пошагово: управляющий сервер, Caddy, GitHub, два воркера и подключение Claude Code. В примерах:
+
+| Что | Значение в примерах |
+|---|---|
+| Управляющий сервер | `ai-master` (имя в Tailscale) |
+| Рабочие серверы | `worker-01`, `worker-02` |
+| Публичный домен мастера | `cluster.example.com` |
+
+Подставь свои значения.
+
+## 0. Что нужно заранее
+
+- Три сервера в одной сети Tailscale. На каждом Docker (с плагином compose) и git.
+- На мастере Caddy.
+- DNS: A-запись `cluster.example.com` → публичный IP мастера.
+- Ключ DeepSeek API.
+- Telegram, чтобы входить в админку.
+
+Имя сервера в tailnet задаётся при подключении (на каждом своё):
+
+```bash
+sudo tailscale up --hostname=ai-master
+```
+
+## 1. Бот для входа в админку
+
+1. В Telegram открой @BotFather → `/newbot`, придумай имя и сохрани **токен бота**.
+2. Там же: `/setdomain` → выбери бота → `cluster.example.com`. Без этого кнопка входа покажет «Bot domain invalid».
+3. Узнай свой Telegram ID, например у @userinfobot.
+
+## 2. Управляющий сервер
+
+```bash
+sudo git clone https://github.com/Ametas/mcp.git /opt/ai-cluster
+cd /opt/ai-cluster/deploy/master
+sudo cp env.example .env && sudo chmod 600 .env
+```
+
+Сгенерируй четыре случайных секрета, по одному запуску на каждый:
+
+```bash
+openssl rand -hex 32
+```
+
+Заполни `.env`:
+
+```ini
+TAILSCALE_IP=100.x.y.z            # вывод: tailscale ip -4
+POSTGRES_PASSWORD=<секрет 1>
+CLUSTER_MCP_TOKEN=<секрет 2>      # с ним Claude Code ходит в /mcp
+CLUSTER_WORKER_TOKEN=<секрет 3>   # тот же впишешь на обоих воркерах
+TELEGRAM_BOT_TOKEN=<токен бота>
+CLUSTER_SESSION_SECRET=<секрет 4>
+CLUSTER_ADMIN_PASSWORD=           # пусто: вход через Telegram
+```
+
+В `master.toml` поменяй:
+
+```toml
+public_url = "https://cluster.example.com"
+mcp_allowed_hosts = ["cluster.example.com", "ai-master"]
+
+[telegram]
+bot_username = "имя_бота_без_@"
+allowed_ids = [123456789]         # твой Telegram ID
+```
+
+Запусти (первая сборка займёт несколько минут):
+
+```bash
+sudo docker compose up -d --build
+```
+
+Проверка, ожидается `ok`:
+
+```bash
+curl -s http://127.0.0.1:8080/healthz
+```
+
+Если не отвечает, смотри логи:
+
+```bash
+sudo docker compose logs -f master
+```
+
+Порт 8080 открыт только на Tailscale-адресе и на `127.0.0.1` (для Caddy), из интернета напрямую он недоступен.
+
+## 3. Caddy
+
+Добавь в свой Caddyfile блок из [`deploy/master/Caddyfile.example`](../deploy/master/Caddyfile.example) и замени в нём `cluster.example.com` на свой домен. Если каталога `/var/log/caddy` нет, поменяй путь лога или удали блок `log`.
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+Проверка снаружи:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -X POST https://cluster.example.com/mcp               # 401
+curl -s -o /dev/null -w "%{http_code}\n" -X POST https://cluster.example.com/api/worker/claim  # 404
+curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" https://cluster.example.com/          # 303 …/login
+```
+
+Если DNS домена проксирует Cloudflare (оранжевое облако), он обрывает запросы через 100 секунд, а `wait_tasks` держит запрос до 4 минут. Тогда либо сделай запись DNS-only (серое облако), либо поставь `max_wait_sec = 90` в `master.toml`.
+
+## 4. Вход в админку
+
+Открой `https://cluster.example.com` и нажми «Log in with Telegram». Если твоего ID нет в `allowed_ids`, страница покажет его. Добавь ID в `master.toml` и перезапусти мастер:
+
+```bash
+sudo docker compose restart master
+```
+
+## 5. GitHub
+
+Токены GitHub создавать не нужно, всё делается кнопками в админке, блок **GitHub**.
+
+1. **Название приложения**: любое уникальное на всём GitHub, например `ai-cluster-<твой-ник>`.
+2. **Организация**: пусто, если репозитории в личном аккаунте; логин организации, если в ней. Для организации нужны права её владельца.
+3. Нажми **«Подключить GitHub»**. GitHub покажет создаваемое приложение (права: Contents и Pull requests на запись, Metadata на чтение), подтверди **Create GitHub App**.
+4. Сразу откроется установка: выбери **Only select repositories**, отметь репозитории для агентов и нажми **Install**.
+5. Вернёшься в админку и увидишь там приложение и список репозиториев.
+
+Изменить набор репозиториев потом можно кнопкой **«Выбрать репозитории»** (или ссылкой «настроить»). Изменения подхватываются в течение минуты.
+
+**Рекомендую** в каждом репозитории агентов защитить `main`: Settings → Rules → Rulesets → New branch ruleset → цель `main` → *Require a pull request before merging*. Тогда напрямую в `main` не запушит никто, а мерж PR через мастер будет работать.
+
+## 6. Воркеры (на каждом из двух)
+
+Пользователь, от которого работает воркер:
+
+```bash
+sudo useradd -m -s /bin/bash cluster && sudo usermod -aG docker cluster
+```
+
+Rust для сборки:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+sudo apt-get install -y build-essential git
+```
+
+Код и бинарник:
+
+```bash
+sudo git clone https://github.com/Ametas/mcp.git /opt/ai-cluster && sudo chown -R $USER /opt/ai-cluster
+cd /opt/ai-cluster
+cargo build --release -p cluster-worker
+sudo install -m755 target/release/cluster-worker /usr/local/bin/
+```
+
+Образ агента. Если проекту нужен свой тулчейн (Rust, Go, пакеты Python и т.п.), сначала допиши его в `docker/agent/Dockerfile`: `verify_cmd` выполняется в этом же образе.
+
+```bash
+docker build -t ai-cluster-agent:latest docker/agent
+```
+
+Проверь, что агент ходит в модель:
+
+```bash
+docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode run --model deepseek/deepseek-chat "say hi"
+```
+
+Если ругается на имя модели, посмотри список и поправь `default_model` в `worker.toml`:
+
+```bash
+docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode models
+```
+
+Конфиги:
+
+```bash
+sudo mkdir -p /etc/ai-cluster /srv/ai-cluster/work && sudo chown cluster /srv/ai-cluster/work
+sudo cp deploy/worker/worker.toml /etc/ai-cluster/
+sudo cp deploy/worker/worker.env.example /etc/ai-cluster/worker.env && sudo chmod 600 /etc/ai-cluster/worker.env
+```
+
+В `/etc/ai-cluster/worker.toml`:
+
+```toml
+name = "worker-01"                     # на втором: worker-02
+master_url = "http://ai-master:8080"
+slots = 2                              # сколько агентов параллельно на этом сервере
+```
+
+В `/etc/ai-cluster/worker.env`:
+
+```ini
+CLUSTER_WORKER_TOKEN=<секрет 3 с мастера>
+DEEPSEEK_API_KEY=<ключ>
+```
+
+Токен GitHub воркеру не нужен: он получает его у мастера на каждую задачу.
+
+Запуск:
+
+```bash
+sudo cp deploy/worker/cluster-worker.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now cluster-worker
+sudo journalctl -u cluster-worker -f
+```
+
+Через 10–20 секунд воркер появится в админке со статусом online.
+
+## 7. Подключение Claude Code
+
+На своём компьютере:
+
+```bash
+claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
+  --header "Authorization: Bearer <CLUSTER_MCP_TOKEN>"
+```
+
+В Claude Code выполни `/mcp`: сервер `ai-cluster` должен быть connected, с 10 инструментами.
+
+**Облачные сессии** Claude Code (claude.ai/code) не видят `claude mcp add` с твоего компьютера. Для них:
+
+1. Положи в корень репозитория, с которым работаешь, файл `.mcp.json` (без токена):
+
+   ```json
+   { "mcpServers": { "ai-cluster": { "type": "http", "url": "https://cluster.example.com/mcp" } } }
+   ```
+
+2. В настройках облачного окружения (меню окружения в заголовке сессии → Edit) добавь *network secret* для хоста `cluster.example.com`: тип Bearer, значение — `CLUSTER_MCP_TOKEN`. Прокси окружения сам подставит его в запросы.
+3. Если сеть окружения ограничена, добавь `cluster.example.com` в разрешённые хосты.
+4. Начни новую сессию.
+
+## 8. Первая задача
+
+Попроси Claude: «через ai-cluster добавь в <репозиторий> эндпоинт /health». Он вызовет `list_repos`, поставит задачу с критериями и `verify_cmd`, дождётся агента, посмотрит отчёт и дифф и либо смержит, либо вернёт на доработку. Ход работы виден в админке.
+
+## Если что-то не так
+
+| Симптом | Что проверить |
+|---|---|
+| Воркер offline в админке | `master_url` в `worker.toml`; `tailscale ping ai-master` с воркера; совпадает ли `CLUSTER_WORKER_TOKEN`; `journalctl -u cluster-worker` |
+| Вместо кнопки Telegram «Bot domain invalid» | `/setdomain` в @BotFather должен совпадать с доменом |
+| «Username invalid» на странице входа | `bot_username` в `master.toml` без `@` и с точным именем бота |
+| «Не задан public_url» при подключении GitHub | впиши `public_url` в `master.toml`, перезапусти мастер |
+| GitHub при создании приложения: name already taken | имя приложения уникально на всём GitHub, выбери другое |
+| `submit_task`: «нет доступа к owner/repo» | репозиторий не отмечен в установке: «Выбрать репозитории» в админке |
+| Задача `failed` с `git token: HTTP 403` | задачу успели отменить или переназначить; если нет — смотри логи мастера |
+| `wait_tasks` обрывается через ~100 с | Cloudflare-прокси перед доменом, см. шаг 3 |
+| `/mcp` отвечает 403 «Host header is not allowed» | добавь домен (или Tailscale-имя, по которому подключаешься) в `mcp_allowed_hosts` |
+
+Логи мастера:
+
+```bash
+cd /opt/ai-cluster/deploy/master && sudo docker compose logs -f master
+```
+
+## Обновление
+
+Мастер:
+
+```bash
+cd /opt/ai-cluster && sudo git pull && cd deploy/master && sudo docker compose up -d --build
+```
+
+Воркер:
+
+```bash
+cd /opt/ai-cluster && git pull && cargo build --release -p cluster-worker && sudo install -m755 target/release/cluster-worker /usr/local/bin/ && sudo systemctl restart cluster-worker
+```
+
+Миграции базы мастер применяет сам при старте. Задачи, которые выполнялись на перезапущенном воркере, вернутся в очередь примерно через 90 секунд.
