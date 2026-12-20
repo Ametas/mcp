@@ -542,8 +542,12 @@ impl Runner<'_> {
                     .args(["--network", &ag.network])
                     .args(["-v", &format!("{}:/workspace", repo.display())])
                     .args(["-w", "/workspace", "-e", "HOME=/workspace/.cluster/home"])
-                    // OpenCode reads its working directory from $PWD.
+                    // OpenCode reads its config dir from $XDG_CONFIG_HOME.
                     .args(["-e", "PWD=/workspace"]);
+                if agent_events {
+                    // The image pre-installs the plugin in this read-only dir.
+                    c.args(["-e", "XDG_CONFIG_HOME=/opt/opencode-xdg"]);
+                }
                 for var in &ag.env {
                     // `-e NAME` makes docker read the value from our environment.
                     c.args(["-e", var]);
