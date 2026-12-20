@@ -36,6 +36,7 @@ sudo tailscale up --hostname=ai-master
 sudo git clone https://github.com/Ametas/mcp.git /opt/ai-cluster
 cd /opt/ai-cluster/deploy/master
 sudo cp env.example .env && sudo chmod 600 .env
+sudo cp master.example.toml master.toml
 ```
 
 Сгенерируй четыре случайных секрета, по одному запуску на каждый:
@@ -286,6 +287,8 @@ cd /opt/ai-cluster/deploy/master && sudo docker compose logs -f master
 ```
 
 ## Обновление
+
+`.env` и `master.toml` — твои файлы, git их не отслеживает, поэтому `git pull` их не трогает. Новые настройки появляются в `master.example.toml` и `env.example`.
 
 Мастер:
 

@@ -1,5 +1,6 @@
 # Port inside the container: keep 8080. The host port is MASTER_PORT in .env.
 listen = "0.0.0.0:8080"
+# Copy this file to master.toml and edit that one: master.toml is not tracked by git.
 # database_url comes from DATABASE_URL (set in docker-compose.yml)
 
 # Repositories agents may touch. Anything else is refused.

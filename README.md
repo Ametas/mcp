@@ -70,7 +70,7 @@ queued ──▶ running ──▶ review ──merge_task──▶ merged
 
 1. Три сервера в одной сети Tailscale. На мастере Caddy и домен, на всех Docker и git.
 2. Бот в @BotFather (`/setdomain` → домен мастера) для входа в админку.
-3. Мастер: `deploy/master` → `.env` (секреты) и `master.toml` (`public_url`, `[telegram]`), затем `docker compose up -d --build`.
+3. Мастер: в `deploy/master` скопировать `env.example` → `.env` (секреты) и `master.example.toml` → `master.toml` (`public_url`, `[telegram]`), затем `docker compose up -d --build`.
 4. Caddy: блок из `deploy/master/Caddyfile.example`. Наружу выходят только `/mcp` (с токеном) и админка (вход через Telegram).
 5. GitHub: в админке нажать «Подключить GitHub», подтвердить создание приложения и отметить репозитории. Никаких токенов.
 6. Воркеры: собрать `cluster-worker` и образ агента, заполнить `worker.toml`/`worker.env`, запустить через systemd.
