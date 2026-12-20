@@ -403,6 +403,11 @@ impl Runner<'_> {
         image: &str,
     ) -> Result<ExecResult> {
         let ag = &self.cfg.agent;
+        // Limits come from the master (the sandbox); the worker's own are the fallback.
+        let (memory_mb, cpus) = match self.a.resources {
+            Some(r) => (r.memory_mb, r.cpus),
+            None => (ag.memory_mb, ag.cpus),
+        };
         // The key only for the agent run; verify gets the same image, not the key.
         let llm = self.a.llm.as_ref().filter(|_| agent_events);
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
@@ -413,9 +418,9 @@ impl Runner<'_> {
                 let mut c = Command::new(&ag.docker);
                 c.args(["run", "--rm", "--init", "--name", &container])
                     .args(["--user", &format!("{meta}:{gid}")])
-                    .args(["--cpus", &ag.cpus.to_string()])
+                    .args(["--cpus", &cpus.to_string()])
                     .args(["--cpu-shares", &ag.cpu_shares.to_string()])
-                    .args(["--memory", &format!("{}m", ag.memory_mb)])
+                    .args(["--memory", &format!("{memory_mb}m")])
                     .args(["--oom-score-adj", &ag.oom_score_adj.to_string()])
                     .args(["--pids-limit", "1024"])
                     .args(["--security-opt", "no-new-privileges"])

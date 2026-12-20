@@ -62,6 +62,10 @@ pub struct WorkerRow {
     pub slots_busy: i32,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
+    /// `None`: an old worker that does not report memory.
+    pub memory_capacity_mb: Option<i64>,
+    /// Memory held by this worker's running tasks.
+    pub memory_used_mb: i64,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -188,10 +192,14 @@ pub async fn statuses(db: &Db, ids: &[i64]) -> sqlx::Result<Vec<(i64, String)>> 
 /// Atomically hands the oldest queued task to `worker`.
 /// Atomically hands the next runnable task to `worker`.
 ///
-/// A sandboxed task needs a free slot on an enabled key that serves its model;
-/// while all such keys are busy it waits, and tasks for other models go ahead.
-/// Within one model the order is strict: priority, then FIFO, because the
-/// first queued task of a model is always the first one to find its key free.
+/// A task is runnable when (1) for a sandboxed task, an enabled key serving its
+/// model has a free slot, and (2) its memory (the sandbox's `memory_mb`, or the
+/// worker's own default for tasks without a sandbox) fits into what this worker
+/// has left: its reported capacity minus the memory of its running tasks.
+/// Among runnable tasks the order is priority, then FIFO. While a model's keys
+/// are busy its tasks wait and tasks for other models go ahead; tasks of one
+/// sandbox keep their order, but a lighter sandbox's task can pass a heavier
+/// one while memory is short. Workers that report no capacity are not limited.
 pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option<TaskRow>> {
     let mut tx = db.begin().await?;
     // Key slots are counted, not locked: serialize claims so two workers never
@@ -199,7 +207,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
     sqlx::query("SELECT pg_advisory_xact_lock(724301)")
         .execute(&mut *tx)
         .await?;
-    let pick: Option<(i64, Option<i32>)> = sqlx::query_as(
+    let pick: Option<(i64, Option<i32>, Option<i32>)> = sqlx::query_as(
         "WITH busy AS ( \
              SELECT key_id, count(*)::int AS n FROM tasks \
              WHERE status = 'running' AND key_id IS NOT NULL GROUP BY key_id), \
@@ -210,20 +218,28 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
          SELECT t.id, \
              CASE WHEN t.sandbox IS NULL THEN NULL ELSE \
                  (SELECT f.id FROM free f WHERE t.model = ANY(f.models) ORDER BY f.free DESC, f.id LIMIT 1) \
-             END \
+             END, \
+             COALESCE(s.memory_mb, w.default_memory_mb) \
          FROM tasks t \
+         LEFT JOIN sandboxes s ON s.name = t.sandbox \
+         LEFT JOIN workers w ON w.name = $1 \
          WHERE t.status = 'queued' \
            AND (t.sandbox IS NULL OR EXISTS (SELECT 1 FROM free f WHERE t.model = ANY(f.models))) \
+           AND (w.memory_capacity_mb IS NULL \
+                OR COALESCE(s.memory_mb, w.default_memory_mb, 0) <= w.memory_capacity_mb - \
+                   (SELECT COALESCE(SUM(r.memory_mb), 0) FROM tasks r \
+                    WHERE r.status = 'running' AND r.worker = $1)) \
          ORDER BY t.priority DESC, t.id LIMIT 1",
     )
+    .bind(worker)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((task_id, key_id)) = pick else {
+    let Some((task_id, key_id, memory_mb)) = pick else {
         tx.commit().await?;
         return Ok(None);
     };
     let row: Option<TaskRow> = sqlx::query_as(&format!(
-        "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, key_id = $4, \
+        "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, key_id = $4, memory_mb = $5, \
              started_at = now(), updated_at = now(), failure_reason = NULL, \
              lease_until = now() + make_interval(secs => $2) \
          WHERE id = $3 AND status = 'queued' \
@@ -233,6 +249,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
     .bind(lease_sec as f64)
     .bind(task_id)
     .bind(key_id)
+    .bind(memory_mb)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(t) = &row {
@@ -252,13 +269,17 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
 /// returns the ones it should stop.
 pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<Vec<i64>> {
     sqlx::query(
-        "INSERT INTO workers (name, version, slots_total, slots_busy) VALUES ($1,$2,$3,$4) \
-         ON CONFLICT (name) DO UPDATE SET version = $2, slots_total = $3, slots_busy = $4, last_seen = now()",
+        "INSERT INTO workers (name, version, slots_total, slots_busy, memory_capacity_mb, default_memory_mb) \
+         VALUES ($1,$2,$3,$4,$5,$6) \
+         ON CONFLICT (name) DO UPDATE SET version = $2, slots_total = $3, slots_busy = $4, \
+             memory_capacity_mb = $5, default_memory_mb = $6, last_seen = now()",
     )
     .bind(&hb.worker)
     .bind(&hb.version)
     .bind(hb.slots_total as i32)
     .bind(hb.running.len() as i32)
+    .bind(hb.memory_capacity_mb.map(|v| v as i64))
+    .bind(hb.default_memory_mb.map(|v| v as i32))
     .execute(db)
     .await?;
 
@@ -319,8 +340,10 @@ pub async fn reap_expired(db: &Db, max_attempts: i32) -> sqlx::Result<u64> {
 
 pub async fn list_workers(db: &Db) -> sqlx::Result<Vec<WorkerRow>> {
     sqlx::query_as(
-        "SELECT w.name, w.version, w.slots_total, w.first_seen, w.last_seen, \
-           (SELECT count(*) FROM tasks t WHERE t.worker = w.name AND t.status = 'running')::int AS slots_busy \
+        "SELECT w.name, w.version, w.slots_total, w.first_seen, w.last_seen, w.memory_capacity_mb, \
+           (SELECT count(*) FROM tasks t WHERE t.worker = w.name AND t.status = 'running')::int AS slots_busy, \
+           (SELECT COALESCE(SUM(t.memory_mb), 0) FROM tasks t \
+              WHERE t.worker = w.name AND t.status = 'running')::bigint AS memory_used_mb \
          FROM workers w ORDER BY w.name",
     )
         .fetch_all(db)

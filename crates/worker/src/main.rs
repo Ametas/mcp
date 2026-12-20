@@ -108,6 +108,8 @@ impl Worker {
             slots_total: self.cfg.slots,
             running,
             builds: self.images.statuses(),
+            memory_capacity_mb: memory_total_mb().map(|t| t.saturating_sub(self.cfg.reserve_mb)),
+            default_memory_mb: Some(self.cfg.agent.memory_mb),
         };
         let resp = self
             .post("heartbeat")
@@ -180,6 +182,18 @@ impl Worker {
     }
 }
 
+/// The server's RAM in MiB, from /proc/meminfo.
+fn memory_total_mb() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_total(&info)
+}
+
+fn parse_mem_total(info: &str) -> Option<u64> {
+    let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
+}
+
 async fn heartbeat_loop(w: Arc<Worker>) {
     let mut tick = tokio::time::interval(Duration::from_secs(w.cfg.heartbeat_sec));
     loop {
@@ -245,4 +259,14 @@ async fn execute(w: &Worker, a: Assignment) {
         w.send_report(&report).await;
     }
     w.running.lock().unwrap().remove(&a.task_id);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mem_total() {
+        let info = "MemTotal:        8131468 kB\nMemFree:          123 kB\n";
+        assert_eq!(super::parse_mem_total(info), Some(7940));
+        assert_eq!(super::parse_mem_total("nothing"), None);
+    }
 }

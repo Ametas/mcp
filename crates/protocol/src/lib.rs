@@ -65,6 +65,20 @@ pub struct Heartbeat {
     /// State of this worker's sandbox images.
     #[serde(default)]
     pub builds: Vec<BuildStatus>,
+    /// Memory this worker can give to agents: its RAM minus the reserve for
+    /// the system. The master only assigns tasks whose memory fits.
+    #[serde(default)]
+    pub memory_capacity_mb: Option<u64>,
+    /// Memory per agent for tasks without a sandbox (`agent.memory_mb`).
+    #[serde(default)]
+    pub default_memory_mb: Option<u64>,
+}
+
+/// Limits for one agent container, decided by the master (from the sandbox).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Resources {
+    pub memory_mb: u64,
+    pub cpus: f64,
 }
 
 /// How a sandbox's image is obtained on a worker.
@@ -145,6 +159,9 @@ pub struct Assignment {
     /// Model endpoint and key for this run; `None`: the worker's own agent config.
     #[serde(default)]
     pub llm: Option<LlmEndpoint>,
+    /// Container limits; `None`: the worker's own `agent.memory_mb` / `agent.cpus`.
+    #[serde(default)]
+    pub resources: Option<Resources>,
 }
 
 /// An OpenAI-compatible endpoint the agent uses for one run. The key is only

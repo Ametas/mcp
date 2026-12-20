@@ -62,6 +62,7 @@ impl AppState {
             model: task.model.clone(),
             timeout_sec: task.timeout_sec as u64,
             sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
+            resources: sandbox.as_ref().map(catalog::Sandbox::resources),
             llm,
         })
     }

@@ -196,6 +196,22 @@ impl ClusterMcp {
                 "для модели {model} нет ни одного включённого ключа: добавь его в админке"
             )));
         }
+        // A task that fits on no online worker would wait forever.
+        let workers = db::list_workers(&self.st.db).await.map_err(err)?;
+        let now = chrono::Utc::now();
+        let capacities: Vec<i64> = workers
+            .iter()
+            .filter(|w| (now - w.last_seen).num_seconds() <= self.st.cfg.worker_offline_sec)
+            .filter_map(|w| w.memory_capacity_mb)
+            .collect();
+        if let Some(max) = capacities.iter().max()
+            && (sb.memory_mb as i64) > *max
+        {
+            return Err(err(format!(
+                "песочнице {} нужно {} МБ на агента, а у воркеров онлайн максимум {max} МБ: уменьши память песочницы",
+                sb.name, sb.memory_mb
+            )));
+        }
         Ok((Some(sb.name.clone()), Some(model)))
     }
 
@@ -215,11 +231,14 @@ impl ClusterMcp {
             let online = ago <= self.st.cfg.worker_offline_sec;
             let _ = writeln!(
                 s,
-                "  {} — {} · занято {}/{} · heartbeat {ago} c назад · v{}",
+                "  {} — {} · занято {}/{}{} · heartbeat {ago} c назад · v{}",
                 w.name,
                 if online { "online" } else { "OFFLINE" },
                 w.slots_busy,
                 w.slots_total,
+                w.memory_capacity_mb
+                    .map(|c| format!(" · память агентов {}/{c} МБ", w.memory_used_mb))
+                    .unwrap_or_default(),
                 w.version
             );
         }
@@ -334,6 +353,7 @@ impl ClusterMcp {
                     format!(" · {}", sb.description)
                 }
             );
+            let _ = writeln!(s, "  ресурсы агента: {} МБ, {} CPU", sb.memory_mb, sb.cpus);
             let mine: Vec<&catalog::BuildRow> =
                 builds.iter().filter(|b| b.sandbox == sb.name).collect();
             if !mine.is_empty() {

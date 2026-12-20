@@ -74,6 +74,8 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "last_seen_sec": ago,
                 "slots_total": w.slots_total,
                 "slots_busy": w.slots_busy,
+                "memory_capacity_mb": w.memory_capacity_mb,
+                "memory_used_mb": w.memory_used_mb,
             })
         })
         .collect();

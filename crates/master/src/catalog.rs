@@ -60,9 +60,19 @@ pub struct Sandbox {
     pub enabled: bool,
     pub setup_script: String,
     pub instructions: String,
+    /// Memory and CPU cap of an agent container in this sandbox.
+    pub memory_mb: i32,
+    pub cpus: f64,
 }
 
 impl Sandbox {
+    pub fn resources(&self) -> cluster_protocol::Resources {
+        cluster_protocol::Resources {
+            memory_mb: self.memory_mb as u64,
+            cpus: self.cpus,
+        }
+    }
+
     pub fn spec(&self) -> cluster_protocol::SandboxSpec {
         cluster_protocol::SandboxSpec {
             name: self.name.clone(),
@@ -72,8 +82,8 @@ impl Sandbox {
     }
 }
 
-const SANDBOX_COLS: &str =
-    "name, image, description, models, default_model, enabled, setup_script, instructions";
+const SANDBOX_COLS: &str = "name, image, description, models, default_model, enabled, setup_script, \
+    instructions, memory_mb, cpus";
 
 /// A worker's report about one sandbox image.
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -118,6 +128,10 @@ pub struct SandboxInput {
     pub setup_script: String,
     #[serde(default)]
     pub instructions: String,
+    #[serde(default = "default_sandbox_memory")]
+    pub memory_mb: i32,
+    #[serde(default = "default_sandbox_cpus")]
+    pub cpus: f64,
     pub models: Vec<String>,
     pub default_model: Option<String>,
     #[serde(default = "yes")]
@@ -126,6 +140,12 @@ pub struct SandboxInput {
 
 fn yes() -> bool {
     true
+}
+fn default_sandbox_memory() -> i32 {
+    2048
+}
+fn default_sandbox_cpus() -> f64 {
+    2.0
 }
 
 pub fn mask(secret: &str) -> String {
@@ -215,6 +235,12 @@ impl SandboxInput {
         }
         self.setup_script = self.setup_script.replace("\r\n", "\n").trim().to_string();
         self.instructions = self.instructions.trim().to_string();
+        if !(256..=262_144).contains(&self.memory_mb) {
+            bail!("память агента: от 256 МБ до 256 ГБ");
+        }
+        if !(self.cpus >= 0.1 && self.cpus <= 64.0) {
+            bail!("CPU агента: от 0.1 до 64 ядер");
+        }
         if self.setup_script.len() > 64 * 1024 || self.instructions.len() > 16 * 1024 {
             bail!("скрипт до 64 КБ, инструкции до 16 КБ");
         }
@@ -397,8 +423,8 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
         None => {
             sqlx::query(
                 "INSERT INTO sandboxes (name, image, description, models, default_model, enabled, \
-                     setup_script, instructions) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                     setup_script, instructions, memory_mb, cpus) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             )
             .bind(&s.name)
             .bind(&s.image)
@@ -408,6 +434,8 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             .bind(s.enabled)
             .bind(&s.setup_script)
             .bind(&s.instructions)
+            .bind(s.memory_mb)
+            .bind(s.cpus)
             .execute(db)
             .await
             .map_err(unique_violation("песочница с таким именем уже есть"))?;
@@ -415,7 +443,7 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
         Some(orig) => {
             let res = sqlx::query(
                 "UPDATE sandboxes SET name=$2, image=$3, description=$4, models=$5, default_model=$6, \
-                     enabled=$7, setup_script=$8, instructions=$9 \
+                     enabled=$7, setup_script=$8, instructions=$9, memory_mb=$10, cpus=$11 \
                  WHERE name = $1",
             )
             .bind(orig)
@@ -427,6 +455,8 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             .bind(s.enabled)
             .bind(&s.setup_script)
             .bind(&s.instructions)
+            .bind(s.memory_mb)
+            .bind(s.cpus)
             .execute(db)
             .await
             .map_err(unique_violation("песочница с таким именем уже есть"))?;
@@ -570,6 +600,8 @@ mod tests {
             description: String::new(),
             setup_script: String::new(),
             instructions: String::new(),
+            memory_mb: 2048,
+            cpus: 2.0,
             models: vec!["a".into(), " b ".into(), "a".into(), "".into()],
             default_model: None,
             enabled: true,
@@ -585,6 +617,8 @@ mod tests {
             description: String::new(),
             setup_script: String::new(),
             instructions: String::new(),
+            memory_mb: 2048,
+            cpus: 2.0,
             models: vec!["a".into()],
             default_model: Some("z".into()),
             enabled: true,

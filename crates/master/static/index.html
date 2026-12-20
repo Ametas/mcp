@@ -163,6 +163,8 @@
     <label class="wide">Инструкции для агента (попадут в промпт)<textarea name="instructions" rows="4"
       placeholder="Сборка: cargo build. Тесты: cargo test --workspace. Перед отчётом прогони cargo clippy."></textarea></label>
     <label class="wide">Готовый образ вместо скрипта (необязательно)<input name="image" placeholder="ghcr.io/me/agent-rust:1"></label>
+    <label>Память агента, МБ<input name="memory_mb" type="number" min="256" step="256" value="2048" required></label>
+    <label>CPU агента, ядер<input name="cpus" type="number" min="0.1" step="0.5" value="2" required></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
     <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>
     <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
@@ -184,6 +186,7 @@ const secs = s => {
   if (s < 86400) return Math.round(s / 3600) + " ч";
   return Math.round(s / 86400) + " д";
 };
+const gb = mb => (mb / 1024).toFixed(mb % 1024 ? 1 : 0) + " ГБ";
 const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k"
   : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
 const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
@@ -225,7 +228,8 @@ function renderCatalog(d) {
     <tbody>${d.sandboxes.map(s => `<tr>
       <td><b>${esc(s.name)}</b>${s.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
         ${s.description ? `<div class="muted">${esc(s.description)}</div>` : ""}</td>
-      <td>${s.image ? `<code>${esc(s.image)}</code>` : `<span class="muted">из скрипта${s.setup_script ? "" : " (базовый)"}</span>`}</td>
+      <td>${s.image ? `<code>${esc(s.image)}</code>` : `<span class="muted">из скрипта${s.setup_script ? "" : " (базовый)"}</span>`}
+        <div class="muted">${gb(s.memory_mb)} · ${s.cpus} CPU</div></td>
       <td><div class="chips" style="margin:0">${s.models.map(m => {
         const c = d.models[m] || {keys: 0, slots: 0, busy: 0, queued: 0};
         const cls = c.keys === 0 ? "nokey" : m === s.default_model ? "def" : "";
@@ -302,6 +306,7 @@ function editSandbox(name) {
   if (s) {
     f.name.value = s.name; f.image.value = s.image; f.description.value = s.description;
     f.setup_script.value = s.setup_script; f.instructions.value = s.instructions;
+    f.memory_mb.value = s.memory_mb; f.cpus.value = s.cpus;
     f.models.value = s.models.join("\n"); f.default_model.value = s.default_model; f.enabled.checked = s.enabled;
   }
   sbDialog.showModal();
@@ -311,6 +316,7 @@ document.getElementById("sbForm").addEventListener("submit", async e => {
   const f = e.target;
   const body = { name: f.name.value, image: f.image.value, description: f.description.value,
     setup_script: f.setup_script.value, instructions: f.instructions.value,
+    memory_mb: Number(f.memory_mb.value), cpus: Number(f.cpus.value),
     models: listOf(f.models.value), default_model: f.default_model.value || null, enabled: f.enabled.checked };
   const ok = editingSandbox === null ? await send("POST", "api/sandboxes", body, sbErr)
                                      : await send("PUT", "api/sandboxes/" + encodeURIComponent(editingSandbox), body, sbErr);
@@ -343,6 +349,7 @@ function render(d) {
     <div class="card worker">
       <div class="name"><span class="dot" style="background:var(${w.online ? "--ok" : "--bad"})"></span>${esc(w.name)}</div>
       <div class="meta">${w.online ? "online" : "offline"} · heartbeat ${secs(w.last_seen_sec)} назад · v${esc(w.version)}</div>
+      ${w.memory_capacity_mb != null ? `<div class="meta">память агентов ${gb(w.memory_used_mb)} из ${gb(w.memory_capacity_mb)}</div>` : ""}
       <div class="slots">${Array.from({length: w.slots_total}, (_, i) =>
         `<div class="slot ${i < w.slots_busy ? "busy" : ""}"></div>`).join("")}</div>
     </div>`).join("") : `<div class="card muted">Ни один воркер ещё не подключился</div>`;

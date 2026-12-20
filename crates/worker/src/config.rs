@@ -10,9 +10,14 @@ pub struct Config {
     pub name: String,
     /// e.g. `http://ai-master:8080` (over Tailscale).
     pub master_url: String,
-    /// How many agents run in parallel on this server.
+    /// Upper bound on agents running at once on this server. The real limit is
+    /// memory: the master only assigns tasks that fit (see `reserve_mb`).
     #[serde(default = "default_slots")]
     pub slots: u32,
+    /// Memory kept for the system and Docker. The rest of the server's RAM is
+    /// what the master may give to agents (each task takes its sandbox's memory).
+    #[serde(default = "default_reserve_mb")]
+    pub reserve_mb: u64,
     /// Each run gets a fresh directory under here.
     pub workspace_dir: PathBuf,
     /// Keep the workspace after a run (for debugging). Default: delete.
@@ -135,6 +140,9 @@ pub struct AgentConfig {
 
 fn default_slots() -> u32 {
     2
+}
+fn default_reserve_mb() -> u64 {
+    2048
 }
 fn default_heartbeat_sec() -> u64 {
     10

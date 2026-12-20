@@ -1,6 +1,7 @@
 name = "worker-01"
 master_url = "http://ai-master:8080"   # master's Tailscale name or IP; port = MASTER_PORT
-slots = 2                              # agents running in parallel on this server
+slots = 4                              # upper bound on agents at once; memory is the real limit
+reserve_mb = 2048                      # RAM kept for the system; the rest is for agents
 workspace_dir = "/srv/ai-cluster/work"
 keep_workspaces = false
 heartbeat_sec = 10
@@ -24,11 +25,12 @@ default_model = "deepseek/deepseek-flash"   # list: opencode models deepseek
 # Model, image and key come from the task's sandbox and the master's keys.
 # These three apply only to tasks without a sandbox:
 env = ["DEEPSEEK_API_KEY"]             # passed from the worker's environment into the container
-# Resources per agent container. With `slots` agents at once, keep
-# slots * memory_mb well below the server's RAM (8 GB, 2 slots: 3072).
+# Memory and CPU of an agent come from its sandbox (admin → sandboxes); the master only
+# assigns a task if its memory fits into (RAM - reserve_mb - memory of running agents).
+# These two are the fallback for tasks without a sandbox:
 cpus = 1.5                             # hard cap, cores
-cpu_shares = 256                       # weight under contention (others: 1024) = low priority
 memory_mb = 2048
+cpu_shares = 256                       # weight under contention (others: 1024) = low priority
 oom_score_adj = 500                    # if RAM runs out, the kernel kills agents first
 network = "bridge"
 verify_timeout_min = 15
