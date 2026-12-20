@@ -1,13 +1,15 @@
 //! Real memory usage of the agent containers a worker runs.
 //!
 //! The master's reservation (`tasks.memory_mb`) is a hard limit, not usage.
-//! The worker samples the agent container it started with `docker stats`
-//! (at most once per heartbeat) and reports the current and peak values, so a
-//! too small or too large `memory_mb` is visible next to the reservation.
+//! A background loop samples the agent containers the worker started with
+//! `docker stats` and records them in each task's tracker; the heartbeat only
+//! reads the stored last/peak values and reports them, so a too small or
+//! too large `memory_mb` is visible next to the reservation.
 //! When a container exits non-zero, `docker inspect` tells whether the kernel
 //! killed it for hitting the limit (`OOMKilled`), so the report can say so.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Live and peak memory of one container, in MB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,13 +18,15 @@ pub struct MemorySample {
     pub peak_mb: Option<u64>,
 }
 
-/// Tracks the memory of the agent container of one running task. The heartbeat
-/// calls [`MemoryTracker::sample`] before building its request; the runner sets
-/// the container name while the agent run is in progress and clears it before
+/// Tracks the memory of the agent container of one running task. A
+/// background loop (`sample_loop`) records samples; the heartbeat only reads
+/// [`MemoryTracker::sample`], which never awaits Docker. The runner sets the
+/// container name while the agent run is in progress and clears it before
 /// verify (so only the agent container is sampled, not verify).
 #[derive(Debug, Default)]
 pub struct MemoryTracker {
     container: Mutex<Option<String>>,
+    last_mb: Mutex<Option<u64>>,
     peak_mb: Mutex<Option<u64>>,
 }
 
@@ -42,6 +46,7 @@ impl MemoryTracker {
 
     /// Records one sample (MB) and keeps the peak.
     pub fn record(&self, mb: u64) {
+        *self.last_mb.lock().unwrap() = Some(mb);
         let mut peak = self.peak_mb.lock().unwrap();
         *peak = Some(peak.map_or(mb, |p| p.max(mb)));
     }
@@ -51,53 +56,70 @@ impl MemoryTracker {
         *self.peak_mb.lock().unwrap()
     }
 
-    /// Samples the container (if any) with `docker stats --no-stream` and
-    /// returns its memory. `None` when no container is running or Docker
-    /// failed. Updates the peak.
-    pub async fn sample(&self, docker: &str) -> MemorySample {
-        let Some(container) = self.container() else {
-            return MemorySample {
-                current_mb: None,
-                peak_mb: self.peak_mb(),
-            };
-        };
-        let current_mb = docker_stats(&container, docker).await;
-        if let Some(mb) = current_mb {
-            self.record(mb);
-        }
+    /// The stored sample (last value and peak) without talking to Docker:
+    /// this is what the heartbeat reads.
+    pub fn sample(&self) -> MemorySample {
         MemorySample {
-            current_mb,
+            current_mb: *self.last_mb.lock().unwrap(),
             peak_mb: self.peak_mb(),
         }
     }
 }
 
-/// Runs `docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'` for one
-/// container and returns its used memory in MB.
-async fn docker_stats(container: &str, docker: &str) -> Option<u64> {
-    let out = tokio::process::Command::new(docker)
-        .args([
-            "stats",
-            "--no-stream",
-            "--no-trunc",
-            "--format",
-            "{{.Name}} {{.MemUsage}}",
-            container,
-        ])
-        .output()
+/// Samples all tracked agent containers in one `docker stats --no-stream`
+/// call, recording each result into its tracker. On timeout or error the
+/// round is skipped. Returns the names it parsed (for tests).
+pub async fn sample_once(
+    docker: &str,
+    trackers: &[Arc<MemoryTracker>],
+    timeout: Duration,
+) -> Option<usize> {
+    let pairs: Vec<(String, Arc<MemoryTracker>)> = trackers
+        .iter()
+        .filter_map(|t| Some((t.container()?, t.clone())))
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
+    let out = docker_stats(&names, docker, timeout).await?;
+    let samples = parse_stats(&out);
+    for (name, tracker) in &pairs {
+        if let Some(mb) = samples.get(name) {
+            tracker.record(*mb);
+        }
+    }
+    Some(samples.len())
+}
+
+/// Runs `docker stats --no-stream --no-trunc --format '{{.Name}} {{.MemUsage}}'`
+/// for the given containers (one Docker call for all), bounded by `timeout`.
+pub async fn docker_stats(names: &[&str], docker: &str, timeout: Duration) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(docker);
+    cmd.args([
+        "stats",
+        "--no-stream",
+        "--no-trunc",
+        "--format",
+        "{{.Name}} {{.MemUsage}}",
+    ])
+    .args(names)
+    .stdin(std::process::Stdio::null());
+    let out = tokio::time::timeout(timeout, cmd.output())
         .await
+        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_stats_out(&text, container)
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Parses one line `<name> <used> / <limit>` (from `docker stats --format
 /// '{{.Name}} {{.MemUsage}}'`). Returns the used memory in MB for `container`.
 /// Handles `MiB`, `GiB`, `KiB`, `kB`, `MB`, `GB` (and IEC variants); Docker's
 /// `--no-trunc` prints `123.4MiB / 3GiB` or `123.4MB / 3GB`.
+#[cfg(test)]
 pub fn parse_stats_out(text: &str, container: &str) -> Option<u64> {
     for line in text.lines() {
         let line = line.trim();
@@ -116,7 +138,6 @@ pub fn parse_stats_out(text: &str, container: &str) -> Option<u64> {
 
 /// Parses the whole output of `docker stats --format '{{.Name}} {{.MemUsage}}'`
 /// (one line per container) into `name → used MB`.
-#[cfg(test)]
 pub fn parse_stats(text: &str) -> std::collections::HashMap<String, u64> {
     let mut out = std::collections::HashMap::new();
     for line in text.lines() {
@@ -262,5 +283,57 @@ mod tests {
         t.record(300);
         t.record(200);
         assert_eq!(t.peak_mb(), Some(300));
+        assert_eq!(
+            t.sample(),
+            MemorySample {
+                current_mb: Some(200),
+                peak_mb: Some(300)
+            }
+        );
+    }
+
+    #[test]
+    fn empty_tracker_has_no_samples() {
+        let t = MemoryTracker::new();
+        assert_eq!(
+            t.sample(),
+            MemorySample {
+                current_mb: None,
+                peak_mb: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sample_once_records_all_trackers() {
+        // A fake docker that prints two containers; sample_once must record
+        // each into its own tracker (no Docker in this test sandbox).
+        let dir = std::env::temp_dir().join(format!("cluster-mem-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake = dir.join("fake-docker");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'ai-cluster-w1-t1-a1-agent 123.4MiB / 3GiB'\necho 'ai-cluster-w1-t2-a1-agent 2.5GiB / 3GiB'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t1 = Arc::new(MemoryTracker::new());
+        t1.set_container(Some("ai-cluster-w1-t1-a1-agent".into()));
+        let t2 = Arc::new(MemoryTracker::new());
+        t2.set_container(Some("ai-cluster-w1-t2-a1-agent".into()));
+        let idle = Arc::new(MemoryTracker::new());
+        let n = sample_once(
+            fake.to_str().unwrap(),
+            &[t1.clone(), t2.clone(), idle.clone()],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(n, Some(2));
+        assert_eq!(t1.sample().current_mb, Some(123));
+        assert_eq!(t2.sample().current_mb, Some(2560));
+        assert_eq!(t2.peak_mb(), Some(2560));
+        assert_eq!(idle.sample().current_mb, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -121,6 +121,8 @@ async fn main() -> Result<()> {
     tracing::info!(name = %w.cfg.name, instance = %w.instance, master = %w.cfg.master_url, slots = w.cfg.slots, "cluster-worker started");
 
     tokio::spawn(heartbeat_loop(w.clone()));
+    tokio::spawn(memory_loop(w.clone()));
+    cleanup_containers(&w.cfg).await;
     let claims = tokio::spawn(claim_loop(w.clone()));
 
     tokio::signal::ctrl_c().await?;
@@ -152,8 +154,8 @@ impl Worker {
     }
 
     async fn heartbeat(&self) -> Result<()> {
-        // Sample the agent containers at most once per heartbeat (and only
-        // with Docker isolation: there is nothing to sample otherwise).
+        // Only read the samples the background memory loop recorded: the
+        // heartbeat must never wait on Docker.
         let tracked: Vec<(i64, i32, Option<Arc<MemoryTracker>>)> = self
             .running
             .lock()
@@ -163,10 +165,7 @@ impl Worker {
             .collect();
         let mut running: Vec<RunningTask> = Vec::with_capacity(tracked.len());
         for (id, attempt, memory) in tracked {
-            let sample = match &memory {
-                Some(m) => m.sample(&self.cfg.agent.docker).await,
-                None => Default::default(),
-            };
+            let sample = memory.as_ref().map(|m| m.sample()).unwrap_or_default();
             let mut activity = {
                 let running = self.running.lock().unwrap();
                 running
@@ -296,6 +295,67 @@ async fn heartbeat_loop(w: Arc<Worker>) {
             tracing::warn!("heartbeat failed: {e:#}");
         }
     }
+}
+
+/// Samples the memory of all running agent containers in the background, in
+/// one `docker stats` call per round, so the heartbeat never blocks on Docker.
+async fn memory_loop(w: Arc<Worker>) {
+    if w.cfg.agent.isolation != config::Isolation::Docker {
+        return;
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tokio::select! {
+            _ = w.shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let trackers: Vec<Arc<MemoryTracker>> = w
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|(_, _, _, m)| m.clone())
+            .collect();
+        let _ = memory::sample_once(&w.cfg.agent.docker, &trackers, Duration::from_secs(8)).await;
+    }
+}
+
+/// Removes containers left over by a previous process with this worker name
+/// (crash, `kill -9`, OOM, reboot): every container gets the label
+/// `ai-cluster-worker=<name>`. The master refuses two live processes with one
+/// name, so none of these can be another running worker's.
+pub(crate) async fn cleanup_containers(cfg: &Config) {
+    if cfg.agent.isolation != config::Isolation::Docker {
+        return;
+    }
+    let docker = &cfg.agent.docker;
+    let filter = format!("label=ai-cluster-worker={}", cfg.name);
+    let out = match tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(docker)
+            .args(["ps", "-a", "-q", "--filter", &filter])
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) if o.status.success() => o,
+        _ => return,
+    };
+    let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut cmd = tokio::process::Command::new(docker);
+    cmd.args(["rm", "-f"])
+        .args(&ids)
+        .stdin(std::process::Stdio::null());
+    let _ = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await;
+    tracing::info!(count = ids.len(), worker = %cfg.name, "removed leftover containers");
 }
 
 async fn claim_loop(w: Arc<Worker>) {

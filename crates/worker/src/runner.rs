@@ -547,6 +547,7 @@ impl Runner<'_> {
         };
         // The key only for the agent run; verify gets the same image, not the key.
         let llm = self.a.llm.as_ref().filter(|_| agent_events);
+        let has_llm = llm.is_some();
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
         // Caches live on the host, scoped to this repository: create them
         // before Docker so the mount points are owned by the worker user.
@@ -568,7 +569,7 @@ impl Runner<'_> {
                     &container,
                     image,
                     argv,
-                    llm,
+                    has_llm,
                     meta,
                     gid,
                     agent_events,
@@ -702,7 +703,7 @@ fn docker_run_args(
     container: &str,
     image: &str,
     argv: &[String],
-    llm: Option<&cluster_protocol::LlmEndpoint>,
+    has_llm: bool,
     uid: u32,
     gid: u32,
     agent_events: bool,
@@ -715,6 +716,8 @@ fn docker_run_args(
         "--name".into(),
         container.into(),
     ];
+    // Label so leftovers from a dead worker can be removed at start-up.
+    a.extend(["--label".into(), format!("ai-cluster-worker={}", cfg.name)]);
     a.extend(["--user".into(), format!("{uid}:{gid}")]);
     a.extend(["--cpus".into(), cpus.to_string()]);
     a.extend(["--cpu-shares".into(), ag.cpu_shares.to_string()]);
@@ -745,14 +748,13 @@ fn docker_run_args(
         a.extend(["-e".into(), var.clone()]);
     }
     a.extend(ag.cache_docker_args(&cfg.workspace_dir, repo_name));
-    if let Some(llm) = llm {
+    if has_llm {
         a.extend([
             "-e".into(),
             "OPENCODE_CONFIG=/workspace/.cluster/opencode.json".into(),
             "-e".into(),
             agent_output::KEY_ENV.into(),
         ]);
-        let _ = llm;
     }
     a.push(image.to_string());
     a.extend(argv.iter().cloned());
@@ -1097,7 +1099,7 @@ cpus = 1.5
             "ai-cluster-w1-t1-a1-agent",
             "img",
             &argv,
-            None,
+            false,
             1000,
             1000,
             true,
@@ -1113,6 +1115,8 @@ cpus = 1.5
             args[pos("--name").unwrap() + 1],
             "ai-cluster-w1-t1-a1-agent"
         );
+        let label = pos("--label").unwrap();
+        assert_eq!(args[label + 1], "ai-cluster-worker=w1");
     }
 
     #[test]
