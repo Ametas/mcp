@@ -282,6 +282,12 @@ merge the base. Do it automatically.
 2048 МБ, 3 CPU»), отсюда 2 ГБ. Сначала проверить, где ставили 3 ГБ; если в форме песочницы,
 то значение не сохранилось, и это отдельный баг формы.
 
+Вторая путаница: на карточке воркера «память агентов 0 ГБ из 5.7 ГБ» читается как «~3 ГБ на
+каждый из 2 слотов», а в песочнице написано 2 ГБ. На самом деле 5.7 ГБ — общий бюджет воркера
+на всех агентов (RAM минус запас), а 2 ГБ — жёсткий лимит одного агента этой песочницы.
+Карточка должна это говорить прямо: например «резерв 2 / 5.7 ГБ · rust: 2 ГБ на задачу,
+влезает 2».
+
 **title:** Agent memory: report real usage next to the reservation, and make the limit's source visible
 
 **spec:**
@@ -301,6 +307,9 @@ tasks without a sandbox; nothing in the UI says so.
   and reports per task the current and peak memory in MB in the heartbeat (`#[serde(default)]`
   fields, `None` with isolation "none"). The master keeps the peak in `tasks` (migration) and
   the latest value in memory or the activity JSON.
+- The worker card shows the total agent budget (`memory_capacity_mb`) as a budget, not as
+  per-slot memory: "резерв Y / C ГБ", and for each enabled sandbox how much one task takes and
+  how many such tasks fit (`floor(C / memory_mb)`, capped by the worker's slots).
 - Admin and `cluster_status`/`get_task`: show "используется X / зарезервировано Y" per worker
   and per running task, and the peak in the task's report, so a too small or too large
   `memory_mb` is visible. Say in the sandbox form that the memory value is the hard container
