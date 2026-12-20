@@ -2,7 +2,7 @@
 //! the project builds without a live database.
 
 use chrono::{DateTime, Utc};
-use cluster_protocol::{Heartbeat, TaskStatus};
+use cluster_protocol::{Activity, Heartbeat, TaskStatus};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool, types::Json};
 
@@ -42,6 +42,8 @@ pub struct TaskRow {
     pub key_id: Option<i32>,
     /// Only this worker may run the task.
     pub pinned_worker: Option<String>,
+    /// Live progress while the task is running.
+    pub activity: Option<Json<Activity>>,
 }
 
 impl TaskRow {
@@ -54,7 +56,7 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id, pinned_worker";
+    sandbox, key_id, pinned_worker, activity";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -245,7 +247,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
     };
     let row: Option<TaskRow> = sqlx::query_as(&format!(
         "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, key_id = $4, memory_mb = $5, \
-             started_at = now(), updated_at = now(), failure_reason = NULL, \
+             started_at = now(), updated_at = now(), failure_reason = NULL, activity = NULL, \
              lease_until = now() + make_interval(secs => $2) \
          WHERE id = $3 AND status = 'queued' \
          RETURNING {TASK_COLS}"
@@ -290,16 +292,24 @@ pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<
 
     let ids: Vec<i64> = hb.running.iter().map(|r| r.task_id).collect();
     let attempts: Vec<i32> = hb.running.iter().map(|r| r.attempt).collect();
-    // Extend leases where the worker still owns the run.
+    let activities: Vec<Option<Json<Activity>>> = hb
+        .running
+        .iter()
+        .map(|r| r.activity.clone().map(Json))
+        .collect();
+    // Extend leases where the worker still owns the run, and store live
+    // progress when the worker reports it (old workers send none).
     sqlx::query(
-        "UPDATE tasks t SET lease_until = now() + make_interval(secs => $2) \
-         FROM unnest($3::bigint[], $4::int[]) AS r(id, attempt) \
+        "UPDATE tasks t SET lease_until = now() + make_interval(secs => $2), \
+             activity = COALESCE(r.activity, t.activity) \
+         FROM unnest($3::bigint[], $4::int[], $5::jsonb[]) AS r(id, attempt, activity) \
          WHERE t.id = r.id AND t.attempt = r.attempt AND t.worker = $1 AND t.status = 'running'",
     )
     .bind(&hb.worker)
     .bind(lease_sec as f64)
     .bind(&ids)
     .bind(&attempts)
+    .bind(&activities)
     .execute(db)
     .await?;
     // Anything else the worker is running is no longer its job.
@@ -334,7 +344,7 @@ pub async fn reap_expired(db: &Db, max_attempts: i32) -> sqlx::Result<u64> {
              status = CASE WHEN attempt >= $1 THEN 'failed' ELSE 'queued' END, \
              failure_reason = CASE WHEN attempt >= $1 THEN 'worker_lost' ELSE NULL END, \
              finished_at = CASE WHEN attempt >= $1 THEN now() ELSE NULL END, \
-             lease_until = NULL, updated_at = now() \
+             lease_until = NULL, activity = NULL, updated_at = now() \
          WHERE status = 'running' AND lease_until < now() \
          RETURNING id, status, worker",
     )
@@ -444,7 +454,7 @@ pub async fn store_report(
     let res = sqlx::query(
         "UPDATE tasks SET status = $1, failure_reason = $2, report = $3, \
              diff = CASE WHEN $4::text IS NULL THEN diff ELSE $4 END, \
-             head_sha = COALESCE($5, head_sha), lease_until = NULL, updated_at = now(), \
+             head_sha = COALESCE($5, head_sha), lease_until = NULL, activity = NULL, updated_at = now(), \
              finished_at = CASE WHEN $8 THEN now() ELSE NULL END \
          WHERE id = $6 AND attempt = $7 AND status = 'running'",
     )
@@ -473,7 +483,7 @@ pub async fn set_pr(db: &Db, id: i64, number: i32, url: &str) -> sqlx::Result<()
 
 pub async fn fail(db: &Db, id: i64, reason: &str) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE tasks SET status = 'failed', failure_reason = $2, finished_at = now(), updated_at = now() \
+        "UPDATE tasks SET status = 'failed', failure_reason = $2, finished_at = now(), updated_at = now(), activity = NULL \
          WHERE id = $1",
     )
     .bind(id)
@@ -488,7 +498,7 @@ pub async fn request_changes(db: &Db, id: i64, feedback: &str) -> sqlx::Result<O
     let mut tx = db.begin().await?;
     let iteration: Option<i32> = sqlx::query_scalar(
         "UPDATE tasks SET status = 'queued', iteration = iteration + 1, attempt = 0, failure_reason = NULL, \
-             worker = NULL, finished_at = NULL, updated_at = now() \
+             worker = NULL, finished_at = NULL, activity = NULL, updated_at = now() \
          WHERE id = $1 AND status IN ('review', 'failed') RETURNING iteration",
     )
     .bind(id)
@@ -516,7 +526,7 @@ pub async fn request_changes(db: &Db, id: i64, feedback: &str) -> sqlx::Result<O
 
 pub async fn mark_merged(db: &Db, id: i64, merge_sha: &str) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE tasks SET status = 'merged', merge_sha = $2, finished_at = now(), updated_at = now() \
+        "UPDATE tasks SET status = 'merged', merge_sha = $2, finished_at = now(), updated_at = now(), activity = NULL \
          WHERE id = $1",
     )
     .bind(id)
@@ -531,7 +541,7 @@ pub async fn cancel(db: &Db, id: i64, reason: &str) -> sqlx::Result<Option<TaskR
     let before = get_task(db, id).await?;
     let res = sqlx::query(
         "UPDATE tasks SET status = 'cancelled', failure_reason = $2, lease_until = NULL, \
-             finished_at = now(), updated_at = now() \
+             finished_at = now(), updated_at = now(), activity = NULL \
          WHERE id = $1 AND status IN ('queued', 'running', 'review', 'failed')",
     )
     .bind(id)

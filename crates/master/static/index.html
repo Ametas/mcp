@@ -50,6 +50,8 @@
   .events div { padding: 3px 0; border-bottom: 1px dashed var(--line); }
   .events div:last-child { border-bottom: 0; }
   .err { color: var(--bad); }
+  .act { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+  .act .stall { color: var(--warn); }
   .gh form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-top: 10px; }
   .gh label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
   .gh input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 220px; }
@@ -370,9 +372,15 @@ function render(d) {
     const reason = t.failure_reason ? `<div class="err">${esc(t.failure_reason)}</div>` : "";
     const meta = t.files != null ? `<div class="muted">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
       : `<div class="muted">${esc(t.repo)}</div>`;
+    const act = t.activity ? (() => {
+      const a = t.activity;
+      const tail = [a.phase, ...(a.tail || [])].join("\n");
+      const stall = a.stalled ? ` · <span class="stall">${esc(a.stalled)}</span>` : "";
+      return `<div class="act" title="${esc(tail)}">${esc(a.phase)}${a.steps ? " · шаг " + a.steps : ""}${a.last_line ? " · " + esc(a.last_line) : ""}${stall}</div>`;
+    })() : "";
     return `<tr>
       <td class="num">${t.id}</td>
-      <td>${esc(t.title)}${it}${meta}${reason}</td>
+      <td>${esc(t.title)}${it}${meta}${act}${reason}</td>
       <td><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
       <td>${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
       <td>${v}</td><td>${cost}</td><td>${pr}</td>
