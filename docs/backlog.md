@@ -1,11 +1,11 @@
 # Задачи для агентов
 
 Готовые постановки для `submit_task` (репозиторий `Ametas/mcp`, песочница `rust`).
-Ставить **по одной**: обе задачи меняют одни и те же файлы воркера и протокола, а
+Ставить **по одной**: задачи меняют одни и те же файлы воркера и протокола, а
 доработка агента продолжает старую ветку без rebase на свежий `main`, так что вторая,
 поставленная параллельно, после мержа первой получит конфликт.
 
-Общая проверка для обеих:
+Общая проверка для всех:
 
 ```
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace
@@ -94,6 +94,50 @@ the second process, without flagging a normal restart.
   with 409 within two heartbeats, the first one keeps working and keeps its running tasks.
 - Tests for the instance-selection logic as a pure function (no database needed).
 - Old workers without `instance` in their requests keep working.
+
+**verify_cmd:** the common check above.
+
+---
+
+## 3. Живой лог сборки песочниц
+
+**title:** Live build logs and progress for sandbox images
+
+**spec:**
+
+While a sandbox image builds, nothing shows what is going on: the worker collects the whole
+`docker build` output and keeps only its tail, and only when the build fails. Successful
+builds are not logged at all. Make builds observable on the worker and in the admin.
+
+- Worker (`crates/worker/src/images.rs`, `Images::docker` and its callers):
+  - stream stdout and stderr of `docker build` / `docker pull` line by line into
+    `<workspace_dir>/.images/<hash>/build.log` (base image: `.images/base/build.log`),
+    truncating the file when a new build of that hash starts, so `tail -f` works during the build;
+  - keep the last line of output in memory for the status (below), and the last 40 lines
+    for the error on failure (as now);
+  - log to the journal when a build starts (already), finishes (`image ready`, with duration
+    in seconds) and fails (with duration), for both the base image and sandbox images;
+  - keep the timeout and kill-on-timeout behaviour.
+- Protocol (`crates/protocol/src/lib.rs`, `BuildStatus`): add `#[serde(default)]`
+  `started_at_unix: Option<u64>` (set while building), `duration_sec: Option<u64>` (set when
+  ready or failed) and `last_line: Option<String>` (while building). Old masters/workers must
+  still deserialize.
+- Master: store the new fields in `sandbox_builds` (new migration), include them in
+  `/api/overview` builds.
+- Admin (`crates/master/static/index.html`, `buildCell`): while building, show elapsed time
+  (e.g. `⏳ worker-01 · 3 мин`) and the last line as the tooltip; when ready or failed, show the
+  build duration in the tooltip next to the tools or the error.
+- Document in `docs/INSTALL.md` (sandboxes section, and the troubleshooting table) where the
+  log is: `tail -f <workspace_dir>/.images/<hash>/build.log`; the hash is the part after `:` in
+  the image tag, also visible in `journalctl -u cluster-worker`.
+
+**acceptance:**
+
+- During a build, `build.log` grows line by line (not only at the end).
+- The journal has a start line and a finish line with duration for every build, successful or not.
+- The admin shows elapsed time for a running build and duration after it finishes.
+- Unit test for the line handling (writing to the log file and keeping the last line /
+  last N lines) without Docker, e.g. by streaming from a fake process such as `sh -c 'echo a; echo b'`.
 
 **verify_cmd:** the common check above.
 
