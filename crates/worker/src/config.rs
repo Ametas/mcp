@@ -137,9 +137,9 @@ pub struct AgentConfig {
     /// when the first task needs one.
     #[serde(default = "default_true")]
     pub prebuild: bool,
-    /// Per-worker caches shared by all tasks on this worker: cache name to
-    /// the environment variable that points the tool at its cache directory.
-    /// Defaults to cargo, npm and pip; `caches = {}` disables caching.
+    /// Per-repository caches on this worker: cache name to the environment
+    /// variable that points the tool at its cache directory. Defaults to
+    /// cargo, npm and pip; `caches = {}` disables caching.
     #[serde(default = "default_caches")]
     pub caches: BTreeMap<String, String>,
 }
@@ -228,10 +228,11 @@ fn default_verify_timeout_min() -> u64 {
     15
 }
 
-/// A tool cache shared by all tasks on this worker.
+/// A tool cache kept by this worker for one repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cache {
-    /// Cache name: on the host the directory is `<workspace_dir>/.cache/<name>`.
+    /// Cache name: on the host the directory is
+    /// `<workspace_dir>/.cache/<repo>/<name>`.
     pub name: String,
     /// Environment variable the tool reads its cache directory from.
     pub env: String,
@@ -241,23 +242,43 @@ pub struct Cache {
     pub container: String,
 }
 
+/// Directory name a repository's caches live under: `owner/name` → `owner__name`.
+/// `None` when it could escape `<workspace_dir>/.cache`.
+fn repo_cache_dir(repo: &str) -> Option<String> {
+    let dir = repo.replace('/', "__");
+    let ok = !dir.is_empty()
+        && !dir.starts_with('.')
+        && dir
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    ok.then_some(dir)
+}
+
 impl AgentConfig {
-    /// Caches shared by every task on this worker, in name order.
-    pub fn caches(&self, workspace_dir: &Path) -> Vec<Cache> {
+    /// Caches for one repository's tasks, in name order. Caches are scoped
+    /// per repository, so one repository's agent can never poison another's.
+    pub fn caches(&self, workspace_dir: &Path, repo: &str) -> Vec<Cache> {
+        let Some(dir) = repo_cache_dir(repo) else {
+            tracing::warn!(
+                repo,
+                "repository name has unexpected characters: no dependency caches for this run"
+            );
+            return Vec::new();
+        };
         self.caches
             .iter()
             .map(|(name, env)| Cache {
                 name: name.clone(),
                 env: env.clone(),
-                host: workspace_dir.join(".cache").join(name),
+                host: workspace_dir.join(".cache").join(&dir).join(name),
                 container: format!("/cache/{name}"),
             })
             .collect()
     }
 
     /// Docker arguments that mount the caches and point the tools at them.
-    pub fn cache_docker_args(&self, workspace_dir: &Path) -> Vec<String> {
-        self.caches(workspace_dir)
+    pub fn cache_docker_args(&self, workspace_dir: &Path, repo: &str) -> Vec<String> {
+        self.caches(workspace_dir, repo)
             .into_iter()
             .flat_map(|c| {
                 [
@@ -353,14 +374,14 @@ mod tests {
     #[test]
     fn cache_docker_args() {
         let ag = agent("[caches]\ncargo = \"CARGO_HOME\"\nnpm = \"npm_config_cache\"\n");
-        let args = ag.cache_docker_args(Path::new("/work"));
+        let args = ag.cache_docker_args(Path::new("/work"), "owner/name");
         let expected = [
             "-v",
-            "/work/.cache/cargo:/cache/cargo",
+            "/work/.cache/owner__name/cargo:/cache/cargo",
             "-e",
             "CARGO_HOME=/cache/cargo",
             "-v",
-            "/work/.cache/npm:/cache/npm",
+            "/work/.cache/owner__name/npm:/cache/npm",
             "-e",
             "npm_config_cache=/cache/npm",
         ];
@@ -368,10 +389,33 @@ mod tests {
     }
 
     #[test]
+    fn caches_are_per_repository() {
+        let ag = agent("[caches]\ncargo = \"CARGO_HOME\"\n");
+        let a = ag.caches(Path::new("/work"), "alice/one");
+        let b = ag.caches(Path::new("/work"), "alice/two");
+        assert_ne!(a[0].host, b[0].host);
+        assert_eq!(a[0].host, Path::new("/work/.cache/alice__one/cargo"));
+        assert_eq!(b[0].host, Path::new("/work/.cache/alice__two/cargo"));
+        assert_eq!(a[0].container, "/cache/cargo");
+    }
+
+    #[test]
+    fn bad_repository_gets_no_caches() {
+        let ag = agent("[caches]\ncargo = \"CARGO_HOME\"\n");
+        for repo in [".hidden/repo", "owner/na me", "owner/naïve", ""] {
+            assert!(ag.caches(Path::new("/work"), repo).is_empty(), "{repo:?}");
+            assert!(ag.cache_docker_args(Path::new("/work"), repo).is_empty());
+        }
+    }
+
+    #[test]
     fn no_caches() {
         let ag = agent("caches = {}\n");
-        assert!(ag.caches(Path::new("/work")).is_empty());
-        assert!(ag.cache_docker_args(Path::new("/work")).is_empty());
+        assert!(ag.caches(Path::new("/work"), "owner/name").is_empty());
+        assert!(
+            ag.cache_docker_args(Path::new("/work"), "owner/name")
+                .is_empty()
+        );
     }
 
     #[test]

@@ -474,9 +474,9 @@ impl Runner<'_> {
         // The key only for the agent run; verify gets the same image, not the key.
         let llm = self.a.llm.as_ref().filter(|_| agent_events);
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
-        // Caches live on the host for all tasks on this worker: create them
+        // Caches live on the host, scoped to this repository: create them
         // before Docker so the mount points are owned by the worker user.
-        let caches = ag.caches(&self.cfg.workspace_dir);
+        let caches = ag.caches(&self.cfg.workspace_dir, &self.a.repo);
         for cache in &caches {
             tokio::fs::create_dir_all(&cache.host)
                 .await
@@ -505,7 +505,7 @@ impl Runner<'_> {
                     // `-e NAME` makes docker read the value from our environment.
                     c.args(["-e", var]);
                 }
-                c.args(ag.cache_docker_args(&self.cfg.workspace_dir));
+                c.args(ag.cache_docker_args(&self.cfg.workspace_dir, &self.a.repo));
                 if let Some(llm) = llm {
                     c.args(["-e", "OPENCODE_CONFIG=/workspace/.cluster/opencode.json"])
                         .args(["-e", agent_output::KEY_ENV])

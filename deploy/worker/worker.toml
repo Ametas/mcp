@@ -37,9 +37,10 @@ verify_timeout_min = 15
 build_timeout_min = 30                 # limit for building one sandbox image
 prebuild = true                        # build announced sandboxes before the first task needs them
 # docker = "docker"                    # Docker CLI
-# Per-worker caches shared by all tasks on this worker: cache name (directory
-# <workspace_dir>/.cache/<name> on the host, /cache/<name> in Docker) → the
-# environment variable the tool reads its cache dir from. caches = {} disables.
+# Per-worker caches, scoped per repository so one repository's tasks never share
+# them with another's: cache name (directory <workspace_dir>/.cache/<repo>/<name>
+# on the host, /cache/<name> in Docker) → the environment variable the tool
+# reads its cache dir from. caches = {} disables.
 # [agent.caches]
 # cargo = "CARGO_HOME"
 # npm = "npm_config_cache"
