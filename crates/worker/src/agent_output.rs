@@ -5,7 +5,7 @@
 //! cost and tokens of `step_finish` events and turn the rest into a short,
 //! readable log (the raw stream is mostly noise for a reviewer).
 
-use cluster_protocol::{LlmEndpoint, Usage};
+use cluster_protocol::{ApiFormat, LlmEndpoint, Usage};
 use serde_json::{Value, json};
 
 /// Provider id the generated config registers; the model is `cluster/<model>`.
@@ -29,6 +29,26 @@ pub fn opencode_config(llm: &LlmEndpoint) -> Value {
     if let (Some(c), Some(o)) = (llm.context_limit, llm.output_limit) {
         model["limit"] = json!({ "context": c, "output": o });
     }
+    let key = format!("{{env:{KEY_ENV}}}");
+    let base = llm.base_url.trim_end_matches('/');
+    let (npm, options) = match llm.api_format {
+        ApiFormat::OpenaiChat => (
+            "@ai-sdk/openai-compatible",
+            json!({ "baseURL": base, "apiKey": key }),
+        ),
+        ApiFormat::OpenaiResponses => ("@ai-sdk/openai", json!({ "baseURL": base, "apiKey": key })),
+        // Providers document the Anthropic base like Claude Code's
+        // ANTHROPIC_BASE_URL (without /v1); the SDK posts to `<baseURL>/messages`.
+        // The key goes in both headers resellers use for this format.
+        ApiFormat::Anthropic => (
+            "@ai-sdk/anthropic",
+            json!({
+                "baseURL": if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") },
+                "apiKey": key,
+                "headers": { "Authorization": format!("Bearer {key}") }
+            }),
+        ),
+    };
     json!({
         "$schema": "https://opencode.ai/config.json",
         "autoupdate": false,
@@ -36,9 +56,9 @@ pub fn opencode_config(llm: &LlmEndpoint) -> Value {
         "permission": { "edit": "allow", "bash": "allow", "webfetch": "deny" },
         "provider": {
             PROVIDER: {
-                "npm": "@ai-sdk/openai-compatible",
+                "npm": npm,
                 "name": llm.key_name,
-                "options": { "baseURL": llm.base_url, "apiKey": format!("{{env:{KEY_ENV}}}") },
+                "options": options,
                 "models": { llm.model.clone(): model }
             }
         }
@@ -102,9 +122,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_per_api_format() {
+        let mut llm = LlmEndpoint {
+            key_name: "crassus".into(),
+            api_format: ApiFormat::Anthropic,
+            base_url: "https://crassusmarket.xyz/".into(),
+            api_key: "secret".into(),
+            model: "deepseek-v4.1-flash-1214".into(),
+            context_limit: None,
+            output_limit: None,
+            price_input: 0.0,
+            price_output: 0.0,
+        };
+        let p = opencode_config(&llm)["provider"]["cluster"].clone();
+        assert_eq!(p["npm"], "@ai-sdk/anthropic");
+        assert_eq!(p["options"]["baseURL"], "https://crassusmarket.xyz/v1");
+        assert_eq!(
+            p["options"]["headers"]["Authorization"],
+            "Bearer {env:CLUSTER_LLM_API_KEY}"
+        );
+        llm.base_url = "https://x.example/v1".into();
+        assert_eq!(
+            opencode_config(&llm)["provider"]["cluster"]["options"]["baseURL"],
+            "https://x.example/v1"
+        );
+        llm.api_format = ApiFormat::OpenaiResponses;
+        let p = opencode_config(&llm)["provider"]["cluster"].clone();
+        assert_eq!(p["npm"], "@ai-sdk/openai");
+        assert_eq!(p["options"]["baseURL"], "https://x.example/v1");
+        assert!(!opencode_config(&llm).to_string().contains("secret"));
+    }
+
+    #[test]
     fn config_keeps_key_out() {
         let llm = LlmEndpoint {
             key_name: "ahub-1".into(),
+            api_format: ApiFormat::OpenaiChat,
             base_url: "https://aethel-store.com/v1".into(),
             api_key: "sk-ahub-secret".into(),
             model: "deepseek-v4.1-flash-1214-uncensored".into(),

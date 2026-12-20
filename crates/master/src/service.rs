@@ -38,6 +38,7 @@ impl AppState {
         let llm = match (task.key_id, &task.model) {
             (Some(id), Some(model)) => catalog::key(&self.db, id).await?.map(|k| LlmEndpoint {
                 key_name: k.name,
+                api_format: cluster_protocol::ApiFormat::parse(&k.api_format).unwrap_or_default(),
                 base_url: k.base_url,
                 api_key: k.api_key,
                 model: model.clone(),

@@ -78,6 +78,7 @@
   dialog label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
   dialog label.wide { grid-column: 1 / -1; }
   dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--fg); font-size: 14px; }
+  dialog select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
   dialog input, dialog textarea { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line);
            border-radius: 6px; padding: 6px 8px; }
   dialog textarea { min-height: 60px; resize: vertical; }
@@ -142,6 +143,11 @@
     <label>Имя<input name="name" required placeholder="ahub-1"></label>
     <label>Одновременных запросов<input name="max_concurrent" type="number" min="1" max="64" value="4" required></label>
     <label class="wide">Base URL<input name="base_url" required placeholder="https://aethel-store.com/v1"></label>
+    <label class="wide">Формат API<select name="api_format">
+      <option value="openai-chat">OpenAI chat completions (…/v1/chat/completions) — большинство реселлеров</option>
+      <option value="anthropic">Anthropic messages (/v1/messages) — Base URL как для Claude Code, без /v1</option>
+      <option value="openai-responses">OpenAI responses (…/v1/responses)</option>
+    </select></label>
     <label class="wide">Ключ<input name="api_key" type="password" autocomplete="off" placeholder="sk-…"></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required placeholder="deepseek-v4.1-flash-1214-uncensored"></textarea></label>
     <label><span>Цена входа за 1M, <span class="cur"></span></span><input name="price_input" type="number" step="any" min="0" value="0"></label>
@@ -212,7 +218,7 @@ function renderCatalog(d) {
     <thead><tr><th>Ключ</th><th>Модели</th><th>Занято</th><th>Цена за 1M</th><th>Потрачено</th><th></th></tr></thead>
     <tbody>${d.keys.map(k => `<tr>
       <td><b>${esc(k.name)}</b>${k.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
-        <div class="muted">${esc(k.base_url)} · ${esc(k.api_key_masked)}</div></td>
+        <div class="muted">${esc(k.base_url)} · ${esc(k.api_format)} · ${esc(k.api_key_masked)}</div></td>
       <td>${k.models.map(m => `<div>${esc(m)}</div>`).join("")}</td>
       <td>${k.busy}/${k.max_concurrent}<div class="bar">${Array.from({length: Math.min(k.max_concurrent, 16)}, (_, i) =>
         `<i class="${i < k.busy ? "on" : ""}"></i>`).join("")}</div></td>
@@ -272,7 +278,7 @@ function editKey(id) {
   document.getElementById("keyTitle").textContent = k ? "Ключ " + k.name : "Новый ключ";
   f.api_key.placeholder = k ? "пусто: оставить " + k.api_key_masked : "sk-…";
   if (k) {
-    f.name.value = k.name; f.base_url.value = k.base_url; f.models.value = k.models.join("\n");
+    f.name.value = k.name; f.base_url.value = k.base_url; f.api_format.value = k.api_format; f.models.value = k.models.join("\n");
     f.max_concurrent.value = k.max_concurrent; f.price_input.value = k.price_input; f.price_output.value = k.price_output;
     f.context_limit.value = k.context_limit ?? ""; f.output_limit.value = k.output_limit ?? ""; f.enabled.checked = k.enabled;
   }
@@ -282,7 +288,7 @@ document.getElementById("keyForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target;
   const body = {
-    name: f.name.value, base_url: f.base_url.value, api_key: f.api_key.value, models: listOf(f.models.value),
+    name: f.name.value, base_url: f.base_url.value, api_format: f.api_format.value, api_key: f.api_key.value, models: listOf(f.models.value),
     max_concurrent: Number(f.max_concurrent.value), price_input: Number(f.price_input.value || 0),
     price_output: Number(f.price_output.value || 0), context_limit: numOrNull(f.context_limit.value),
     output_limit: numOrNull(f.output_limit.value), enabled: f.enabled.checked,

@@ -169,6 +169,9 @@ pub struct Assignment {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LlmEndpoint {
     pub key_name: String,
+    /// The API the endpoint speaks.
+    #[serde(default)]
+    pub api_format: ApiFormat,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -177,6 +180,38 @@ pub struct LlmEndpoint {
     /// Price per 1M tokens, in the cluster's currency (0 = unknown).
     pub price_input: f64,
     pub price_output: f64,
+}
+
+/// Wire format of a model endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiFormat {
+    /// OpenAI chat completions (`<base>/chat/completions`); most resellers.
+    #[default]
+    OpenaiChat,
+    /// OpenAI Responses API (`<base>/responses`).
+    OpenaiResponses,
+    /// Anthropic Messages API (`<base>/v1/messages`).
+    Anthropic,
+}
+
+impl ApiFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiFormat::OpenaiChat => "openai-chat",
+            ApiFormat::OpenaiResponses => "openai-responses",
+            ApiFormat::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "openai-chat" => ApiFormat::OpenaiChat,
+            "openai-responses" => ApiFormat::OpenaiResponses,
+            "anthropic" => ApiFormat::Anthropic,
+            _ => return None,
+        })
+    }
 }
 
 impl std::fmt::Debug for LlmEndpoint {

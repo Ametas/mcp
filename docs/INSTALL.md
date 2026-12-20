@@ -251,6 +251,8 @@ sudo journalctl -u cluster-worker -f
 | Цена входа / выхода за 1M | стоимость пакета ÷ объём, например 303 ₽ / 100M = `3.03` |
 | Контекст / макс. ответ | `128000` / `65536` |
 
+**Формат API** ключа зависит от провайдера: `OpenAI chat completions` (запросы на `<Base URL>/chat/completions`, большинство реселлеров, в том числе A-hub), `Anthropic messages` (Base URL как для Claude Code, без `/v1`: воркер сам обращается к `<Base URL>/v1/messages` и передаёт ключ и в `x-api-key`, и в `Authorization: Bearer`) или `OpenAI responses` (`<Base URL>/responses`). Пример: у crassus нет chat completions, только `https://crassusmarket.xyz` в формате Anthropic и `https://crassusmarket.xyz/v1` в формате responses — если выбрать chat completions, агент получит `404 page not found`.
+
 Ключей на одну модель можно добавить несколько: слоты складываются, задачи распределяются по свободным ключам. Валюта цен задаётся в `master.toml`: `currency = "₽"` (по умолчанию `$`).
 
 **Песочницы → «+ песочница».**

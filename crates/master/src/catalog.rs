@@ -19,6 +19,7 @@ pub struct KeyRow {
     pub id: i32,
     pub name: String,
     pub base_url: String,
+    pub api_format: String,
     pub api_key: String,
     pub models: Vec<String>,
     pub max_concurrent: i32,
@@ -35,6 +36,7 @@ pub struct KeyView {
     pub id: i32,
     pub name: String,
     pub base_url: String,
+    pub api_format: String,
     pub api_key_masked: String,
     pub models: Vec<String>,
     pub max_concurrent: i32,
@@ -102,6 +104,8 @@ pub struct BuildRow {
 pub struct KeyInput {
     pub name: String,
     pub base_url: String,
+    #[serde(default = "default_api_format")]
+    pub api_format: String,
     #[serde(default)]
     pub api_key: String,
     pub models: Vec<String>,
@@ -140,6 +144,9 @@ pub struct SandboxInput {
 
 fn yes() -> bool {
     true
+}
+fn default_api_format() -> String {
+    "openai-chat".into()
 }
 fn default_sandbox_memory() -> i32 {
     2048
@@ -195,6 +202,9 @@ impl KeyInput {
         }
         if !(self.base_url.starts_with("https://") || self.base_url.starts_with("http://")) {
             bail!("base URL должен начинаться с https://");
+        }
+        if cluster_protocol::ApiFormat::parse(&self.api_format).is_none() {
+            bail!("формат API: openai-chat, openai-responses или anthropic");
         }
         if creating && self.api_key.is_empty() {
             bail!("укажи сам ключ");
@@ -313,6 +323,7 @@ pub async fn key_views(db: &Db) -> sqlx::Result<Vec<KeyView>> {
                 busy: busy.get(&k.id).copied().unwrap_or(0),
                 name: k.name,
                 base_url: k.base_url,
+                api_format: k.api_format,
                 models: k.models,
                 max_concurrent: k.max_concurrent,
                 price_input: k.price_input,
@@ -331,8 +342,8 @@ pub async fn create_key(db: &Db, input: KeyInput) -> Result<i32> {
     let k = input.validate(true)?;
     let id: i32 = sqlx::query_scalar(
         "INSERT INTO provider_keys (name, base_url, api_key, models, max_concurrent, price_input, \
-             price_output, context_limit, output_limit, enabled) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id",
+             price_output, context_limit, output_limit, enabled, api_format) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
     )
     .bind(&k.name)
     .bind(&k.base_url)
@@ -344,6 +355,7 @@ pub async fn create_key(db: &Db, input: KeyInput) -> Result<i32> {
     .bind(k.context_limit)
     .bind(k.output_limit)
     .bind(k.enabled)
+    .bind(&k.api_format)
     .fetch_one(db)
     .await
     .map_err(unique_violation("ключ с таким именем уже есть"))?;
@@ -356,7 +368,7 @@ pub async fn update_key(db: &Db, id: i32, input: KeyInput) -> Result<()> {
         "UPDATE provider_keys SET name=$2, base_url=$3, \
              api_key = CASE WHEN $4 = '' THEN api_key ELSE $4 END, \
              models=$5, max_concurrent=$6, price_input=$7, price_output=$8, \
-             context_limit=$9, output_limit=$10, enabled=$11 \
+             context_limit=$9, output_limit=$10, enabled=$11, api_format=$12 \
          WHERE id = $1",
     )
     .bind(id)
@@ -370,6 +382,7 @@ pub async fn update_key(db: &Db, id: i32, input: KeyInput) -> Result<()> {
     .bind(k.context_limit)
     .bind(k.output_limit)
     .bind(k.enabled)
+    .bind(&k.api_format)
     .execute(db)
     .await
     .map_err(unique_violation("ключ с таким именем уже есть"))?;
