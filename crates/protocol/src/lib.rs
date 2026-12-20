@@ -141,6 +141,8 @@ pub struct VerifyResult {
 pub struct Report {
     pub task_id: i64,
     pub attempt: i32,
+    #[serde(default)]
+    pub iteration: i32,
     pub worker: String,
     pub outcome: Outcome,
     /// HEAD of `branch` after the push.
@@ -158,6 +160,30 @@ pub struct Report {
     pub verify: Option<VerifyResult>,
     pub error: Option<String>,
     pub duration_sec: u64,
+    /// Model the agent ran with.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Tokens and cost as reported by the agent, if it reports them.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+/// Token usage and cost of one agent run (summed over its steps).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub steps: u32,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.steps == 0 && self.cost_usd == 0.0
+    }
 }
 
 /// A worker asks for a git token right before it clones or pushes, so a long

@@ -69,6 +69,16 @@ pub enum Isolation {
     None,
 }
 
+/// What the agent prints on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFormat {
+    /// Plain text, kept as is in the log.
+    Text,
+    /// `opencode run --format json` events: gives cost and tokens.
+    OpencodeJson,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -78,10 +88,13 @@ pub struct AgentConfig {
     #[serde(default = "default_image")]
     pub image: String,
     /// Agent command. Placeholders: `{prompt}` (the prompt text), `{prompt_file}`
-    /// (path to it, relative to the repo), `{model}`.
+    /// (path to it, relative to the repo), `{model}`, `{task_id}`.
     #[serde(default = "default_command")]
     pub command: Vec<String>,
     pub default_model: String,
+    /// How to read the agent's stdout; must match `command`.
+    #[serde(default = "default_output")]
+    pub output: OutputFormat,
     /// Names of environment variables passed from the worker into the agent
     /// (API keys for the model provider). Values never appear on a command line.
     #[serde(default)]
@@ -129,9 +142,23 @@ fn default_image() -> String {
     "ai-cluster-agent:latest".into()
 }
 fn default_command() -> Vec<String> {
-    ["opencode", "run", "--model", "{model}", "{prompt}"]
-        .map(String::from)
-        .to_vec()
+    [
+        "opencode",
+        "run",
+        "--format",
+        "json",
+        "--auto",
+        "--title",
+        "task-{task_id}",
+        "--model",
+        "{model}",
+        "{prompt}",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+fn default_output() -> OutputFormat {
+    OutputFormat::OpencodeJson
 }
 fn default_cpus() -> f64 {
     1.5

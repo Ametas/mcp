@@ -50,6 +50,13 @@ impl AppState {
         let Some(task) = db::get_task(&self.db, report.task_id).await? else {
             bail!("task {} not found", report.task_id);
         };
+        // Count the spend first: even a stale or cancelled run cost money.
+        let iteration = if report.iteration > 0 {
+            report.iteration
+        } else {
+            task.iteration
+        };
+        db::record_usage(&self.db, task.id, iteration, &report).await?;
         let diff = std::mem::take(&mut report.diff);
         let diff = (!diff.is_empty()).then_some(diff);
 
@@ -201,6 +208,21 @@ pub fn report_markdown(task: &TaskRow, r: &Report) -> String {
         "**Задача #{}**, итерация {} · воркер `{}` · {} c",
         task.id, task.iteration, r.worker, r.duration_sec
     );
+    if let Some(u) = &r.usage {
+        let _ = writeln!(
+            s,
+            "Прогон: {} · {} токенов (вход {}, выход {}, из кэша {}){}",
+            fmt_usd(u.cost_usd),
+            fmt_tokens((u.input_tokens + u.output_tokens + u.reasoning_tokens) as i64),
+            fmt_tokens(u.input_tokens as i64),
+            fmt_tokens((u.output_tokens + u.reasoning_tokens) as i64),
+            fmt_tokens(u.cache_read_tokens as i64),
+            r.model
+                .as_deref()
+                .map(|m| format!(" · `{m}`"))
+                .unwrap_or_default()
+        );
+    }
     if task.iteration == 1 {
         let _ = writeln!(s, "\n### Постановка\n\n{}", task.spec.trim());
         if !task.acceptance.0.is_empty() {
@@ -250,6 +272,34 @@ pub fn report_markdown(task: &TaskRow, r: &Report) -> String {
         let _ = writeln!(s, "- … и ещё {}", r.files.len() - 60);
     }
     s
+}
+
+/// Midnight UTC today: the boundary for "today" in reports.
+pub fn start_of_today() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc()
+}
+
+/// `$0.0042` for small amounts, `$1.23` otherwise.
+pub fn fmt_usd(v: f64) -> String {
+    if v != 0.0 && v.abs() < 0.01 {
+        format!("${v:.4}")
+    } else {
+        format!("${v:.2}")
+    }
+}
+
+/// `950`, `12.3k`, `4.1M`.
+pub fn fmt_tokens(n: i64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n if n >= 1_000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
+    }
 }
 
 pub fn tail_lines(s: &str, n: usize) -> String {

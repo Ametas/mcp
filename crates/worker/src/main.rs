@@ -1,3 +1,4 @@
+mod agent_output;
 mod config;
 mod runner;
 
@@ -222,6 +223,7 @@ async fn execute(w: &Worker, a: Assignment) {
         a: &a,
         cancel,
         shutdown: w.shutdown.clone(),
+        usage: Default::default(),
     };
     let report = runner.run().await;
     if let Some(report) = report {

@@ -475,3 +475,100 @@ mod tests {
         assert_eq!(slug("fix: login (v2)"), "fix-login-v2");
     }
 }
+
+/// Summed cost and tokens.
+#[derive(Debug, Clone, Default, FromRow, Serialize)]
+pub struct UsageTotals {
+    pub cost_micro_usd: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub runs: i64,
+}
+
+impl UsageTotals {
+    pub fn cost_usd(&self) -> f64 {
+        self.cost_micro_usd as f64 / 1e6
+    }
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens + self.output_tokens + self.reasoning_tokens
+    }
+}
+
+const USAGE_SUMS: &str = "COALESCE(SUM(cost_micro_usd),0)::bigint AS cost_micro_usd, \
+    COALESCE(SUM(input_tokens),0)::bigint AS input_tokens, \
+    COALESCE(SUM(output_tokens),0)::bigint AS output_tokens, \
+    COALESCE(SUM(reasoning_tokens),0)::bigint AS reasoning_tokens, \
+    COALESCE(SUM(cache_read_tokens),0)::bigint AS cache_read_tokens, \
+    count(*) AS runs";
+
+/// Records one run's usage. Idempotent per (task, attempt, iteration), so a
+/// retried report is not counted twice.
+pub async fn record_usage(
+    db: &Db,
+    task_id: i64,
+    iteration: i32,
+    report: &cluster_protocol::Report,
+) -> sqlx::Result<()> {
+    let Some(u) = &report.usage else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO usage (task_id, attempt, iteration, worker, model, cost_micro_usd, input_tokens, \
+             output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (task_id, attempt, iteration) DO NOTHING",
+    )
+    .bind(task_id)
+    .bind(report.attempt)
+    .bind(iteration)
+    .bind(&report.worker)
+    .bind(&report.model)
+    .bind((u.cost_usd * 1e6).round() as i64)
+    .bind(u.input_tokens as i64)
+    .bind(u.output_tokens as i64)
+    .bind(u.reasoning_tokens as i64)
+    .bind(u.cache_read_tokens as i64)
+    .bind(u.cache_write_tokens as i64)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn task_usage(db: &Db, task_id: i64) -> sqlx::Result<UsageTotals> {
+    sqlx::query_as(&format!(
+        "SELECT {USAGE_SUMS} FROM usage WHERE task_id = $1"
+    ))
+    .bind(task_id)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn usage_by_task(
+    db: &Db,
+    ids: &[i64],
+) -> sqlx::Result<std::collections::HashMap<i64, UsageTotals>> {
+    #[derive(FromRow)]
+    struct Row {
+        task_id: i64,
+        #[sqlx(flatten)]
+        totals: UsageTotals,
+    }
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT task_id, {USAGE_SUMS} FROM usage WHERE task_id = ANY($1) GROUP BY task_id"
+    ))
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.task_id, r.totals)).collect())
+}
+
+/// Totals since a moment (`None`: all time).
+pub async fn usage_since(db: &Db, since: Option<DateTime<Utc>>) -> sqlx::Result<UsageTotals> {
+    sqlx::query_as(&format!(
+        "SELECT {USAGE_SUMS} FROM usage WHERE $1::timestamptz IS NULL OR at >= $1"
+    ))
+    .bind(since)
+    .fetch_one(db)
+    .await
+}

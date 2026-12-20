@@ -15,9 +15,12 @@ author_email = "ai-cluster@localhost"
 [agent]
 isolation = "docker"
 image = "ai-cluster-agent:latest"
-# {prompt} = prompt text, {prompt_file} = .cluster/prompt.md, {model} = model id
-command = ["opencode", "run", "--model", "{model}", "{prompt}"]
-default_model = "deepseek/deepseek-chat"
+# {prompt} = prompt text, {prompt_file} = .cluster/prompt.md, {model} = model id, {task_id}
+# --format json: events with cost and tokens per step (shown in the admin).
+# --title: no extra LLM call to name the session (its cost would not be reported).
+command = ["opencode", "run", "--format", "json", "--auto", "--title", "task-{task_id}", "--model", "{model}", "{prompt}"]
+output = "opencode-json"               # "text" for agents without JSON events
+default_model = "deepseek/deepseek-flash"   # list: opencode models deepseek
 env = ["DEEPSEEK_API_KEY"]             # passed from the worker's environment into the container
 cpus = 1.5
 memory_mb = 2048

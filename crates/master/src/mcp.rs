@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::db::{self, NewTask, TaskRow};
-use crate::service::{AppState, report_markdown, tail_lines};
+use crate::service::{AppState, fmt_tokens, fmt_usd, report_markdown, start_of_today, tail_lines};
 
 const INSTRUCTIONS: &str = "\
 AI cluster: delegate coding tasks to agents running on worker servers.
@@ -60,7 +60,7 @@ pub struct SubmitTask {
     pub repo: Option<String>,
     /// Branch to start from and to open the PR against. Default: the repository's default branch.
     pub base_branch: Option<String>,
-    /// Model override for the agent, e.g. "deepseek/deepseek-chat".
+    /// Model override for the agent, e.g. "deepseek/deepseek-v4-pro" for harder tasks.
     pub model: Option<String>,
     /// Time limit for one agent run, in minutes.
     pub timeout_min: Option<u64>,
@@ -161,6 +161,15 @@ impl ClusterMcp {
                 w.version
             );
         }
+        let today = db::usage_since(&self.st.db, Some(start_of_today()))
+            .await
+            .map_err(err)?;
+        let _ = writeln!(
+            s,
+            "Затраты сегодня (UTC): {} · {} токенов",
+            fmt_usd(today.cost_usd()),
+            fmt_tokens(today.tokens())
+        );
         s.push_str("Задачи: ");
         let c: Vec<String> = counts.iter().map(|(st, n)| format!("{st} {n}")).collect();
         s.push_str(if c.is_empty() { "нет" } else { "" });
@@ -362,6 +371,16 @@ impl ClusterMcp {
         }
         if let Some(sha) = &t.merge_sha {
             let _ = writeln!(s, "Merge commit: {sha}");
+        }
+        let usage = db::task_usage(&self.st.db, t.id).await.map_err(err)?;
+        if usage.runs > 0 {
+            let _ = writeln!(
+                s,
+                "Затраты по задаче: {} · {} токенов · прогонов {}",
+                fmt_usd(usage.cost_usd()),
+                fmt_tokens(usage.tokens()),
+                usage.runs
+            );
         }
         if let Some(r) = &t.report {
             s.push('\n');

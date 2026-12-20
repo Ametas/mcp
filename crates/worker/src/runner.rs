@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use cluster_protocol::{
-    Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report, VerifyResult,
+    Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report, Usage, VerifyResult,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, Isolation, Secrets};
+use crate::agent_output;
+use crate::config::{Config, Isolation, OutputFormat, Secrets};
 
 const LOG_TAIL_BYTES: usize = 48 * 1024;
 const SUMMARY_MAX_BYTES: usize = 8 * 1024;
@@ -42,6 +43,9 @@ pub struct Runner<'a> {
     pub a: &'a Assignment,
     pub cancel: CancellationToken,
     pub shutdown: CancellationToken,
+    /// Cost and tokens of the agent run, filled while it streams events; kept
+    /// even when the run is cancelled or times out (the money is spent anyway).
+    pub usage: Arc<Mutex<Usage>>,
 }
 
 impl Runner<'_> {
@@ -55,6 +59,7 @@ impl Runner<'_> {
         let mut report = Report {
             task_id: self.a.task_id,
             attempt: self.a.attempt,
+            iteration: self.a.iteration,
             worker: self.cfg.name.clone(),
             outcome: Outcome::Error,
             head_sha: None,
@@ -67,9 +72,13 @@ impl Runner<'_> {
             verify: None,
             error: None,
             duration_sec: 0,
+            model: None,
+            usage: None,
         };
         let res = self.run_inner(&ws, &mut report).await;
         report.duration_sec = started.elapsed().as_secs();
+        let usage = self.usage.lock().unwrap().clone();
+        report.usage = (!usage.is_empty()).then_some(usage);
         if !self.cfg.keep_workspaces
             && let Err(e) = remove_dir(&ws).await
         {
@@ -166,6 +175,7 @@ impl Runner<'_> {
             .iter()
             .map(|s| {
                 s.replace("{model}", &model)
+                    .replace("{task_id}", &a.task_id.to_string())
                     .replace("{prompt_file}", ".cluster/prompt.md")
                     .replace("{prompt}", &a.prompt)
             })
@@ -177,9 +187,11 @@ impl Runner<'_> {
                 &format!("t{}-a{}-agent", a.task_id, a.attempt),
                 &argv,
                 Duration::from_secs(a.timeout_sec),
+                true,
             )
             .await?;
         report.agent_exit_code = run.exit_code;
+        report.model = Some(model.clone());
         report.agent_log_tail = run.output;
         tracing::info!(task = a.task_id, exit = ?run.exit_code, timed_out = run.timed_out, "agent finished");
 
@@ -258,6 +270,7 @@ impl Runner<'_> {
                     &format!("t{}-a{}-verify", a.task_id, a.attempt),
                     &argv,
                     timeout,
+                    false,
                 )
                 .await?;
             report.verify = Some(VerifyResult {
@@ -347,6 +360,7 @@ impl Runner<'_> {
         name: &str,
         argv: &[String],
         timeout: Duration,
+        agent_events: bool,
     ) -> Result<ExecResult> {
         let ag = &self.cfg.agent;
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
@@ -364,7 +378,9 @@ impl Runner<'_> {
                     .args(["--cap-drop", "ALL"])
                     .args(["--network", &ag.network])
                     .args(["-v", &format!("{}:/workspace", repo.display())])
-                    .args(["-w", "/workspace", "-e", "HOME=/workspace/.cluster/home"]);
+                    .args(["-w", "/workspace", "-e", "HOME=/workspace/.cluster/home"])
+                    // OpenCode reads its working directory from $PWD.
+                    .args(["-e", "PWD=/workspace"]);
                 for var in &ag.env {
                     // `-e NAME` makes docker read the value from our environment.
                     c.args(["-e", var]);
@@ -375,7 +391,12 @@ impl Runner<'_> {
             Isolation::None => {
                 let mut c = Command::new(&argv[0]);
                 // Own process group, so a stop kills the agent's children too.
-                c.args(&argv[1..]).current_dir(repo).process_group(0);
+                // OpenCode takes its working directory from $PWD, not from the
+                // process cwd, so both have to point at the checkout.
+                c.args(&argv[1..])
+                    .current_dir(repo)
+                    .env("PWD", repo)
+                    .process_group(0);
                 c
             }
         };
@@ -387,8 +408,13 @@ impl Runner<'_> {
             .spawn()
             .with_context(|| format!("starting {}", argv[0]))?;
         let buf = Arc::new(Mutex::new(Tail::new(LOG_TAIL_BYTES)));
+        let stdout = child.stdout.take().unwrap();
         let readers = [
-            tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone())),
+            if agent_events && self.cfg.agent.output == OutputFormat::OpencodeJson {
+                tokio::spawn(pump_events(stdout, buf.clone(), self.usage.clone()))
+            } else {
+                tokio::spawn(pump(stdout, buf.clone()))
+            },
             tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone())),
         ];
 
@@ -524,6 +550,21 @@ impl std::fmt::Display for Tail {
         let mut v = a.to_vec();
         v.extend_from_slice(b);
         f.write_str(&String::from_utf8_lossy(&v))
+    }
+}
+
+/// Reads the agent's JSON event stream line by line: usage goes to `usage`,
+/// a readable rendering to the log.
+async fn pump_events(r: impl AsyncRead + Unpin, buf: Arc<Mutex<Tail>>, usage: Arc<Mutex<Usage>>) {
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(r).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let rendered = agent_output::opencode_line(&line, &mut usage.lock().unwrap());
+        if let Some(text) = rendered {
+            let mut b = buf.lock().unwrap();
+            b.push(text.as_bytes());
+            b.push(b"\n");
+        }
     }
 }
 

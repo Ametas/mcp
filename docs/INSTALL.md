@@ -161,10 +161,10 @@ docker build -t ai-cluster-agent:latest docker/agent
 Проверь, что агент ходит в модель:
 
 ```bash
-docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode run --model deepseek/deepseek-chat "say hi"
+docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode run --model deepseek/deepseek-flash "say hi"
 ```
 
-Если ругается на имя модели, посмотри список и поправь `default_model` в `worker.toml`:
+По умолчанию воркер использует `deepseek/deepseek-flash`. Для сложных задач можно передать в задаче `model: "deepseek/deepseek-v4-pro"`. Список моделей:
 
 ```bash
 docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode models

@@ -25,6 +25,7 @@
   .row { display: flex; flex-wrap: wrap; gap: 12px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
   .stat { min-width: 110px; }
+  #usage .stat { min-width: 200px; }
   .stat .n { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .stat .l { color: var(--muted); font-size: 12px; }
   .worker { min-width: 220px; }
@@ -74,6 +75,10 @@
     <div class="row" id="counts"></div>
   </section>
   <section>
+    <h2>Затраты на агентов</h2>
+    <div class="row" id="usage"></div>
+  </section>
+  <section>
     <h2>Воркеры</h2>
     <div class="row" id="workers"></div>
   </section>
@@ -85,7 +90,7 @@
     <section>
       <h2>Последние задачи</h2>
       <table>
-        <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th>Воркер</th><th>Проверка</th><th>PR</th><th>Обновлено</th></tr></thead>
+        <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th>Воркер</th><th>Проверка</th><th>Затраты</th><th>PR</th><th>Обновлено</th></tr></thead>
         <tbody id="tasks"></tbody>
       </table>
     </section>
@@ -102,13 +107,16 @@ const STATUSES = [
 ];
 const LABEL = Object.fromEntries(STATUSES);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const ago = iso => {
-  const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
+const ago = iso => secs(Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000)));
+const secs = s => {
   if (s < 60) return s + " с";
   if (s < 3600) return Math.round(s / 60) + " мин";
   if (s < 86400) return Math.round(s / 3600) + " ч";
   return Math.round(s / 86400) + " д";
 };
+const usd = v => "$" + (v !== 0 && Math.abs(v) < 0.01 ? v.toFixed(4) : v.toFixed(2));
+const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k"
+  : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
 const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
 
 function render(d) {
@@ -118,16 +126,21 @@ function render(d) {
   document.getElementById("counts").innerHTML = STATUSES.map(([k, l]) =>
     `<div class="card stat"><div class="n s-${k}">${c[k] || 0}</div><div class="l">${l}</div></div>`).join("");
 
+  const u = d.usage;
+  document.getElementById("usage").innerHTML = [["today", "сегодня (UTC)"], ["week", "за 7 дней"], ["total", "всего"]]
+    .map(([k, l]) => `<div class="card stat"><div class="n">${usd(u[k].cost_usd)}</div>
+      <div class="l">${l} · ${tok(u[k].tokens)} ток. · прогонов ${u[k].runs}</div></div>`).join("");
+
   const online = d.workers.filter(w => w.online);
   const busy = online.reduce((a, w) => a + w.slots_busy, 0);
   const total = online.reduce((a, w) => a + w.slots_total, 0);
   document.getElementById("summary").textContent =
-    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total}`;
+    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total} · сегодня ${usd(u.today.cost_usd)}`;
 
   document.getElementById("workers").innerHTML = d.workers.length ? d.workers.map(w => `
     <div class="card worker">
       <div class="name"><span class="dot" style="background:var(${w.online ? "--ok" : "--bad"})"></span>${esc(w.name)}</div>
-      <div class="meta">${w.online ? "online" : "offline"} · heartbeat ${w.last_seen_sec} с назад · v${esc(w.version)}</div>
+      <div class="meta">${w.online ? "online" : "offline"} · heartbeat ${secs(w.last_seen_sec)} назад · v${esc(w.version)}</div>
       <div class="slots">${Array.from({length: w.slots_total}, (_, i) =>
         `<div class="slot ${i < w.slots_busy ? "busy" : ""}"></div>`).join("")}</div>
     </div>`).join("") : `<div class="card muted">Ни один воркер ещё не подключился</div>`;
@@ -135,6 +148,8 @@ function render(d) {
   document.getElementById("tasks").innerHTML = d.tasks.length ? d.tasks.map(t => {
     const v = t.verify_passed === null ? '<span class="muted">—</span>'
       : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
+    const cost = t.cost_usd == null ? '<span class="muted">—</span>'
+      : `${usd(t.cost_usd)}<div class="muted">${tok(t.tokens)} ток.</div>`;
     const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">#${t.pr_number}</a>` : '<span class="muted">—</span>';
     const it = t.iteration > 1 ? ` <span class="muted">· итерация ${t.iteration}</span>` : "";
     const reason = t.failure_reason ? `<div class="err">${esc(t.failure_reason)}</div>` : "";
@@ -145,9 +160,9 @@ function render(d) {
       <td>${esc(t.title)}${it}${meta}${reason}</td>
       <td><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
       <td>${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
-      <td>${v}</td><td>${pr}</td>
+      <td>${v}</td><td>${cost}</td><td>${pr}</td>
       <td class="num">${ago(t.updated_at)}</td></tr>`;
-  }).join("") : `<tr><td colspan="7" class="muted">Задач пока нет</td></tr>`;
+  }).join("") : `<tr><td colspan="8" class="muted">Задач пока нет</td></tr>`;
 
   document.getElementById("events").innerHTML = d.events.length ? d.events.map(e =>
     `<div><span class="muted">${time(e.at)}</span> <b>#${e.task_id}</b> ${esc(e.message)}</div>`).join("")

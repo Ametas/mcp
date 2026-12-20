@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::auth;
 use crate::db;
 use crate::github_setup;
-use crate::service::AppState;
+use crate::service::{AppState, start_of_today};
 
 const PAGE: &str = include_str!("../static/index.html");
 
@@ -66,10 +66,13 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         .into_iter()
         .map(|(s, n)| (s, json!(n)))
         .collect();
-    let tasks: Vec<Value> = db::list_tasks(&st.db, None, 50)
-        .await?
+    let rows = db::list_tasks(&st.db, None, 50).await?;
+    let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
+    let per_task = db::usage_by_task(&st.db, &ids).await?;
+    let tasks: Vec<Value> = rows
         .into_iter()
         .map(|t| {
+            let usage = per_task.get(&t.id);
             let verify = t
                 .report
                 .as_ref()
@@ -90,11 +93,19 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "verify_passed": verify,
                 "files": files,
                 "duration_sec": duration,
+                "cost_usd": usage.map(|u| u.cost_usd()),
+                "tokens": usage.map(|u| u.tokens()),
                 "updated_at": t.updated_at,
                 "created_at": t.created_at,
             })
         })
         .collect();
+    let totals = |u: db::UsageTotals| json!({ "cost_usd": u.cost_usd(), "tokens": u.tokens(), "runs": u.runs });
+    let usage = json!({
+        "today": totals(db::usage_since(&st.db, Some(start_of_today())).await?),
+        "week": totals(db::usage_since(&st.db, Some(start_of_today() - chrono::Duration::days(6))).await?),
+        "total": totals(db::usage_since(&st.db, None).await?),
+    });
     let events: Vec<Value> = db::recent_events(&st.db, 30)
         .await?
         .into_iter()
@@ -102,7 +113,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         .collect();
     Ok(
         json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
-               "telegram_login": auth::telegram_enabled(st),
+               "telegram_login": auth::telegram_enabled(st), "usage": usage,
                "github": github_setup::overview(st).await }),
     )
 }
