@@ -83,6 +83,12 @@ function scanTimes(root = document) {
 }
 setInterval(() => { for (const el of liveTimes) if (el.isConnected) renderAgo(el); else liveTimes.delete(el); }, 1000);
 setInterval(() => {
+  document.querySelectorAll("[data-bstart]").forEach(el => {
+    const start = Number(el.dataset.bstart);
+    if (Number.isFinite(start)) el.textContent = secs(Math.max(0, Math.floor(Date.now() / 1000) - start));
+  });
+}, 1000);
+setInterval(() => {
   document.querySelectorAll("[data-idle]").forEach(el => {
     const base = Number(el.dataset.idle), at = Number(el.dataset.idleAt);
     if (Number.isFinite(base) && Number.isFinite(at)) {
@@ -359,10 +365,23 @@ function renderKeys(d) {
 
 function buildCell(bs) {
   if (!bs.length) return '<span class="muted">—</span>';
+  const now = Math.floor(Date.now() / 1000);
   return bs.map(b => {
     const [cls, mark] = b.state === "ready" ? ["s-merged", ICON.check] : b.state === "building" ? ["s-running", ICON.hammer] : ["s-failed", ICON.x];
-    const title = b.state === "failed" ? (b.error || "") : (b.tools || "");
-    return `<div class="build ${cls}" title="${esc(title)}">${mark}<span>${esc(b.worker)}</span></div>`;
+    let text = "";
+    let title = "";
+    if (b.state === "building") {
+      if (b.started_at_unix != null) {
+        const elapsed = Math.max(0, now - b.started_at_unix);
+        text = ` · <span data-bstart="${esc(b.started_at_unix)}">${esc(secs(elapsed))}</span>`;
+      }
+      title = b.last_line || "";
+    } else if (b.state === "failed") {
+      title = [b.duration_sec != null ? "сборка " + secs(b.duration_sec) : "", b.error || ""].filter(Boolean).join(" · ");
+    } else {
+      title = [b.tools || "", b.duration_sec != null ? "сборка " + secs(b.duration_sec) : ""].filter(Boolean).join(" · ");
+    }
+    return `<div class="build ${cls}" title="${esc(title)}">${mark}<span>${esc(b.worker)}${text}</span></div>`;
   }).join("");
 }
 
@@ -665,7 +684,7 @@ function render(d) {
     workers: [d.workers],
     github: [d.github],
     keys: [d.keys, cur],
-    sandboxes: [d.sandboxes, d.models, d.builds, cur],
+    sandboxes: [d.sandboxes, d.models, d.builds, cur, d.builds.some(b => b.state === "building") ? Math.floor(Date.now() / 1000) : 0],
     tasks: [d.tasks, cur, state.taskFilter, state.taskSearch, state.showActivity, selectedTaskId],
     events: [d.events, eventsLimit],
     summary: [d.workers, d.usage, cur],

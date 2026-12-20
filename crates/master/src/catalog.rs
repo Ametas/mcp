@@ -96,6 +96,12 @@ pub struct BuildRow {
     pub state: String,
     pub error: Option<String>,
     pub tools: Option<String>,
+    /// Unix seconds when the build started, while it is building.
+    pub started_at_unix: Option<i64>,
+    /// How long the build took, once it is ready or failed.
+    pub duration_sec: Option<i64>,
+    /// Last line of the build output while it is building.
+    pub last_line: Option<String>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -528,10 +534,15 @@ pub async fn record_builds(
             cluster_protocol::BuildState::Failed => "failed",
         };
         sqlx::query(
-            "INSERT INTO sandbox_builds (worker, sandbox, hash, state, error, tools) VALUES ($1,$2,$3,$4,$5,$6) \
-             ON CONFLICT (worker, sandbox) DO UPDATE SET hash=$3, state=$4, error=$5, tools=$6, updated_at=now() \
+            "INSERT INTO sandbox_builds (worker, sandbox, hash, state, error, tools, started_at_unix, duration_sec, last_line) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+             ON CONFLICT (worker, sandbox) DO UPDATE SET hash=$3, state=$4, error=$5, tools=$6, \
+                 started_at_unix=$7, duration_sec=$8, last_line=$9, updated_at=now() \
              WHERE sandbox_builds.hash IS DISTINCT FROM $3 OR sandbox_builds.state IS DISTINCT FROM $4 \
-                OR sandbox_builds.error IS DISTINCT FROM $5 OR sandbox_builds.tools IS DISTINCT FROM $6",
+                OR sandbox_builds.error IS DISTINCT FROM $5 OR sandbox_builds.tools IS DISTINCT FROM $6 \
+                OR sandbox_builds.started_at_unix IS DISTINCT FROM $7 \
+                OR sandbox_builds.duration_sec IS DISTINCT FROM $8 \
+                OR sandbox_builds.last_line IS DISTINCT FROM $9",
         )
         .bind(worker)
         .bind(&b.sandbox)
@@ -539,6 +550,9 @@ pub async fn record_builds(
         .bind(state)
         .bind(&b.error)
         .bind(&b.tools)
+        .bind(b.started_at_unix.map(|v| v as i64))
+        .bind(b.duration_sec.map(|v| v as i64))
+        .bind(&b.last_line)
         .execute(&mut *tx)
         .await?;
     }
