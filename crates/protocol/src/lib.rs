@@ -62,6 +62,41 @@ pub struct Heartbeat {
     pub slots_total: u32,
     /// Tasks this worker is executing right now, as `(task_id, attempt)`.
     pub running: Vec<RunningTask>,
+    /// State of this worker's sandbox images.
+    #[serde(default)]
+    pub builds: Vec<BuildStatus>,
+}
+
+/// How a sandbox's image is obtained on a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSpec {
+    pub name: String,
+    /// A ready-made image to use as is. `None`: the worker builds one from its
+    /// base agent image plus `setup_script`.
+    pub image: Option<String>,
+    /// Bash run as root while building the image (install toolchains etc.).
+    #[serde(default)]
+    pub setup_script: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildState {
+    Ready,
+    Building,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildStatus {
+    pub sandbox: String,
+    /// Identifies the spec the image was built from (changes with the script).
+    pub hash: String,
+    pub state: BuildState,
+    /// Last lines of the build output when it failed.
+    pub error: Option<String>,
+    /// Tools found in the image, one `name: version` per line.
+    pub tools: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +109,9 @@ pub struct RunningTask {
 pub struct HeartbeatResponse {
     /// Tasks the worker must stop (cancelled, or no longer assigned to it).
     pub cancel: Vec<i64>,
+    /// Enabled sandboxes, so the worker can build their images ahead of time.
+    #[serde(default)]
+    pub sandboxes: Vec<SandboxSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,9 +139,9 @@ pub struct Assignment {
     /// Model override; `None` means the worker's configured default.
     pub model: Option<String>,
     pub timeout_sec: u64,
-    /// Docker image of the task's sandbox; `None`: the worker's own image.
+    /// The task's sandbox; `None`: the worker's own image and agent config.
     #[serde(default)]
-    pub image: Option<String>,
+    pub sandbox: Option<SandboxSpec>,
     /// Model endpoint and key for this run; `None`: the worker's own agent config.
     #[serde(default)]
     pub llm: Option<LlmEndpoint>,

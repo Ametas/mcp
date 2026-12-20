@@ -1,10 +1,33 @@
 //! Builds the prompt the worker hands to the agent.
 
+use crate::catalog::Sandbox;
 use crate::db::{FeedbackRow, TaskRow};
 
 pub const BUILTIN_TEMPLATE: &str = include_str!("../prompts/developer.md");
 
-pub fn render(template: &str, task: &TaskRow, feedback: &[FeedbackRow]) -> String {
+pub fn render(
+    template: &str,
+    task: &TaskRow,
+    feedback: &[FeedbackRow],
+    sandbox: Option<&Sandbox>,
+) -> String {
+    let environment = match sandbox {
+        Some(sb) => {
+            let mut s = format!(
+                "\n## Environment\n\nYou work in the \"{}\" sandbox",
+                sb.name
+            );
+            if !sb.description.is_empty() {
+                s.push_str(&format!(" ({})", sb.description));
+            }
+            s.push_str(".\n");
+            if !sb.instructions.is_empty() {
+                s.push_str(&format!("\n{}\n", sb.instructions.trim()));
+            }
+            s
+        }
+        None => String::new(),
+    };
     let acceptance = if task.acceptance.0.is_empty() {
         String::new()
     } else {
@@ -46,6 +69,7 @@ pub fn render(template: &str, task: &TaskRow, feedback: &[FeedbackRow]) -> Strin
         .replace("{{base_branch}}", &task.base_branch)
         .replace("{{acceptance}}", &acceptance)
         .replace("{{verify}}", &verify)
+        .replace("{{environment}}", &environment)
         .replace("{{feedback}}", &feedback)
         // Spec last, so placeholders inside user text are left alone.
         .replace("{{spec}}", task.spec.trim())

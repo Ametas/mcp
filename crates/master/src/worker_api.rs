@@ -14,6 +14,7 @@ use cluster_protocol::{
     ClaimRequest, GitTokenRequest, GitTokenResponse, Heartbeat, HeartbeatResponse, Report,
 };
 
+use crate::catalog;
 use crate::db;
 use crate::service::AppState;
 
@@ -51,7 +52,15 @@ async fn heartbeat(
     if !cancel.is_empty() {
         tracing::info!(worker = %hb.worker, ?cancel, "telling worker to stop tasks");
     }
-    Ok(Json(HeartbeatResponse { cancel }))
+    catalog::record_builds(&st.db, &hb.worker, &hb.builds).await?;
+    // Enabled sandboxes: the worker builds their images ahead of the first task.
+    let sandboxes = catalog::sandboxes(&st.db)
+        .await?
+        .iter()
+        .filter(|s| s.enabled)
+        .map(catalog::Sandbox::spec)
+        .collect();
+    Ok(Json(HeartbeatResponse { cancel, sandboxes }))
 }
 
 /// Long-poll: returns 200 with an assignment, or 204 after `CLAIM_HOLD`.

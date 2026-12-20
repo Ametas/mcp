@@ -1,5 +1,6 @@
 mod agent_output;
 mod config;
+mod images;
 mod runner;
 
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ struct Worker {
     /// task id → (attempt, cancel token)
     running: Mutex<HashMap<i64, (i32, CancellationToken)>>,
     shutdown: CancellationToken,
+    images: Arc<images::Images>,
 }
 
 #[tokio::main]
@@ -46,6 +48,11 @@ async fn main() -> Result<()> {
             .user_agent(concat!("ai-cluster-worker/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .build()?,
+        images: Arc::new(images::Images::new(
+            &cfg.agent.docker,
+            Duration::from_secs(cfg.agent.build_timeout_min * 60),
+            &cfg.workspace_dir,
+        )),
         cfg,
         secrets,
         running: Mutex::new(HashMap::new()),
@@ -100,6 +107,7 @@ impl Worker {
             version: env!("CARGO_PKG_VERSION").into(),
             slots_total: self.cfg.slots,
             running,
+            builds: self.images.statuses(),
         };
         let resp = self
             .post("heartbeat")
@@ -111,12 +119,17 @@ impl Worker {
             bail!("heartbeat: HTTP {}", resp.status());
         }
         let r: HeartbeatResponse = resp.json().await?;
-        let running = self.running.lock().unwrap();
-        for id in r.cancel {
-            if let Some((_, token)) = running.get(&id) {
-                tracing::warn!(task = id, "master says stop");
-                token.cancel();
+        {
+            let running = self.running.lock().unwrap();
+            for id in &r.cancel {
+                if let Some((_, token)) = running.get(id) {
+                    tracing::warn!(task = id, "master says stop");
+                    token.cancel();
+                }
             }
+        }
+        if self.cfg.agent.prebuild && self.cfg.agent.isolation == config::Isolation::Docker {
+            self.images.prebuild(r.sandboxes);
         }
         Ok(())
     }
@@ -224,6 +237,7 @@ async fn execute(w: &Worker, a: Assignment) {
         cancel,
         shutdown: w.shutdown.clone(),
         usage: Default::default(),
+        images: &w.images,
     };
     let report = runner.run().await;
     if let Some(report) = report {

@@ -1,5 +1,5 @@
-# Image the agent runs in. Add your project's toolchain here (Rust, Go, Python packages, ...):
-# verify_cmd runs in this image too.
+# Base image of every sandbox; compiled into cluster-worker, which builds it itself.
+# Project toolchains go into a sandbox's setup script (admin → sandboxes), not here.
 FROM node:22-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ripgrep build-essential python3 python3-pip ca-certificates curl \

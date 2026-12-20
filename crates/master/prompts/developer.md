@@ -4,7 +4,7 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
 # Task #{{id}}: {{title}}
 
 {{spec}}
-{{acceptance}}{{verify}}{{feedback}}
+{{acceptance}}{{verify}}{{environment}}{{feedback}}
 # Rules
 
 - Work only inside this repository. Do not run `git push`, do not switch or create branches:

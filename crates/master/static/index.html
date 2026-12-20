@@ -81,6 +81,9 @@
   dialog input, dialog textarea { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line);
            border-radius: 6px; padding: 6px 8px; }
   dialog textarea { min-height: 60px; resize: vertical; }
+  dialog textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  dialog { max-height: calc(100vh - 32px); overflow: auto; }
+  .build { font-size: 12px; white-space: nowrap; }
   dialog .buttons { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
   dialog .buttons .err { margin-right: auto; }
   .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1.2fr); gap: 20px; }
@@ -154,8 +157,12 @@
   <h3 id="sbTitle">Песочница</h3>
   <form id="sbForm">
     <label>Имя<input name="name" required placeholder="rust"></label>
-    <label>Docker-образ<input name="image" required placeholder="ai-cluster-agent-rust:latest"></label>
-    <label class="wide">Описание<input name="description" placeholder="Rust 1.9x, cargo, clippy"></label>
+    <label>Описание<input name="description" placeholder="Rust, cargo, clippy"></label>
+    <label class="wide">Скрипт установки (bash, от root; образ собирается на воркерах сам)<textarea name="setup_script" class="code" rows="6"
+      placeholder="apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev"></textarea></label>
+    <label class="wide">Инструкции для агента (попадут в промпт)<textarea name="instructions" rows="4"
+      placeholder="Сборка: cargo build. Тесты: cargo test --workspace. Перед отчётом прогони cargo clippy."></textarea></label>
+    <label class="wide">Готовый образ вместо скрипта (необязательно)<input name="image" placeholder="ghcr.io/me/agent-rust:1"></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
     <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>
     <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
@@ -191,7 +198,7 @@ const numOrNull = v => v === "" ? null : Number(v);
 
 let lastCatalog = "";
 function renderCatalog(d) {
-  const key = JSON.stringify([d.keys, d.sandboxes, d.models, d.currency]);
+  const key = JSON.stringify([d.keys, d.sandboxes, d.models, d.currency, d.builds]);
   if (key === lastCatalog) return;
   lastCatalog = key;
   state = { keys: d.keys, sandboxes: d.sandboxes, currency: d.currency };
@@ -214,21 +221,31 @@ function renderCatalog(d) {
     : `<div class="card muted">Ключей нет. Без них задачи идут на агента из конфига воркера.</div>`;
 
   document.getElementById("sandboxes").innerHTML = d.sandboxes.length ? `<table>
-    <thead><tr><th>Песочница</th><th>Образ</th><th>Модели</th><th></th></tr></thead>
+    <thead><tr><th>Песочница</th><th>Образ</th><th>Модели</th><th>Сборка</th><th></th></tr></thead>
     <tbody>${d.sandboxes.map(s => `<tr>
       <td><b>${esc(s.name)}</b>${s.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
         ${s.description ? `<div class="muted">${esc(s.description)}</div>` : ""}</td>
-      <td><code>${esc(s.image)}</code></td>
+      <td>${s.image ? `<code>${esc(s.image)}</code>` : `<span class="muted">из скрипта${s.setup_script ? "" : " (базовый)"}</span>`}</td>
       <td><div class="chips" style="margin:0">${s.models.map(m => {
         const c = d.models[m] || {keys: 0, slots: 0, busy: 0, queued: 0};
         const cls = c.keys === 0 ? "nokey" : m === s.default_model ? "def" : "";
         const info = c.keys === 0 ? "нет ключа" : `${c.busy}/${c.slots}${c.queued ? " · ждут " + c.queued : ""}`;
         return `<span class="chip ${cls}" title="${m === s.default_model ? "по умолчанию" : ""}">${esc(m)} · ${info}</span>`;
       }).join("")}</div></td>
+      <td>${buildCell(d.builds.filter(b => b.sandbox === s.name))}</td>
       <td><div class="actions"><button class="ghost" onclick="editSandbox('${esc(s.name)}')">Изменить</button>
         <button class="ghost danger" onclick="removeSandbox('${esc(s.name)}')">Удалить</button></div></td>
     </tr>`).join("")}</tbody></table>`
     : `<div class="card muted">Песочниц нет. Добавь хотя бы одну: образ агента и модели, которые в нём доступны.</div>`;
+}
+
+function buildCell(bs) {
+  if (!bs.length) return '<span class="muted">—</span>';
+  return bs.map(b => {
+    const [cls, mark] = b.state === "ready" ? ["s-merged", "✓"] : b.state === "building" ? ["s-running", "⏳"] : ["s-failed", "✗"];
+    const title = b.state === "failed" ? (b.error || "") : (b.tools || "");
+    return `<div class="build ${cls}" title="${esc(title)}">${mark} ${esc(b.worker)}</div>`;
+  }).join("");
 }
 
 async function send(method, url, body, errEl) {
@@ -284,6 +301,7 @@ function editSandbox(name) {
   document.getElementById("sbTitle").textContent = s ? "Песочница " + s.name : "Новая песочница";
   if (s) {
     f.name.value = s.name; f.image.value = s.image; f.description.value = s.description;
+    f.setup_script.value = s.setup_script; f.instructions.value = s.instructions;
     f.models.value = s.models.join("\n"); f.default_model.value = s.default_model; f.enabled.checked = s.enabled;
   }
   sbDialog.showModal();
@@ -292,6 +310,7 @@ document.getElementById("sbForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target;
   const body = { name: f.name.value, image: f.image.value, description: f.description.value,
+    setup_script: f.setup_script.value, instructions: f.instructions.value,
     models: listOf(f.models.value), default_model: f.default_model.value || null, enabled: f.enabled.checked };
   const ok = editingSandbox === null ? await send("POST", "api/sandboxes", body, sbErr)
                                      : await send("PUT", "api/sandboxes/" + encodeURIComponent(editingSandbox), body, sbErr);

@@ -302,24 +302,52 @@ impl ClusterMcp {
             return Ok("Песочниц нет: задачи идут на агента из конфига воркера. Песочницы и ключи добавляются в админке.".into());
         }
         let cap = catalog::model_capacity(&self.st.db).await.map_err(err)?;
+        let builds = catalog::builds(&self.st.db, self.st.cfg.worker_offline_sec)
+            .await
+            .map_err(err)?;
         let mut s = String::new();
         for sb in sandboxes {
             let _ = writeln!(
                 s,
-                "{}{} — образ {}{}",
+                "{}{} — {}{}",
                 sb.name,
                 if sb.enabled {
                     ""
                 } else {
                     " (выключена)"
                 },
-                sb.image,
+                if sb.image.is_empty() {
+                    "образ собирается из скрипта".to_string()
+                } else {
+                    format!("образ {}", sb.image)
+                },
                 if sb.description.is_empty() {
                     String::new()
                 } else {
                     format!(" · {}", sb.description)
                 }
             );
+            let mine: Vec<&catalog::BuildRow> =
+                builds.iter().filter(|b| b.sandbox == sb.name).collect();
+            if !mine.is_empty() {
+                let states: Vec<String> = mine
+                    .iter()
+                    .map(|b| {
+                        let st = match b.state.as_str() {
+                            "ready" => "готов",
+                            "building" => "собирается",
+                            _ => "ОШИБКА СБОРКИ",
+                        };
+                        format!("{} {st}", b.worker)
+                    })
+                    .collect();
+                let _ = writeln!(s, "  образ: {}", states.join(", "));
+                if let Some(tools) = mine.iter().find_map(|b| b.tools.as_deref()) {
+                    let names: Vec<&str> =
+                        tools.lines().filter_map(|l| l.split(':').next()).collect();
+                    let _ = writeln!(s, "  инструменты: {}", names.join(", "));
+                }
+            }
             for m in &sb.models {
                 let c = cap.get(m).cloned().unwrap_or_default();
                 let mark = if *m == sb.default_model {

@@ -29,8 +29,8 @@ pub struct AppState {
 impl AppState {
     pub async fn assignment(&self, task: &TaskRow) -> Result<Assignment> {
         let feedback = db::feedback(&self.db, task.id).await?;
-        let image = match &task.sandbox {
-            Some(name) => catalog::sandbox(&self.db, name).await?.map(|s| s.image),
+        let sandbox = match &task.sandbox {
+            Some(name) => catalog::sandbox(&self.db, name).await?,
             None => None,
         };
         let llm = match (task.key_id, &task.model) {
@@ -55,11 +55,11 @@ impl AppState {
             base_branch: task.base_branch.clone(),
             branch: task.branch.clone(),
             branch_exists: task.head_sha.is_some(),
-            prompt: prompt::render(&self.template, task, &feedback),
+            prompt: prompt::render(&self.template, task, &feedback, sandbox.as_ref()),
             verify_cmd: task.verify_cmd.clone(),
             model: task.model.clone(),
             timeout_sec: task.timeout_sec as u64,
-            image,
+            sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
             llm,
         })
     }
@@ -93,7 +93,12 @@ impl AppState {
                 TaskStatus::Failed,
                 Some(format!(
                     "error: {}",
-                    report.error.as_deref().unwrap_or("unknown")
+                    // One line for lists; the full text stays in the report.
+                    report
+                        .error
+                        .as_deref()
+                        .and_then(|e| e.lines().next())
+                        .unwrap_or("unknown")
                 )),
             ),
         };

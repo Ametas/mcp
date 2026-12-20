@@ -52,11 +52,39 @@ pub struct KeyView {
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Sandbox {
     pub name: String,
+    /// Ready-made image; empty: built by the workers from `setup_script`.
     pub image: String,
     pub description: String,
     pub models: Vec<String>,
     pub default_model: String,
     pub enabled: bool,
+    pub setup_script: String,
+    pub instructions: String,
+}
+
+impl Sandbox {
+    pub fn spec(&self) -> cluster_protocol::SandboxSpec {
+        cluster_protocol::SandboxSpec {
+            name: self.name.clone(),
+            image: (!self.image.is_empty()).then(|| self.image.clone()),
+            setup_script: self.setup_script.clone(),
+        }
+    }
+}
+
+const SANDBOX_COLS: &str =
+    "name, image, description, models, default_model, enabled, setup_script, instructions";
+
+/// A worker's report about one sandbox image.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct BuildRow {
+    pub worker: String,
+    pub sandbox: String,
+    pub hash: String,
+    pub state: String,
+    pub error: Option<String>,
+    pub tools: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Input for creating or updating a key. On update an empty `api_key` keeps the old one.
@@ -81,9 +109,15 @@ pub struct KeyInput {
 #[derive(Debug, Deserialize)]
 pub struct SandboxInput {
     pub name: String,
+    /// Empty: build from `setup_script`.
+    #[serde(default)]
     pub image: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub setup_script: String,
+    #[serde(default)]
+    pub instructions: String,
     pub models: Vec<String>,
     pub default_model: Option<String>,
     #[serde(default = "yes")]
@@ -179,9 +213,16 @@ impl SandboxInput {
         if !valid_name(&self.name) {
             bail!("имя песочницы: латиница, цифры, - _ . (до 40 символов)");
         }
-        if self.image.is_empty()
-            || self.image.chars().any(|c| c.is_whitespace())
-            || self.image.starts_with('-')
+        self.setup_script = self.setup_script.replace("\r\n", "\n").trim().to_string();
+        self.instructions = self.instructions.trim().to_string();
+        if self.setup_script.len() > 64 * 1024 || self.instructions.len() > 16 * 1024 {
+            bail!("скрипт до 64 КБ, инструкции до 16 КБ");
+        }
+        if !self.image.is_empty() && !self.setup_script.is_empty() {
+            bail!("либо готовый образ, либо скрипт установки: с образом скрипт не выполняется");
+        }
+        if !self.image.is_empty()
+            && (self.image.chars().any(|c| c.is_whitespace()) || self.image.starts_with('-'))
         {
             bail!("неверное имя образа");
         }
@@ -333,15 +374,17 @@ pub async fn delete_key(db: &Db, id: i32) -> Result<()> {
 // ---- sandboxes ----
 
 pub async fn sandboxes(db: &Db) -> sqlx::Result<Vec<Sandbox>> {
-    sqlx::query_as("SELECT name, image, description, models, default_model, enabled FROM sandboxes ORDER BY name")
-        .fetch_all(db)
-        .await
+    sqlx::query_as(&format!(
+        "SELECT {SANDBOX_COLS} FROM sandboxes ORDER BY name"
+    ))
+    .fetch_all(db)
+    .await
 }
 
 pub async fn sandbox(db: &Db, name: &str) -> sqlx::Result<Option<Sandbox>> {
-    sqlx::query_as(
-        "SELECT name, image, description, models, default_model, enabled FROM sandboxes WHERE name = $1",
-    )
+    sqlx::query_as(&format!(
+        "SELECT {SANDBOX_COLS} FROM sandboxes WHERE name = $1"
+    ))
     .bind(name)
     .fetch_optional(db)
     .await
@@ -353,8 +396,9 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
     match original {
         None => {
             sqlx::query(
-                "INSERT INTO sandboxes (name, image, description, models, default_model, enabled) \
-                 VALUES ($1,$2,$3,$4,$5,$6)",
+                "INSERT INTO sandboxes (name, image, description, models, default_model, enabled, \
+                     setup_script, instructions) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
             )
             .bind(&s.name)
             .bind(&s.image)
@@ -362,13 +406,16 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             .bind(&s.models)
             .bind(&default)
             .bind(s.enabled)
+            .bind(&s.setup_script)
+            .bind(&s.instructions)
             .execute(db)
             .await
             .map_err(unique_violation("песочница с таким именем уже есть"))?;
         }
         Some(orig) => {
             let res = sqlx::query(
-                "UPDATE sandboxes SET name=$2, image=$3, description=$4, models=$5, default_model=$6, enabled=$7 \
+                "UPDATE sandboxes SET name=$2, image=$3, description=$4, models=$5, default_model=$6, \
+                     enabled=$7, setup_script=$8, instructions=$9 \
                  WHERE name = $1",
             )
             .bind(orig)
@@ -378,6 +425,8 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             .bind(&s.models)
             .bind(&default)
             .bind(s.enabled)
+            .bind(&s.setup_script)
+            .bind(&s.instructions)
             .execute(db)
             .await
             .map_err(unique_violation("песочница с таким именем уже есть"))?;
@@ -414,6 +463,54 @@ pub async fn delete_sandbox(db: &Db, name: &str) -> Result<()> {
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Stores a worker's build report; forgets sandboxes it no longer reports.
+pub async fn record_builds(
+    db: &Db,
+    worker: &str,
+    builds: &[cluster_protocol::BuildStatus],
+) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let names: Vec<&str> = builds.iter().map(|b| b.sandbox.as_str()).collect();
+    sqlx::query("DELETE FROM sandbox_builds WHERE worker = $1 AND NOT (sandbox = ANY($2))")
+        .bind(worker)
+        .bind(&names)
+        .execute(&mut *tx)
+        .await?;
+    for b in builds {
+        let state = match b.state {
+            cluster_protocol::BuildState::Ready => "ready",
+            cluster_protocol::BuildState::Building => "building",
+            cluster_protocol::BuildState::Failed => "failed",
+        };
+        sqlx::query(
+            "INSERT INTO sandbox_builds (worker, sandbox, hash, state, error, tools) VALUES ($1,$2,$3,$4,$5,$6) \
+             ON CONFLICT (worker, sandbox) DO UPDATE SET hash=$3, state=$4, error=$5, tools=$6, updated_at=now() \
+             WHERE sandbox_builds.hash IS DISTINCT FROM $3 OR sandbox_builds.state IS DISTINCT FROM $4 \
+                OR sandbox_builds.error IS DISTINCT FROM $5 OR sandbox_builds.tools IS DISTINCT FROM $6",
+        )
+        .bind(worker)
+        .bind(&b.sandbox)
+        .bind(&b.hash)
+        .bind(state)
+        .bind(&b.error)
+        .bind(&b.tools)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Build reports of workers that are online.
+pub async fn builds(db: &Db, online_within_sec: i64) -> sqlx::Result<Vec<BuildRow>> {
+    sqlx::query_as(
+        "SELECT b.* FROM sandbox_builds b JOIN workers w ON w.name = b.worker \
+         WHERE w.last_seen > now() - make_interval(secs => $1) ORDER BY b.sandbox, b.worker",
+    )
+    .bind(online_within_sec as f64)
+    .fetch_all(db)
+    .await
 }
 
 fn unique_violation(msg: &'static str) -> impl Fn(sqlx::Error) -> anyhow::Error {
@@ -471,6 +568,8 @@ mod tests {
             name: " rust ".into(),
             image: "ai-cluster-agent-rust".into(),
             description: String::new(),
+            setup_script: String::new(),
+            instructions: String::new(),
             models: vec!["a".into(), " b ".into(), "a".into(), "".into()],
             default_model: None,
             enabled: true,
@@ -484,6 +583,8 @@ mod tests {
             name: "x".into(),
             image: "img".into(),
             description: String::new(),
+            setup_script: String::new(),
+            instructions: String::new(),
             models: vec!["a".into()],
             default_model: Some("z".into()),
             enabled: true,

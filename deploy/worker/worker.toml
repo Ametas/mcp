@@ -28,3 +28,6 @@ cpus = 1.5
 memory_mb = 2048
 network = "bridge"
 verify_timeout_min = 15
+build_timeout_min = 30                 # limit for building one sandbox image
+prebuild = true                        # build announced sandboxes before the first task needs them
+# docker = "docker"                    # Docker CLI

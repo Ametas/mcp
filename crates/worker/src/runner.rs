@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_output;
 use crate::config::{Config, Isolation, OutputFormat, Secrets};
+use crate::images::Images;
 
 const LOG_TAIL_BYTES: usize = 48 * 1024;
 const SUMMARY_MAX_BYTES: usize = 8 * 1024;
@@ -46,6 +47,7 @@ pub struct Runner<'a> {
     /// Cost and tokens of the agent run, filled while it streams events; kept
     /// even when the run is cancelled or times out (the money is spent anyway).
     pub usage: Arc<Mutex<Usage>>,
+    pub images: &'a Images,
 }
 
 impl Runner<'_> {
@@ -107,6 +109,28 @@ impl Runner<'_> {
 
     async fn run_inner(&self, ws: &Path, report: &mut Report) -> Result<()> {
         let a = self.a;
+
+        // 0. Sandbox image: built (or taken from cache) before anything else.
+        let (image, tools) = match (&a.sandbox, self.cfg.agent.isolation) {
+            (Some(spec), Isolation::Docker) => {
+                let ready = tokio::select! {
+                    r = self.images.ensure(spec) => r.with_context(|| format!("песочница {}", spec.name))?,
+                    _ = self.cancel.cancelled() => return Err(StopErr(Stop::Cancelled).into()),
+                    _ = self.shutdown.cancelled() => return Err(StopErr(Stop::Shutdown).into()),
+                };
+                (ready.tag, ready.tools)
+            }
+            _ => (self.cfg.agent.image.clone(), None),
+        };
+        // The agent learns what is installed instead of guessing.
+        let prompt = match &tools {
+            Some(t) => format!(
+                "{}\n\n# Installed in this sandbox\n\n```\n{t}\n```\n",
+                a.prompt.trim_end()
+            ),
+            None => a.prompt.clone(),
+        };
+
         remove_dir(ws).await?;
         tokio::fs::create_dir_all(ws)
             .await
@@ -160,7 +184,7 @@ impl Runner<'_> {
         let scratch = repo.join(".cluster");
         tokio::fs::create_dir_all(scratch.join("home")).await?;
         append(&repo.join(".git/info/exclude"), "\n/.cluster/\n").await?;
-        tokio::fs::write(scratch.join("prompt.md"), &a.prompt).await?;
+        tokio::fs::write(scratch.join("prompt.md"), &prompt).await?;
         let git_config = tokio::fs::read(repo.join(".git/config")).await?;
 
         // 2. Agent.
@@ -190,7 +214,7 @@ impl Runner<'_> {
                 s.replace("{model}", &model)
                     .replace("{task_id}", &a.task_id.to_string())
                     .replace("{prompt_file}", ".cluster/prompt.md")
-                    .replace("{prompt}", &a.prompt)
+                    .replace("{prompt}", &prompt)
             })
             .collect();
         tracing::info!(task = a.task_id, attempt = a.attempt, %model, "agent started");
@@ -201,6 +225,7 @@ impl Runner<'_> {
                 &argv,
                 Duration::from_secs(a.timeout_sec),
                 true,
+                &image,
             )
             .await?;
         report.agent_exit_code = run.exit_code;
@@ -284,6 +309,7 @@ impl Runner<'_> {
                     &argv,
                     timeout,
                     false,
+                    &image,
                 )
                 .await?;
             report.verify = Some(VerifyResult {
@@ -374,17 +400,17 @@ impl Runner<'_> {
         argv: &[String],
         timeout: Duration,
         agent_events: bool,
+        image: &str,
     ) -> Result<ExecResult> {
         let ag = &self.cfg.agent;
-        // The sandbox's image (verify needs its toolchain too); the key only for the agent run.
-        let image = self.a.image.as_deref().unwrap_or(&ag.image);
+        // The key only for the agent run; verify gets the same image, not the key.
         let llm = self.a.llm.as_ref().filter(|_| agent_events);
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
         let mut cmd = match ag.isolation {
             Isolation::Docker => {
                 let meta = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(repo)?);
                 let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(repo)?);
-                let mut c = Command::new("docker");
+                let mut c = Command::new(&ag.docker);
                 c.args(["run", "--rm", "--init", "--name", &container])
                     .args(["--user", &format!("{meta}:{gid}")])
                     .args(["--cpus", &ag.cpus.to_string()])
@@ -454,7 +480,7 @@ impl Runner<'_> {
         if status.is_none() {
             match ag.isolation {
                 Isolation::Docker => {
-                    let _ = Command::new("docker")
+                    let _ = Command::new(&ag.docker)
                         .args(["kill", &container])
                         .output()
                         .await;

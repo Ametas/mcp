@@ -109,6 +109,16 @@ pub struct AgentConfig {
     /// Time limit for `verify_cmd`.
     #[serde(default = "default_verify_timeout_min")]
     pub verify_timeout_min: u64,
+    /// Docker CLI to call.
+    #[serde(default = "default_docker")]
+    pub docker: String,
+    /// Time limit for building one sandbox image.
+    #[serde(default = "default_build_timeout_min")]
+    pub build_timeout_min: u64,
+    /// Build sandbox images as soon as the master announces them, not only
+    /// when the first task needs one.
+    #[serde(default = "default_true")]
+    pub prebuild: bool,
 }
 
 fn default_slots() -> u32 {
@@ -168,6 +178,12 @@ fn default_memory_mb() -> u64 {
 }
 fn default_network() -> String {
     "bridge".into()
+}
+fn default_docker() -> String {
+    "docker".into()
+}
+fn default_build_timeout_min() -> u64 {
+    30
 }
 fn default_verify_timeout_min() -> u64 {
     15

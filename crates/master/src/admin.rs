@@ -134,6 +134,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                "keys": catalog::key_views(&st.db).await?,
                "sandboxes": catalog::sandboxes(&st.db).await?,
                "models": catalog::model_capacity(&st.db).await?,
+               "builds": catalog::builds(&st.db, st.cfg.worker_offline_sec).await?,
                "github": github_setup::overview(st).await }),
     )
 }
