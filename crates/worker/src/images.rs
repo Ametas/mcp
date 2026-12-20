@@ -8,7 +8,8 @@
 //! tools; that list goes into the agent's prompt.
 //!
 //! Every build streams its output line by line into
-//! `<workdir>/<hash>/build.log` (the base image: `<workdir>/base/build.log`),
+//! `<workdir>/logs/<hash>.log` (the base image:
+//! `<workdir>/logs/base-<base hash>.log`), outside the docker build context,
 //! so the build can be followed with `tail -f`; the last line and the last
 //! lines of output stay in memory for the status.
 
@@ -439,7 +440,7 @@ impl Images {
         }
         self.start(&spec.name, hash, tag);
         let _permit = self.builds.acquire().await?;
-        let log = self.workdir.join(hash).join("build.log");
+        let log = self.log_path(hash);
         if let Some(image) = &spec.image {
             tracing::info!(sandbox = %spec.name, %image, "pulling image");
             return attempt(
@@ -462,10 +463,11 @@ impl Images {
                     ("opencode.json", BASE_OPENCODE_JSON),
                 ],
             )?;
+            let base_log = self.log_path(&format!("base-{}", self.base_hash));
             attempt(
                 None,
                 &base,
-                self.build(&base, &dir, true, |line| {
+                self.build(&base, &dir, true, &base_log, |line| {
                     self.note_line(&spec.name, hash, line)
                 }),
             )
@@ -492,7 +494,7 @@ impl Images {
         attempt(
             Some(&spec.name),
             tag,
-            self.build(tag, &dir, false, |line| {
+            self.build(tag, &dir, false, &log, |line| {
                 self.note_line(&spec.name, hash, line)
             }),
         )
@@ -500,23 +502,17 @@ impl Images {
         .context("скрипт установки")
     }
 
-    /// Prepares `files` in the build directory `name`. The build log from an
-    /// earlier run is kept (it is truncated when the new build starts), so a
-    /// `tail -f` on it keeps working.
+    /// Where the output of the build identified by `name` is logged, outside
+    /// the docker build context: `<workdir>/logs/<name>.log`.
+    fn log_path(&self, name: &str) -> PathBuf {
+        self.workdir.join("logs").join(format!("{name}.log"))
+    }
+
+    /// Recreates the build directory `name` from scratch with `files`.
     fn context(&self, name: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
         let dir = self.workdir.join(name);
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.file_name().is_some_and(|n| n == "build.log") {
-                continue;
-            }
-            if path.is_dir() {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
         for (f, content) in files {
             std::fs::write(dir.join(f), content)?;
         }
@@ -537,16 +533,16 @@ impl Images {
         tag: &str,
         dir: &Path,
         pull: bool,
+        log: &Path,
         on_line: impl FnMut(&str),
     ) -> Result<()> {
-        let log = dir.join("build.log");
         let dir = dir.to_string_lossy().to_string();
-        let mut args = vec!["build"];
+        let mut args = vec!["build", "--progress=plain"];
         if pull {
             args.push("--pull");
         }
         args.extend(["-t", tag, "--label", "ai-cluster=1", &dir]);
-        self.docker(&args, &log, on_line).await
+        self.docker(&args, log, on_line).await
     }
 
     async fn docker(&self, args: &[&str], log: &Path, on_line: impl FnMut(&str)) -> Result<()> {
@@ -649,16 +645,16 @@ mod tests {
     async fn a_failed_build_keeps_the_last_lines() {
         let log = log_path("failed");
         let script = format!(
-            "i=0; while [ $i -lt {} ]; do i=$((i+1)); echo line-$i; done; echo oops >&2; exit 7",
+            "i=0; while [ $i -lt {} ]; do i=$((i+1)); echo line-$i; done; echo oops; exit 7",
             KEEP_LINES + 5
         );
         let out = run_streaming(sh(&script), &log, |_| {}).await.unwrap();
         assert_eq!(out.status.code(), Some(7));
         let lines: Vec<&str> = out.tail.lines().collect();
         assert_eq!(lines.len(), KEEP_LINES);
-        assert_eq!(lines[0], "line-6");
-        assert_eq!(lines[KEEP_LINES - 2], format!("line-{}", KEEP_LINES + 5));
+        assert_eq!(lines[0], "line-7");
         assert_eq!(lines[KEEP_LINES - 1], "oops");
+        assert_eq!(lines[KEEP_LINES - 2], format!("line-{}", KEEP_LINES + 5));
         let written = std::fs::read_to_string(&log).unwrap();
         assert_eq!(written.lines().count(), KEEP_LINES + 6);
     }

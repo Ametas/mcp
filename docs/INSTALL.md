@@ -281,10 +281,10 @@ rm -rf /tmp/rustup /tmp/cargo
 Лог сборки пишется на воркере построчно, его можно смотреть по ходу:
 
 ```bash
-tail -f <workspace_dir>/.images/<hash>/build.log
+tail -f <workspace_dir>/.images/logs/<hash>.log
 ```
 
-У базового образа агента лог лежит в `<workspace_dir>/.images/base/build.log`. `<hash>` — часть после `:` в теге образа (`ai-cluster-sandbox-<имя>:<hash>`), его же видно в `journalctl -u cluster-worker`: там есть строки о начале и конце каждой сборки с длительностью в секундах. Новая сборка того же образа обнуляет файл.
+У базового образа агента лог лежит в `<workspace_dir>/.images/logs/base-<base hash>.log`. `<hash>` — часть после `:` в теге образа (`ai-cluster-sandbox-<имя>:<hash>`), его же видно в `journalctl -u cluster-worker`: там есть строки о начале и конце каждой сборки с длительностью в секундах. Новая сборка того же образа обнуляет файл.
 
 После сборки воркер проверяет, какие инструменты есть в образе (git, node, python3, cargo, go, java…), и передаёт агенту этот список вместе с инструкциями песочницы.
 
@@ -335,7 +335,7 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
 | `submit_task`: «для модели … нет ни одного включённого ключа» | добавь или включи ключ с этой моделью в админке |
 | Задача висит в очереди, воркеры свободны | все ключи её модели заняты (видно в `list_sandboxes` и в блоке «Песочницы») или выключены |
 | Песочница с ✗ в колонке «Сборка» | наведи на ✗, там лог сборки. Исправь скрипт и сохрани: образ пересоберётся |
-| Сборка песочницы идёт долго, непонятно что с ней | `tail -f <workspace_dir>/.images/<hash>/build.log` (у базового образа — `.../.images/base/build.log`); `<hash>` — часть после `:` в теге образа, он же в `journalctl -u cluster-worker` |
+| Сборка песочницы идёт долго, непонятно что с ней | `tail -f <workspace_dir>/.images/logs/<hash>.log` (у базового образа — `.../.images/logs/base-<base hash>.log`); `<hash>` — часть после `:` в теге образа, он же в `journalctl -u cluster-worker` |
 | Задача `failed` с `git token: HTTP 403` | задачу успели отменить или переназначить; если нет — смотри логи мастера |
 | `wait_tasks` обрывается через ~100 с | Cloudflare-прокси перед доменом, см. шаг 3 |
 | `/mcp` отвечает 403 «Host header is not allowed» | добавь домен (или Tailscale-имя, по которому подключаешься) в `mcp_allowed_hosts` |
