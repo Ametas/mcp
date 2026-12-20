@@ -66,7 +66,7 @@ the second process, without flagging a normal restart.
   (16 random bytes from `/dev/urandom`, hex). Send it in `Heartbeat`, `ClaimRequest` and
   `GitTokenRequest` (`crates/protocol/src/lib.rs`; `#[serde(default)]` so old workers
   still deserialize).
-- Master (`crates/master/`): new migration adding to `workers`: `instance TEXT`,
+- Master (`crates/master/`): new migration `crates/master/migrations/0010_worker_instances.sql` adding to `workers`: `instance TEXT`,
   `previous_instance TEXT`, `rejected_instance TEXT`, `conflict_at TIMESTAMPTZ`.
   On a heartbeat from instance X for a name whose current instance is C:
   - X == C: normal heartbeat;
@@ -122,7 +122,8 @@ builds are not logged at all. Make builds observable on the worker and in the ad
   `started_at_unix: Option<u64>` (set while building), `duration_sec: Option<u64>` (set when
   ready or failed) and `last_line: Option<String>` (while building). Old masters/workers must
   still deserialize.
-- Master: store the new fields in `sandbox_builds` (new migration), include them in
+- Master: store the new fields in `sandbox_builds` (new migration
+  `crates/master/migrations/0011_build_progress.sql`), include them in
   `/api/overview` builds.
 - Admin (`crates/master/static/index.html`, `buildCell`): while building, show elapsed time
   (e.g. `⏳ worker-01 · 3 мин`) and the last line as the tooltip; when ready or failed, show the
@@ -168,7 +169,8 @@ short live view of each run to the master.
   `#[serde(default)] activity: Option<Activity>` with `phase`, `last_line`,
   `last_event_unix`, `steps`, `tokens`, `tail: Vec<String>` (at most 30 lines, each cut to
   300 chars). Sent with every heartbeat.
-- Master: store it per task (new migration: an `activity` JSONB column on `tasks`, cleared
+- Master: store it per task (new migration `crates/master/migrations/0009_task_activity.sql`:
+  an `activity` JSONB column on `tasks`, cleared
   when the task leaves `running`). The heartbeat already knows which tasks the worker runs.
 - `get_task` (MCP) for a running task: a "Сейчас" block — phase, last line, steps, tokens,
   and how long ago the last event was; with `include_log: true` also the tail.
@@ -188,6 +190,41 @@ short live view of each run to the master.
 - When the task finishes, the activity is cleared and the normal report is shown.
 - Old workers without `activity` keep working (no live view for them).
 - Unit tests for the activity record (updating from events, tail length and line cuts).
+
+**verify_cmd:** the common check above.
+
+---
+
+## 5. Не ставить плагин OpenCode на каждом запуске
+
+**title:** Pre-install OpenCode's config-dir dependencies in the base agent image
+
+**spec:**
+
+The worker gives every agent run a fresh HOME (`/workspace/.cluster/home`). On start in a
+fresh HOME, OpenCode 1.19.6 runs an npm install of `@opencode-ai/plugin` (about 64 MB with
+dependencies) into `~/.config/opencode`, on every run: slower starts, npm traffic, and a
+dependency on the npm registry being reachable. Make agent runs start without it.
+
+- Find out (inside the sandbox, `opencode` is installed) what triggers the install and what
+  avoids it: candidates are the `OPENCODE_CONFIG_DIR` environment variable pointing at a
+  directory prepared in the image, `OPENCODE_DISABLE_DEFAULT_PLUGINS`, or pre-populating
+  `~/.config/opencode` from the image. Test with `HOME=$(mktemp -d)` and watch whether
+  `~/.config/opencode/node_modules` appears and how long the start takes
+  (`opencode run --print-logs ...` with a model that cannot be reached is enough to see the
+  start-up; no real model is needed).
+- Apply the working approach: `docker/agent/Dockerfile` prepares what is needed at image build
+  time (readable by any uid: the agent runs as the worker's uid), and the worker
+  (`crates/worker/src/runner.rs`, the agent run only) sets the environment it needs.
+- Keep the security properties: the agent must not be able to change anything that the next
+  run on the worker would load (a directory shared between runs must be read-only to the agent).
+- Document the finding in a short comment in the Dockerfile.
+
+**acceptance:**
+
+- In a fresh HOME the agent starts without an npm install (no `node_modules` created under the
+  run's HOME), shown by the commands you ran, quoted in your report.
+- Nothing the agent can write survives into the next run.
 
 **verify_cmd:** the common check above.
 

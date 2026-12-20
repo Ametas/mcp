@@ -69,6 +69,8 @@ pub struct SubmitTask {
     pub repo: Option<String>,
     /// Branch to start from and to open the PR against. Default: the repository's default branch.
     pub base_branch: Option<String>,
+    /// Pin the task to one worker by name (see cluster_status); it then waits for that worker only.
+    pub worker: Option<String>,
     /// Sandbox (stack environment) to run in, see list_sandboxes. May be omitted when only one exists.
     pub sandbox: Option<String>,
     /// Model override for the agent, e.g. "deepseek/deepseek-v4-pro" for harder tasks.
@@ -422,6 +424,17 @@ impl ClusterMcp {
             return Err(err("title и spec обязательны"));
         }
         let (sandbox, model) = self.pick_sandbox(p.sandbox, p.model).await?;
+        let pinned_worker = match p.worker.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(w) => {
+                let known = db::list_workers(&self.st.db).await.map_err(err)?;
+                if !known.iter().any(|k| k.name == w) {
+                    let names: Vec<&str> = known.iter().map(|k| k.name.as_str()).collect();
+                    return Err(err(format!("нет воркера {w}, есть: {}", names.join(", "))));
+                }
+                Some(w.to_string())
+            }
+            None => None,
+        };
         let timeout_min = p
             .timeout_min
             .unwrap_or(cfg.default_timeout_min)
@@ -438,6 +451,7 @@ impl ClusterMcp {
                 verify_cmd: p.verify_cmd.filter(|c| !c.trim().is_empty()),
                 model,
                 sandbox,
+                pinned_worker,
                 timeout_sec: (timeout_min * 60) as i32,
                 priority: p.priority.unwrap_or(0),
                 idempotency_key: p.idempotency_key,
@@ -813,6 +827,11 @@ fn task_line(t: &TaskRow) -> String {
     }
     if t.iteration > 1 {
         let _ = write!(s, " · итерация {}", t.iteration);
+    }
+    if let Some(w) = &t.pinned_worker
+        && t.status() == TaskStatus::Queued
+    {
+        let _ = write!(s, " · ждёт {w}");
     }
     if let Some(v) = t.report.as_ref().and_then(|r| r.0.verify.as_ref())
         && t.status() == TaskStatus::Review

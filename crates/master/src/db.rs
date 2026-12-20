@@ -40,6 +40,8 @@ pub struct TaskRow {
     pub sandbox: Option<String>,
     /// The key whose slot the task holds while running.
     pub key_id: Option<i32>,
+    /// Only this worker may run the task.
+    pub pinned_worker: Option<String>,
 }
 
 impl TaskRow {
@@ -52,7 +54,7 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id";
+    sandbox, key_id, pinned_worker";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -92,6 +94,7 @@ pub struct NewTask {
     pub verify_cmd: Option<String>,
     pub model: Option<String>,
     pub sandbox: Option<String>,
+    pub pinned_worker: Option<String>,
     pub timeout_sec: i32,
     pub priority: i32,
     pub idempotency_key: Option<String>,
@@ -118,8 +121,8 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     let branch = format!("{}/task-{}-{}", t.branch_prefix, id, slug(&t.title));
     let row: TaskRow = sqlx::query_as(&format!(
         "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
-         timeout_sec, priority, idempotency_key, sandbox) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING {TASK_COLS}"
+         timeout_sec, priority, idempotency_key, sandbox, pinned_worker) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING {TASK_COLS}"
     ))
     .bind(id)
     .bind(&t.title)
@@ -134,6 +137,7 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     .bind(t.priority)
     .bind(&t.idempotency_key)
     .bind(&t.sandbox)
+    .bind(&t.pinned_worker)
     .fetch_one(&mut *tx)
     .await?;
     add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
@@ -224,6 +228,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
          LEFT JOIN sandboxes s ON s.name = t.sandbox \
          LEFT JOIN workers w ON w.name = $1 \
          WHERE t.status = 'queued' \
+           AND (t.pinned_worker IS NULL OR t.pinned_worker = $1) \
            AND (t.sandbox IS NULL OR EXISTS (SELECT 1 FROM free f WHERE t.model = ANY(f.models))) \
            AND (w.memory_capacity_mb IS NULL \
                 OR COALESCE(s.memory_mb, w.default_memory_mb, 0) <= w.memory_capacity_mb - \
