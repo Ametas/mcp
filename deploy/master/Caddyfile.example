@@ -6,6 +6,7 @@ cluster.example.com {
 		respond 404
 	}
 	handle {
+		# 8080 = MASTER_PORT from .env
 		reverse_proxy 127.0.0.1:8080 {
 			# wait_tasks holds a request for up to max_wait_sec (240 s by default).
 			transport http {

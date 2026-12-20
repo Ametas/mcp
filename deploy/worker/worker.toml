@@ -1,5 +1,5 @@
 name = "worker-01"
-master_url = "http://ai-master:8080"   # master's Tailscale name or IP
+master_url = "http://ai-master:8080"   # master's Tailscale name or IP; port = MASTER_PORT
 slots = 2                              # agents running in parallel on this server
 workspace_dir = "/srv/ai-cluster/work"
 keep_workspaces = false

@@ -76,7 +76,7 @@ sudo docker compose up -d --build
 Проверка, ожидается `ok`:
 
 ```bash
-curl -s http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:8080/healthz   # или твой MASTER_PORT
 ```
 
 Если не отвечает, смотри логи:
@@ -85,7 +85,7 @@ curl -s http://127.0.0.1:8080/healthz
 sudo docker compose logs -f master
 ```
 
-Порт 8080 открыт только на Tailscale-адресе и на `127.0.0.1` (для Caddy), из интернета напрямую он недоступен.
+Порт 8080 открыт только на Tailscale-адресе и на `127.0.0.1` (для Caddy), из интернета напрямую он недоступен. Если 8080 на сервере занят, задай в `.env` другой, например `MASTER_PORT=8100`, и укажи этот же порт в Caddy (`reverse_proxy 127.0.0.1:8100`) и в `master_url` воркеров. `listen` в `master.toml` не трогай: это порт внутри контейнера.
 
 ## 3. Caddy
 

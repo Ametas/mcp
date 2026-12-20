@@ -1,5 +1,6 @@
 # Master server: PostgreSQL + cluster-master.
-# Port 8080 is published on the Tailscale address and on localhost (for Caddy); never on 0.0.0.0.
+# The master is published on MASTER_PORT (default 8080) of the Tailscale address and of
+# localhost (for Caddy); never on 0.0.0.0. Inside the container it always listens on 8080.
 services:
   postgres:
     image: postgres:16
@@ -33,9 +34,9 @@ services:
       - ./master.toml:/etc/ai-cluster/master.toml:ro
     ports:
       # Workers and the admin reach the master over Tailscale.
-      - "${TAILSCALE_IP:?set TAILSCALE_IP in .env}:8080:8080"
+      - "${TAILSCALE_IP:?set TAILSCALE_IP in .env}:${MASTER_PORT:-8080}:8080"
       # Caddy on this host publishes /mcp (and only /mcp) over HTTPS.
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${MASTER_PORT:-8080}:8080"
 
 volumes:
   pgdata:
