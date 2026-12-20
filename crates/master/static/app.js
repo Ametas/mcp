@@ -85,7 +85,10 @@ setInterval(() => { for (const el of liveTimes) if (el.isConnected) renderAgo(el
 setInterval(() => {
   document.querySelectorAll("[data-idle]").forEach(el => {
     const base = Number(el.dataset.idle), at = Number(el.dataset.idleAt);
-    if (Number.isFinite(base) && Number.isFinite(at)) el.textContent = "событие " + secs(base + Math.max(0, (Date.now() - at) / 1000)) + " назад";
+    if (Number.isFinite(base) && Number.isFinite(at)) {
+      const txt = secs(base + Math.max(0, (Date.now() - at) / 1000));
+      el.textContent = el.classList.contains("act-idle") ? txt + " назад" : "событие " + txt + " назад";
+    }
   });
 }, 1000);
 
@@ -280,7 +283,7 @@ function renderWorkers(d) {
     }
     return `<div class="card worker">
       <div class="whead">
-        <span class="dot ${w.online ? "pulse" : ""}" style="background:var(${w.online ? "--ok" : "--bad"})"></span>
+        <span class="dot ${w.online ? "pulsing" : ""}" style="background:var(${w.online ? "--ok" : "--bad"})"></span>
         <span class="name" title="${esc(w.name)}">${esc(w.name)}</span>
         <span class="wbadges">
           <span class="tag">v${esc(w.version)}</span>
@@ -436,7 +439,12 @@ function renderTasks(d) {
       const a = t.activity;
       const stall = a.stalled ? `<span class="stall">⚠ ${esc(a.stalled)}</span>` : "";
       const step = a.steps ? `<span class="act-step">шаг ${esc(a.steps)}</span>` : "";
-      act = `<div class="act"><span class="act-phase">${esc(a.phase)}</span>${step}<span class="act-text">${a.last_line ? esc(a.last_line) : ""}</span>${stall}</div>`;
+      const idle = idleSec(a, t.now);
+      const idleEl = idle != null && idle > 0
+        ? `<span class="act-idle muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">${esc(secs(idle))} назад</span>` : "";
+      const line = a.last_line ? `<span class="act-text">${esc(a.last_line)}</span>` : "";
+      const parts = [a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "", step, idleEl, line, stall].filter(Boolean).join("");
+      act = parts ? `<div class="act">${parts}</div>` : "";
     }
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
@@ -566,11 +574,11 @@ function renderDrawer(t) {
   if (t.activity) {
     const a = t.activity;
     html += `<div class="d-block">
-      <div class="d-bhead"><span class="live-dot pulse"></span>Живая активность<span class="grow"></span>
+      <div class="d-bhead"><span class="live-dot pulsing"></span>Живая активность<span class="grow"></span>
         <span class="muted">шаг ${a.steps} · ${tok(a.tokens)} ток.</span></div>
       <div class="d-bbody d-live">
         <div class="phase"><span class="badge s-running">${esc(a.phase)}</span>
-          ${idleSec(a, t.now) != null ? `<span class="muted" data-idle="${idleSec(a, t.now)}" data-idle-at="${Date.now()}">событие ${esc(secs(idleSec(a, t.now)))} назад</span>` : ""}
+          ${idleSec(a, t.now) != null ? `<span class="muted" data-idle="${esc(idleSec(a, t.now))}" data-idle-at="${Date.now()}">событие ${esc(secs(idleSec(a, t.now)))} назад</span>` : ""}
           ${a.stalled ? `<span class="warn">⚠ ${esc(a.stalled)}</span>` : ""}</div>
         ${a.last_line ? `<div class="md">${esc(a.last_line)}</div>` : ""}
         ${(a.tail && a.tail.length) ? `<pre class="tail">${esc(a.tail.join("\n"))}</pre>` : '<div class="muted">Лог пока пуст</div>'}
