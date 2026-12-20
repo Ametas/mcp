@@ -1,0 +1,21 @@
+listen = "0.0.0.0:8080"
+# database_url comes from DATABASE_URL (set in docker-compose.yml)
+
+# Repositories agents may touch. Anything else is refused.
+repos = ["owner/repo"]
+default_repo = "owner/repo"
+default_base_branch = "main"
+branch_prefix = "agent"
+
+default_timeout_min = 30
+max_timeout_min = 120
+max_attempts = 2          # re-runs when a worker disappears mid-task
+lease_sec = 90            # a running task without heartbeats for this long is re-queued
+worker_offline_sec = 45
+max_wait_sec = 240        # upper bound for wait_tasks
+
+# Host names Claude Code uses to reach /mcp. Empty = any (the bearer token still applies).
+mcp_allowed_hosts = []
+
+delete_branch_on_merge = true
+# prompt_template = "/etc/ai-cluster/developer.md"

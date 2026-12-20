@@ -1,0 +1,177 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Unique worker name, shown in the admin.
+    pub name: String,
+    /// e.g. `http://ai-master:8080` (over Tailscale).
+    pub master_url: String,
+    /// How many agents run in parallel on this server.
+    #[serde(default = "default_slots")]
+    pub slots: u32,
+    /// Each run gets a fresh directory under here.
+    pub workspace_dir: PathBuf,
+    /// Keep the workspace after a run (for debugging). Default: delete.
+    #[serde(default)]
+    pub keep_workspaces: bool,
+    #[serde(default = "default_heartbeat_sec")]
+    pub heartbeat_sec: u64,
+    /// Diffs larger than this are truncated in the report.
+    #[serde(default = "default_max_diff_kb")]
+    pub max_diff_kb: usize,
+
+    #[serde(default)]
+    pub git: GitConfig,
+    pub agent: AgentConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitConfig {
+    /// Clone URL template; `{repo}` is `owner/name`.
+    #[serde(default = "default_git_url")]
+    pub url: String,
+    /// Host the push token is sent to. Never sent anywhere else.
+    #[serde(default = "default_git_host")]
+    pub auth_host: String,
+    #[serde(default = "default_author_name")]
+    pub author_name: String,
+    #[serde(default = "default_author_email")]
+    pub author_email: String,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            url: default_git_url(),
+            auth_host: default_git_host(),
+            author_name: default_author_name(),
+            author_email: default_author_email(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    /// Run the agent in a fresh Docker container (normal mode).
+    Docker,
+    /// Run the agent directly on the host. No isolation at all: development only.
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    #[serde(default = "default_isolation")]
+    pub isolation: Isolation,
+    /// Docker image with the agent and the project's toolchain.
+    #[serde(default = "default_image")]
+    pub image: String,
+    /// Agent command. Placeholders: `{prompt}` (the prompt text), `{prompt_file}`
+    /// (path to it, relative to the repo), `{model}`.
+    #[serde(default = "default_command")]
+    pub command: Vec<String>,
+    pub default_model: String,
+    /// Names of environment variables passed from the worker into the agent
+    /// (API keys for the model provider). Values never appear on a command line.
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default = "default_cpus")]
+    pub cpus: f64,
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u64,
+    /// Docker network for agent containers.
+    #[serde(default = "default_network")]
+    pub network: String,
+    /// Time limit for `verify_cmd`.
+    #[serde(default = "default_verify_timeout_min")]
+    pub verify_timeout_min: u64,
+}
+
+fn default_slots() -> u32 {
+    2
+}
+fn default_heartbeat_sec() -> u64 {
+    10
+}
+fn default_max_diff_kb() -> usize {
+    1024
+}
+fn default_git_url() -> String {
+    "https://github.com/{repo}.git".into()
+}
+fn default_git_host() -> String {
+    "github.com".into()
+}
+fn default_author_name() -> String {
+    "ai-cluster agent".into()
+}
+fn default_author_email() -> String {
+    "ai-cluster@localhost".into()
+}
+fn default_isolation() -> Isolation {
+    Isolation::Docker
+}
+fn default_image() -> String {
+    "ai-cluster-agent:latest".into()
+}
+fn default_command() -> Vec<String> {
+    ["opencode", "run", "--model", "{model}", "{prompt}"]
+        .map(String::from)
+        .to_vec()
+}
+fn default_cpus() -> f64 {
+    1.5
+}
+fn default_memory_mb() -> u64 {
+    2048
+}
+fn default_network() -> String {
+    "bridge".into()
+}
+fn default_verify_timeout_min() -> u64 {
+    15
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let cfg: Config =
+            toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        if cfg.slots == 0 {
+            bail!("slots must be at least 1");
+        }
+        if cfg.agent.command.is_empty() {
+            bail!("agent.command is empty");
+        }
+        if cfg.agent.isolation == Isolation::None {
+            tracing::warn!(
+                "agent.isolation = \"none\": agents run directly on this host, development only"
+            );
+        }
+        Ok(cfg)
+    }
+}
+
+#[derive(Clone)]
+pub struct Secrets {
+    pub worker_token: String,
+    /// Token that can push branches. Empty: no auth header (e.g. local test repos).
+    pub git_token: String,
+}
+
+impl Secrets {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            worker_token: std::env::var("CLUSTER_WORKER_TOKEN")
+                .context("CLUSTER_WORKER_TOKEN is not set")?,
+            git_token: std::env::var("GITHUB_TOKEN").unwrap_or_default(),
+        })
+    }
+}

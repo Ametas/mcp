@@ -1,0 +1,37 @@
+# Master server: PostgreSQL + cluster-master.
+# The port is published on the Tailscale address only: set TAILSCALE_IP in .env.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cluster
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: cluster
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cluster"]
+      interval: 5s
+      retries: 10
+
+  master:
+    build: ../..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://cluster:${POSTGRES_PASSWORD}@postgres:5432/cluster
+      CLUSTER_MCP_TOKEN: ${CLUSTER_MCP_TOKEN:?}
+      CLUSTER_WORKER_TOKEN: ${CLUSTER_WORKER_TOKEN:?}
+      CLUSTER_ADMIN_PASSWORD: ${CLUSTER_ADMIN_PASSWORD:?}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?}
+      RUST_LOG: info,sqlx=warn
+    volumes:
+      - ./master.toml:/etc/ai-cluster/master.toml:ro
+    ports:
+      - "${TAILSCALE_IP:?set TAILSCALE_IP in .env}:8080:8080"
+
+volumes:
+  pgdata:

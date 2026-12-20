@@ -1,0 +1,231 @@
+mod config;
+mod runner;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use cluster_protocol::{
+    Assignment, ClaimRequest, Heartbeat, HeartbeatResponse, Report, RunningTask,
+};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::{Config, Secrets};
+use crate::runner::Runner;
+
+struct Worker {
+    cfg: Config,
+    secrets: Secrets,
+    http: reqwest::Client,
+    /// task id → (attempt, cancel token)
+    running: Mutex<HashMap<i64, (i32, CancellationToken)>>,
+    shutdown: CancellationToken,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let path = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("CLUSTER_CONFIG").ok())
+        .unwrap_or_else(|| "/etc/ai-cluster/worker.toml".into());
+    let cfg = Config::load(&PathBuf::from(&path))?;
+    let secrets = Secrets::from_env()?;
+    std::fs::create_dir_all(&cfg.workspace_dir)
+        .with_context(|| format!("creating {}", cfg.workspace_dir.display()))?;
+
+    let w = Arc::new(Worker {
+        http: reqwest::Client::builder()
+            .user_agent(concat!("ai-cluster-worker/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .build()?,
+        cfg,
+        secrets,
+        running: Mutex::new(HashMap::new()),
+        shutdown: CancellationToken::new(),
+    });
+    tracing::info!(name = %w.cfg.name, master = %w.cfg.master_url, slots = w.cfg.slots, "cluster-worker started");
+
+    tokio::spawn(heartbeat_loop(w.clone()));
+    let claims = tokio::spawn(claim_loop(w.clone()));
+
+    tokio::signal::ctrl_c().await?;
+    tracing::info!("shutting down: stopping agents, the master will re-queue their tasks");
+    w.shutdown.cancel();
+    claims.abort();
+    // Give runs a moment to kill their containers.
+    for _ in 0..30 {
+        if w.running.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}
+
+impl Worker {
+    fn url(&self, path: &str) -> String {
+        format!(
+            "{}/api/worker/{path}",
+            self.cfg.master_url.trim_end_matches('/')
+        )
+    }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .post(self.url(path))
+            .bearer_auth(&self.secrets.worker_token)
+    }
+
+    async fn heartbeat(&self) -> Result<()> {
+        let running: Vec<RunningTask> = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (attempt, _))| RunningTask {
+                task_id: *id,
+                attempt: *attempt,
+            })
+            .collect();
+        let hb = Heartbeat {
+            worker: self.cfg.name.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            slots_total: self.cfg.slots,
+            running,
+        };
+        let resp = self
+            .post("heartbeat")
+            .timeout(Duration::from_secs(10))
+            .json(&hb)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("heartbeat: HTTP {}", resp.status());
+        }
+        let r: HeartbeatResponse = resp.json().await?;
+        let running = self.running.lock().unwrap();
+        for id in r.cancel {
+            if let Some((_, token)) = running.get(&id) {
+                tracing::warn!(task = id, "master says stop");
+                token.cancel();
+            }
+        }
+        Ok(())
+    }
+
+    /// Long-poll for work. `Ok(None)`: nothing to do right now.
+    async fn claim(&self) -> Result<Option<Assignment>> {
+        let resp = self
+            .post("claim")
+            .timeout(Duration::from_secs(60))
+            .json(&ClaimRequest {
+                worker: self.cfg.name.clone(),
+            })
+            .send()
+            .await?;
+        match resp.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(None),
+            s if s.is_success() => Ok(Some(resp.json().await?)),
+            s => bail!("claim: HTTP {s}: {}", resp.text().await.unwrap_or_default()),
+        }
+    }
+
+    /// Reports are the result of minutes of agent work: retry for a while.
+    async fn send_report(&self, report: &Report) {
+        let mut delay = Duration::from_secs(2);
+        for attempt in 1..=12 {
+            let res = self
+                .post("report")
+                .timeout(Duration::from_secs(60))
+                .json(report)
+                .send()
+                .await;
+            match res {
+                Ok(r) if r.status().is_success() => return,
+                Ok(r) => tracing::warn!(
+                    task = report.task_id,
+                    "report attempt {attempt}: HTTP {}",
+                    r.status()
+                ),
+                Err(e) => tracing::warn!(task = report.task_id, "report attempt {attempt}: {e}"),
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(60));
+        }
+        tracing::error!(
+            task = report.task_id,
+            "giving up on report; the master will re-queue the task"
+        );
+    }
+}
+
+async fn heartbeat_loop(w: Arc<Worker>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(w.cfg.heartbeat_sec));
+    loop {
+        tokio::select! {
+            _ = w.shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        if let Err(e) = w.heartbeat().await {
+            tracing::warn!("heartbeat failed: {e:#}");
+        }
+    }
+}
+
+async fn claim_loop(w: Arc<Worker>) {
+    let slots = Arc::new(Semaphore::new(w.cfg.slots as usize));
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore closed");
+        match w.claim().await {
+            Ok(Some(a)) => {
+                backoff = Duration::from_secs(1);
+                let w = w.clone();
+                tokio::spawn(async move {
+                    execute(&w, a).await;
+                    drop(permit);
+                });
+            }
+            Ok(None) => drop(permit),
+            Err(e) => {
+                drop(permit);
+                tracing::warn!("claim failed: {e:#}; retrying in {backoff:?}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+async fn execute(w: &Worker, a: Assignment) {
+    let cancel = CancellationToken::new();
+    w.running
+        .lock()
+        .unwrap()
+        .insert(a.task_id, (a.attempt, cancel.clone()));
+    tracing::info!(task = a.task_id, attempt = a.attempt, iteration = a.iteration, title = %a.title, "task claimed");
+    let runner = Runner {
+        cfg: &w.cfg,
+        secrets: &w.secrets,
+        a: &a,
+        cancel,
+        shutdown: w.shutdown.clone(),
+    };
+    let report = runner.run().await;
+    if let Some(report) = report {
+        tracing::info!(task = a.task_id, outcome = ?report.outcome, secs = report.duration_sec, "task done");
+        w.send_report(&report).await;
+    }
+    w.running.lock().unwrap().remove(&a.task_id);
+}

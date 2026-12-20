@@ -1,0 +1,25 @@
+name = "worker-01"
+master_url = "http://ai-master:8080"   # master's Tailscale name or IP
+slots = 2                              # agents running in parallel on this server
+workspace_dir = "/srv/ai-cluster/work"
+keep_workspaces = false
+heartbeat_sec = 10
+max_diff_kb = 1024
+
+[git]
+url = "https://github.com/{repo}.git"
+auth_host = "github.com"
+author_name = "ai-cluster agent"
+author_email = "ai-cluster@localhost"
+
+[agent]
+isolation = "docker"
+image = "ai-cluster-agent:latest"
+# {prompt} = prompt text, {prompt_file} = .cluster/prompt.md, {model} = model id
+command = ["opencode", "run", "--model", "{model}", "{prompt}"]
+default_model = "deepseek/deepseek-chat"
+env = ["DEEPSEEK_API_KEY"]             # passed from the worker's environment into the container
+cpus = 1.5
+memory_mb = 2048
+network = "bridge"
+verify_timeout_min = 15

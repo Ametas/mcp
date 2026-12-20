@@ -1,0 +1,161 @@
+//! Wire types shared by `cluster-master` and `cluster-worker`.
+//!
+//! Workers only ever talk to the master over HTTP (they dial out, the master
+//! never connects to them), so everything that crosses that link lives here.
+
+use serde::{Deserialize, Serialize};
+
+/// Lifecycle of a task. Kept deliberately small: *why* something failed lives
+/// in `failure_reason`, not in extra states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Waiting for a free worker slot.
+    Queued,
+    /// A worker is running the agent.
+    Running,
+    /// The agent finished and a PR is open; waiting for the orchestrator.
+    Review,
+    /// The orchestrator merged the PR.
+    Merged,
+    /// The run failed (see `failure_reason`); can be re-queued with feedback.
+    Failed,
+    /// Cancelled by the orchestrator.
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Queued => "queued",
+            TaskStatus::Running => "running",
+            TaskStatus::Review => "review",
+            TaskStatus::Merged => "merged",
+            TaskStatus::Failed => "failed",
+            TaskStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => TaskStatus::Queued,
+            "running" => TaskStatus::Running,
+            "review" => TaskStatus::Review,
+            "merged" => TaskStatus::Merged,
+            "failed" => TaskStatus::Failed,
+            "cancelled" => TaskStatus::Cancelled,
+            _ => return None,
+        })
+    }
+
+    /// Still in flight: the orchestrator has nothing to look at yet.
+    pub fn is_active(self) -> bool {
+        matches!(self, TaskStatus::Queued | TaskStatus::Running)
+    }
+}
+
+/// Sent by a worker every few seconds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub worker: String,
+    pub version: String,
+    pub slots_total: u32,
+    /// Tasks this worker is executing right now, as `(task_id, attempt)`.
+    pub running: Vec<RunningTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningTask {
+    pub task_id: i64,
+    pub attempt: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    /// Tasks the worker must stop (cancelled, or no longer assigned to it).
+    pub cancel: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimRequest {
+    pub worker: String,
+}
+
+/// Everything a worker needs to execute one run of a task. The master builds
+/// the prompt, so the worker stays a dumb executor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Assignment {
+    pub task_id: i64,
+    pub attempt: i32,
+    pub iteration: i32,
+    pub title: String,
+    /// `owner/name` on GitHub.
+    pub repo: String,
+    pub base_branch: String,
+    pub branch: String,
+    /// True when the branch already exists on the remote (a revision run):
+    /// the worker continues from it instead of branching off `base_branch`.
+    pub branch_exists: bool,
+    pub prompt: String,
+    pub verify_cmd: Option<String>,
+    /// Model override; `None` means the worker's configured default.
+    pub model: Option<String>,
+    pub timeout_sec: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Changes were committed and pushed to `branch`.
+    Pushed,
+    /// The agent ran but left the tree unchanged.
+    NoChanges,
+    /// Infrastructure or agent failure; see `error`.
+    Error,
+    /// The agent hit `timeout_sec`.
+    TimedOut,
+    /// The run was stopped because the master cancelled the task.
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStat {
+    pub path: String,
+    /// `None` for binary files.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyResult {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub timed_out: bool,
+    /// Last few KiB of combined stdout/stderr.
+    pub output_tail: String,
+}
+
+/// What a worker sends back when a run ends, whatever the outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub task_id: i64,
+    pub attempt: i32,
+    pub worker: String,
+    pub outcome: Outcome,
+    /// HEAD of `branch` after the push.
+    pub head_sha: Option<String>,
+    /// The agent's own short report (`.cluster/report.md`), if it wrote one.
+    pub agent_summary: Option<String>,
+    pub agent_exit_code: Option<i32>,
+    /// Last few KiB of the agent's output.
+    pub agent_log_tail: String,
+    /// Files changed between `base_branch` and `head_sha`.
+    pub files: Vec<FileStat>,
+    /// Full diff against the merge base, truncated to the worker's limit.
+    pub diff: String,
+    pub diff_truncated: bool,
+    pub verify: Option<VerifyResult>,
+    pub error: Option<String>,
+    pub duration_sec: u64,
+}

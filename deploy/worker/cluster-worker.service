@@ -1,0 +1,19 @@
+[Unit]
+Description=AI cluster worker
+After=network-online.target docker.service tailscaled.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+User=cluster
+Group=cluster
+SupplementaryGroups=docker
+EnvironmentFile=/etc/ai-cluster/worker.env
+ExecStart=/usr/local/bin/cluster-worker /etc/ai-cluster/worker.toml
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

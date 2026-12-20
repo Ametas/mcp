@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Cluster</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --card: #fff; --fg: #1d2330; --muted: #6b7385; --line: #e3e6ec;
+    --ok: #1f8a4c; --warn: #b7791f; --bad: #c53030; --info: #2b6cb0; --idle: #8a91a3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111418; --card: #1a1e24; --fg: #e4e7ec; --muted: #8c94a5; --line: #2a3039;
+            --ok: #48bb78; --warn: #ecc94b; --bad: #fc8181; --info: #63b3ed; --idle: #6b7385; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 18px; margin: 0; }
+  header .upd { color: var(--muted); font-size: 12px; margin-left: auto; }
+  main { padding: 20px 24px; display: grid; gap: 20px; max-width: 1400px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .stat { min-width: 110px; }
+  .stat .n { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .l { color: var(--muted); font-size: 12px; }
+  .worker { min-width: 220px; }
+  .worker .name { font-weight: 600; }
+  .worker .meta { color: var(--muted); font-size: 12px; }
+  .slots { display: flex; gap: 4px; margin-top: 8px; }
+  .slot { width: 22px; height: 8px; border-radius: 2px; background: var(--line); }
+  .slot.busy { background: var(--info); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
+  .s-queued { color: var(--idle); } .s-running { color: var(--info); } .s-review { color: var(--warn); }
+  .s-merged { color: var(--ok); } .s-failed { color: var(--bad); } .s-cancelled { color: var(--idle); }
+  .muted { color: var(--muted); }
+  a { color: var(--info); text-decoration: none; } a:hover { text-decoration: underline; }
+  .events { font-size: 13px; }
+  .events div { padding: 3px 0; border-bottom: 1px dashed var(--line); }
+  .events div:last-child { border-bottom: 0; }
+  .err { color: var(--bad); }
+  .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1.2fr); gap: 20px; }
+  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Cluster</h1>
+  <span class="muted" id="summary"></span>
+  <span class="upd" id="upd"></span>
+</header>
+<main>
+  <section>
+    <h2>Задачи</h2>
+    <div class="row" id="counts"></div>
+  </section>
+  <section>
+    <h2>Воркеры</h2>
+    <div class="row" id="workers"></div>
+  </section>
+  <div class="cols">
+    <section>
+      <h2>Последние задачи</h2>
+      <table>
+        <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th>Воркер</th><th>Проверка</th><th>PR</th><th>Обновлено</th></tr></thead>
+        <tbody id="tasks"></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>События</h2>
+      <div class="card events" id="events"></div>
+    </section>
+  </div>
+</main>
+<script>
+const STATUSES = [
+  ["queued", "в очереди"], ["running", "в работе"], ["review", "на ревью"],
+  ["merged", "смержено"], ["failed", "ошибка"], ["cancelled", "отменено"],
+];
+const LABEL = Object.fromEntries(STATUSES);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ago = iso => {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
+  if (s < 60) return s + " с";
+  if (s < 3600) return Math.round(s / 60) + " мин";
+  if (s < 86400) return Math.round(s / 3600) + " ч";
+  return Math.round(s / 86400) + " д";
+};
+const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
+
+function render(d) {
+  const c = d.counts || {};
+  document.getElementById("counts").innerHTML = STATUSES.map(([k, l]) =>
+    `<div class="card stat"><div class="n s-${k}">${c[k] || 0}</div><div class="l">${l}</div></div>`).join("");
+
+  const online = d.workers.filter(w => w.online);
+  const busy = online.reduce((a, w) => a + w.slots_busy, 0);
+  const total = online.reduce((a, w) => a + w.slots_total, 0);
+  document.getElementById("summary").textContent =
+    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total}`;
+
+  document.getElementById("workers").innerHTML = d.workers.length ? d.workers.map(w => `
+    <div class="card worker">
+      <div class="name"><span class="dot" style="background:var(${w.online ? "--ok" : "--bad"})"></span>${esc(w.name)}</div>
+      <div class="meta">${w.online ? "online" : "offline"} · heartbeat ${w.last_seen_sec} с назад · v${esc(w.version)}</div>
+      <div class="slots">${Array.from({length: w.slots_total}, (_, i) =>
+        `<div class="slot ${i < w.slots_busy ? "busy" : ""}"></div>`).join("")}</div>
+    </div>`).join("") : `<div class="card muted">Ни один воркер ещё не подключился</div>`;
+
+  document.getElementById("tasks").innerHTML = d.tasks.length ? d.tasks.map(t => {
+    const v = t.verify_passed === null ? '<span class="muted">—</span>'
+      : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
+    const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">#${t.pr_number}</a>` : '<span class="muted">—</span>';
+    const it = t.iteration > 1 ? ` <span class="muted">· итерация ${t.iteration}</span>` : "";
+    const reason = t.failure_reason ? `<div class="err">${esc(t.failure_reason)}</div>` : "";
+    const meta = t.files != null ? `<div class="muted">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
+      : `<div class="muted">${esc(t.repo)}</div>`;
+    return `<tr>
+      <td class="num">${t.id}</td>
+      <td>${esc(t.title)}${it}${meta}${reason}</td>
+      <td><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
+      <td>${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
+      <td>${v}</td><td>${pr}</td>
+      <td class="num">${ago(t.updated_at)}</td></tr>`;
+  }).join("") : `<tr><td colspan="7" class="muted">Задач пока нет</td></tr>`;
+
+  document.getElementById("events").innerHTML = d.events.length ? d.events.map(e =>
+    `<div><span class="muted">${time(e.at)}</span> <b>#${e.task_id}</b> ${esc(e.message)}</div>`).join("")
+    : `<span class="muted">Пусто</span>`;
+}
+
+async function tick() {
+  const upd = document.getElementById("upd");
+  try {
+    const r = await fetch("api/overview", {cache: "no-store"});
+    if (!r.ok) throw new Error(r.status + " " + r.statusText);
+    render(await r.json());
+    upd.textContent = "обновлено " + new Date().toLocaleTimeString("ru-RU");
+    upd.className = "upd";
+  } catch (e) {
+    upd.textContent = "нет связи с мастером: " + e.message;
+    upd.className = "upd err";
+  }
+}
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>

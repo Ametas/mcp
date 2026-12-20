@@ -1,0 +1,582 @@
+//! One run of one task: clone → agent → commit → verify → push → report.
+//!
+//! Trust boundary: the agent (and the repository it works on) is untrusted.
+//! It runs in a container with only the checkout mounted and never sees the
+//! git token. Git commands that run on the host afterwards ignore hooks and
+//! use a `.git/config` restored from before the agent ran, so nothing the
+//! agent wrote into `.git` executes on the host.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use cluster_protocol::{Assignment, FileStat, Outcome, Report, VerifyResult};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, Isolation, Secrets};
+
+const LOG_TAIL_BYTES: usize = 48 * 1024;
+const SUMMARY_MAX_BYTES: usize = 8 * 1024;
+
+/// Why a run stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The master cancelled the task.
+    Cancelled,
+    /// The worker is shutting down: the run is abandoned and the master
+    /// re-queues it when the lease expires.
+    Shutdown,
+}
+
+pub struct Runner<'a> {
+    pub cfg: &'a Config,
+    pub secrets: &'a Secrets,
+    pub a: &'a Assignment,
+    pub cancel: CancellationToken,
+    pub shutdown: CancellationToken,
+}
+
+impl Runner<'_> {
+    /// Returns `None` when the worker is shutting down (no report is sent).
+    pub async fn run(&self) -> Option<Report> {
+        let started = Instant::now();
+        let ws = self
+            .cfg
+            .workspace_dir
+            .join(format!("task-{}-a{}", self.a.task_id, self.a.attempt));
+        let mut report = Report {
+            task_id: self.a.task_id,
+            attempt: self.a.attempt,
+            worker: self.cfg.name.clone(),
+            outcome: Outcome::Error,
+            head_sha: None,
+            agent_summary: None,
+            agent_exit_code: None,
+            agent_log_tail: String::new(),
+            files: vec![],
+            diff: String::new(),
+            diff_truncated: false,
+            verify: None,
+            error: None,
+            duration_sec: 0,
+        };
+        let res = self.run_inner(&ws, &mut report).await;
+        report.duration_sec = started.elapsed().as_secs();
+        if !self.cfg.keep_workspaces
+            && let Err(e) = remove_dir(&ws).await
+        {
+            tracing::warn!(task = self.a.task_id, "cleanup {}: {e:#}", ws.display());
+        }
+        match res {
+            Ok(()) => Some(report),
+            Err(e)
+                if e.downcast_ref::<StopErr>()
+                    .is_some_and(|s| s.0 == Stop::Shutdown) =>
+            {
+                None
+            }
+            Err(e) if e.downcast_ref::<StopErr>().is_some() => {
+                report.outcome = Outcome::Cancelled;
+                Some(report)
+            }
+            Err(e) => {
+                tracing::error!(task = self.a.task_id, "run failed: {e:#}");
+                report.outcome = Outcome::Error;
+                report.error = Some(format!("{e:#}"));
+                Some(report)
+            }
+        }
+    }
+
+    async fn run_inner(&self, ws: &Path, report: &mut Report) -> Result<()> {
+        let a = self.a;
+        remove_dir(ws).await?;
+        tokio::fs::create_dir_all(ws)
+            .await
+            .with_context(|| format!("creating {}", ws.display()))?;
+        let repo = ws.join("repo");
+        let git = Git {
+            secrets: self.secrets,
+            cfg: self.cfg,
+        };
+
+        // 1. Checkout.
+        let url = self.cfg.git.url.replace("{repo}", &a.repo);
+        git.run(
+            ws,
+            &["clone", "--no-tags", "--filter=blob:none", &url, "repo"],
+        )
+        .await?;
+        if a.branch_exists {
+            git.run(
+                &repo,
+                &["checkout", "-B", &a.branch, &format!("origin/{}", a.branch)],
+            )
+            .await?;
+        } else {
+            git.run(
+                &repo,
+                &[
+                    "checkout",
+                    "-b",
+                    &a.branch,
+                    &format!("origin/{}", a.base_branch),
+                ],
+            )
+            .await
+            .with_context(|| format!("base branch {} not found", a.base_branch))?;
+        }
+        git.run(&repo, &["config", "user.name", &self.cfg.git.author_name])
+            .await?;
+        git.run(&repo, &["config", "user.email", &self.cfg.git.author_email])
+            .await?;
+        let start_sha = git
+            .run(&repo, &["rev-parse", "HEAD"])
+            .await?
+            .trim()
+            .to_string();
+
+        // Scratch dir for the prompt, the agent's report and its HOME; never committed.
+        let scratch = repo.join(".cluster");
+        tokio::fs::create_dir_all(scratch.join("home")).await?;
+        append(&repo.join(".git/info/exclude"), "\n/.cluster/\n").await?;
+        tokio::fs::write(scratch.join("prompt.md"), &a.prompt).await?;
+        let git_config = tokio::fs::read(repo.join(".git/config")).await?;
+
+        // 2. Agent.
+        let model = a
+            .model
+            .clone()
+            .unwrap_or_else(|| self.cfg.agent.default_model.clone());
+        let argv: Vec<String> = self
+            .cfg
+            .agent
+            .command
+            .iter()
+            .map(|s| {
+                s.replace("{model}", &model)
+                    .replace("{prompt_file}", ".cluster/prompt.md")
+                    .replace("{prompt}", &a.prompt)
+            })
+            .collect();
+        tracing::info!(task = a.task_id, attempt = a.attempt, %model, "agent started");
+        let run = self
+            .exec(
+                &repo,
+                &format!("t{}-a{}-agent", a.task_id, a.attempt),
+                &argv,
+                Duration::from_secs(a.timeout_sec),
+            )
+            .await?;
+        report.agent_exit_code = run.exit_code;
+        report.agent_log_tail = run.output;
+        tracing::info!(task = a.task_id, exit = ?run.exit_code, timed_out = run.timed_out, "agent finished");
+
+        // Undo anything the agent did to the repository's git config (hooks are
+        // disabled separately on every host-side git call). The agent controls
+        // the tree, so never follow a symlink it may have planted.
+        let dot_git = tokio::fs::symlink_metadata(repo.join(".git")).await?;
+        if !dot_git.is_dir() {
+            bail!("the agent replaced .git with something that is not a directory");
+        }
+        let _ = tokio::fs::remove_file(repo.join(".git/config")).await;
+        tokio::fs::write(repo.join(".git/config"), &git_config).await?;
+
+        report.agent_summary =
+            read_regular_file(&scratch.join("report.md"), SUMMARY_MAX_BYTES).await;
+        // The scratch dir holds the agent's HOME (sessions, caches): it must never be
+        // committed, whatever the agent did to .git/info/exclude.
+        remove_dir(&scratch).await?;
+        if run.timed_out {
+            report.outcome = Outcome::TimedOut;
+            report.error = Some(format!("agent exceeded {} min", a.timeout_sec / 60));
+            return Ok(());
+        }
+
+        // 3. Commit whatever the agent left (it may also have committed itself).
+        git.run(&repo, &["add", "-A"]).await?;
+        if !git
+            .run(&repo, &["status", "--porcelain"])
+            .await?
+            .trim()
+            .is_empty()
+        {
+            let msg = format!(
+                "#{} {}\n\nIteration {} by {}.",
+                a.task_id, a.title, a.iteration, self.cfg.name
+            );
+            git.run(
+                &repo,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    &msg,
+                ],
+            )
+            .await?;
+        }
+        let head = git
+            .run(&repo, &["rev-parse", "HEAD"])
+            .await?
+            .trim()
+            .to_string();
+        if head == start_sha {
+            report.outcome = Outcome::NoChanges;
+            if run.exit_code != Some(0) {
+                report.outcome = Outcome::Error;
+                report.error = Some(match run.exit_code {
+                    Some(c) => format!("agent exited with code {c} and changed nothing"),
+                    None => "agent was killed by a signal and changed nothing".to_string(),
+                });
+            }
+            return Ok(());
+        }
+
+        // 4. Verify (after committing, so build artefacts never get committed).
+        if let Some(cmd) = &a.verify_cmd {
+            tokio::fs::create_dir_all(scratch.join("home")).await?;
+            let argv = vec!["sh".to_string(), "-c".to_string(), cmd.clone()];
+            let timeout = Duration::from_secs(self.cfg.agent.verify_timeout_min * 60);
+            let v = self
+                .exec(
+                    &repo,
+                    &format!("t{}-a{}-verify", a.task_id, a.attempt),
+                    &argv,
+                    timeout,
+                )
+                .await?;
+            report.verify = Some(VerifyResult {
+                command: cmd.clone(),
+                exit_code: v.exit_code,
+                passed: v.exit_code == Some(0) && !v.timed_out,
+                timed_out: v.timed_out,
+                output_tail: tail(&v.output, 16 * 1024).to_string(),
+            });
+        }
+
+        // 5. Push and describe the change.
+        git.run(
+            &repo,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/{}", a.branch),
+            ],
+        )
+        .await?;
+        report.head_sha = Some(head);
+        let base = git
+            .run(
+                &repo,
+                &["merge-base", &format!("origin/{}", a.base_branch), "HEAD"],
+            )
+            .await?;
+        let base = base.trim();
+        report.files = parse_numstat(&git.run(&repo, &["diff", "--numstat", base, "HEAD"]).await?);
+        let diff = git.run(&repo, &["diff", base, "HEAD"]).await?;
+        let max = self.cfg.max_diff_kb * 1024;
+        report.diff_truncated = diff.len() > max;
+        report.diff = truncate(&diff, max).to_string();
+        report.outcome = Outcome::Pushed;
+        Ok(())
+    }
+
+    /// Runs a command in the agent's sandbox, with a time limit, stopping early
+    /// on cancel or shutdown. Output is the tail of combined stdout/stderr.
+    async fn exec(
+        &self,
+        repo: &Path,
+        name: &str,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<ExecResult> {
+        let ag = &self.cfg.agent;
+        let container = format!("ai-cluster-{}-{name}", self.cfg.name);
+        let mut cmd = match ag.isolation {
+            Isolation::Docker => {
+                let meta = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(repo)?);
+                let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(repo)?);
+                let mut c = Command::new("docker");
+                c.args(["run", "--rm", "--init", "--name", &container])
+                    .args(["--user", &format!("{meta}:{gid}")])
+                    .args(["--cpus", &ag.cpus.to_string()])
+                    .args(["--memory", &format!("{}m", ag.memory_mb)])
+                    .args(["--pids-limit", "1024"])
+                    .args(["--security-opt", "no-new-privileges"])
+                    .args(["--cap-drop", "ALL"])
+                    .args(["--network", &ag.network])
+                    .args(["-v", &format!("{}:/workspace", repo.display())])
+                    .args(["-w", "/workspace", "-e", "HOME=/workspace/.cluster/home"]);
+                for var in &ag.env {
+                    // `-e NAME` makes docker read the value from our environment.
+                    c.args(["-e", var]);
+                }
+                c.arg(&ag.image).args(argv);
+                c
+            }
+            Isolation::None => {
+                let mut c = Command::new(&argv[0]);
+                // Own process group, so a stop kills the agent's children too.
+                c.args(&argv[1..]).current_dir(repo).process_group(0);
+                c
+            }
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("starting {}", argv[0]))?;
+        let buf = Arc::new(Mutex::new(Tail::new(LOG_TAIL_BYTES)));
+        let readers = [
+            tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone())),
+            tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone())),
+        ];
+
+        let mut stopped: Option<Stop> = None;
+        let mut timed_out = false;
+        let status = tokio::select! {
+            s = child.wait() => Some(s?),
+            _ = tokio::time::sleep(timeout) => { timed_out = true; None }
+            _ = self.cancel.cancelled() => { stopped = Some(Stop::Cancelled); None }
+            _ = self.shutdown.cancelled() => { stopped = Some(Stop::Shutdown); None }
+        };
+        if status.is_none() {
+            match ag.isolation {
+                Isolation::Docker => {
+                    let _ = Command::new("docker")
+                        .args(["kill", &container])
+                        .output()
+                        .await;
+                }
+                Isolation::None => {
+                    if let Some(pid) = child.id() {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", "--", &format!("-{pid}")])
+                            .output()
+                            .await;
+                    }
+                }
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
+        }
+        for r in readers {
+            let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
+        }
+        if let Some(s) = stopped {
+            return Err(StopErr(s).into());
+        }
+        let output = buf.lock().unwrap().to_string();
+        Ok(ExecResult {
+            exit_code: status.and_then(|s| s.code()),
+            timed_out,
+            output,
+        })
+    }
+}
+
+struct ExecResult {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    output: String,
+}
+
+#[derive(Debug)]
+struct StopErr(Stop);
+
+impl std::fmt::Display for StopErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "run stopped: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for StopErr {}
+
+/// Host-side git. The token goes in through environment-provided config, so it
+/// is never written to `.git/config` and never visible on a command line.
+struct Git<'a> {
+    secrets: &'a Secrets,
+    cfg: &'a Config,
+}
+
+impl Git<'_> {
+    async fn run(&self, dir: &Path, args: &[&str]) -> Result<String> {
+        let mut c = Command::new("git");
+        c.current_dir(dir)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null());
+        if !self.secrets.git_token.is_empty() {
+            let basic = base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", self.secrets.git_token));
+            c.env("GIT_CONFIG_COUNT", "1")
+                .env(
+                    "GIT_CONFIG_KEY_0",
+                    format!("http.https://{}/.extraheader", self.cfg.git.auth_host),
+                )
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Basic {basic}"),
+                );
+        }
+        let out = c.output().await.context("running git")?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or(""),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        String::from_utf8(out.stdout)
+            .map_err(|_| anyhow!("git {} printed non-UTF-8 output", args[0]))
+    }
+}
+
+/// Keeps the last `cap` bytes written.
+struct Tail {
+    cap: usize,
+    buf: std::collections::VecDeque<u8>,
+}
+
+impl Tail {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            buf: Default::default(),
+        }
+    }
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend(data);
+        let excess = self.buf.len().saturating_sub(self.cap);
+        self.buf.drain(..excess);
+    }
+}
+
+impl std::fmt::Display for Tail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (a, b) = self.buf.as_slices();
+        let mut v = a.to_vec();
+        v.extend_from_slice(b);
+        f.write_str(&String::from_utf8_lossy(&v))
+    }
+}
+
+async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Tail>>) {
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = r.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        buf.lock().unwrap().push(&chunk[..n]);
+    }
+}
+
+/// Reads a file the agent wrote, refusing symlinks (they would resolve on the host).
+async fn read_regular_file(path: &Path, max: usize) -> Option<String> {
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let s = tokio::fs::read_to_string(path).await.ok()?;
+    Some(truncate(&s, max).to_string())
+}
+
+async fn append(path: &Path, text: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut f = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?;
+    f.write_all(text.as_bytes()).await?;
+    Ok(())
+}
+
+async fn remove_dir(p: &Path) -> Result<()> {
+    match tokio::fs::remove_dir_all(p).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", p.display())),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
+fn tail(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn parse_numstat(out: &str) -> Vec<FileStat> {
+    out.lines()
+        .filter_map(|l| {
+            let mut it = l.splitn(3, '\t');
+            let (a, d, path) = (it.next()?, it.next()?, it.next()?);
+            Some(FileStat {
+                path: path.to_string(),
+                added: a.parse().ok(),
+                removed: d.parse().ok(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_last_bytes() {
+        let mut t = Tail::new(5);
+        t.push(b"hello ");
+        t.push(b"world");
+        assert_eq!(t.to_string(), "world");
+    }
+
+    #[test]
+    fn numstat() {
+        let f = parse_numstat("3\t1\tsrc/a.rs\n-\t-\timg.png\n");
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].added, f[0].removed), (Some(3), Some(1)));
+        assert_eq!(f[1].added, None);
+    }
+
+    #[test]
+    fn utf8_safe_cuts() {
+        assert_eq!(truncate("привет", 3), "п");
+        assert_eq!(tail("привет", 3), "т");
+    }
+}

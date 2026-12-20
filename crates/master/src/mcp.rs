@@ -1,0 +1,523 @@
+//! MCP server for the orchestrator (Claude Code), served at `/mcp` over
+//! Streamable HTTP.
+//!
+//! Every tool returns quickly. Long work is asynchronous: `submit_task` returns
+//! an id, `wait_tasks` blocks for a bounded time, the rest only read or change
+//! state. Outputs are short text on purpose: the orchestrator's context is the
+//! scarce resource, so diffs and logs are only sent when asked for.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use chrono::Utc;
+use cluster_protocol::TaskStatus;
+use rmcp::{
+    ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{Implementation, ServerCapabilities, ServerConfig},
+    tool, tool_handler, tool_router,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::db::{self, NewTask, TaskRow};
+use crate::service::{AppState, report_markdown, tail_lines};
+
+const INSTRUCTIONS: &str = "\
+AI cluster: delegate coding tasks to agents running on worker servers.
+You are the orchestrator. Agents never merge: each finished task is a PR that you review.
+Loop: submit_task (one focused change, with acceptance criteria and a verify_cmd) → wait_tasks →
+get_task (agent report, files, verification) → get_diff for the files you need →
+merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.";
+
+#[derive(Clone)]
+pub struct ClusterMcp {
+    st: AppState,
+    tool_router: ToolRouter<Self>,
+}
+
+type ToolResult = Result<String, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    format!("Ошибка: {e}")
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubmitTask {
+    /// Short title, becomes the PR title and part of the branch name.
+    pub title: String,
+    /// Full task description for the agent: what to change, where, constraints.
+    /// The agent sees only this and the repository, so include the context it needs.
+    pub spec: String,
+    /// Concrete, checkable conditions for "done".
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    /// Shell command run in the repository after the agent finishes, e.g. `cargo test`.
+    /// Its result is part of the report.
+    pub verify_cmd: Option<String>,
+    /// Repository as owner/name. Defaults to the cluster's default repository.
+    pub repo: Option<String>,
+    /// Branch to start from and to open the PR against. Default: the configured base branch.
+    pub base_branch: Option<String>,
+    /// Model override for the agent, e.g. "deepseek/deepseek-chat".
+    pub model: Option<String>,
+    /// Time limit for one agent run, in minutes.
+    pub timeout_min: Option<u64>,
+    /// Higher runs first. Default 0.
+    pub priority: Option<i32>,
+    /// If a task with this key already exists, it is returned instead of creating a new one.
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetTask {
+    pub id: i64,
+    /// Include the last lines of the agent's output (useful when a run failed).
+    #[serde(default)]
+    pub include_log: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListTasks {
+    /// queued, running, review, merged, failed or cancelled. Omit for all.
+    pub status: Option<String>,
+    /// Default 20.
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WaitTasks {
+    /// Tasks to wait for.
+    pub ids: Vec<i64>,
+    /// "any" (default): return as soon as one of them leaves queued/running. "all": wait for all.
+    pub until: Option<String>,
+    /// Seconds to wait at most; capped by the server (a few minutes).
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetDiff {
+    pub id: i64,
+    /// Only files whose path starts with this prefix.
+    pub path: Option<String>,
+    /// Truncate the output to this many bytes. Default 40000.
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RequestChanges {
+    pub id: i64,
+    /// What to fix, concretely. Sent to the agent along with the original spec;
+    /// the agent continues on the same branch and the PR is updated.
+    pub feedback: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergeTask {
+    pub id: i64,
+    /// Head commit you reviewed (as shown by get_task). If the branch moved since, the merge is refused.
+    pub sha: Option<String>,
+    /// squash (default), merge or rebase.
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CancelTask {
+    pub id: i64,
+    pub reason: Option<String>,
+}
+
+#[tool_router(router = tool_router)]
+impl ClusterMcp {
+    pub fn new(st: AppState) -> Self {
+        Self {
+            st,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Cluster overview: workers (online, busy slots), task counts by status, active tasks."
+    )]
+    async fn cluster_status(&self) -> ToolResult {
+        let workers = db::list_workers(&self.st.db).await.map_err(err)?;
+        let counts = db::status_counts(&self.st.db).await.map_err(err)?;
+        let mut s = String::from("Воркеры:\n");
+        if workers.is_empty() {
+            s.push_str("  (ни один воркер ещё не подключался)\n");
+        }
+        let now = Utc::now();
+        for w in &workers {
+            let ago = (now - w.last_seen).num_seconds();
+            let online = ago <= self.st.cfg.worker_offline_sec;
+            let _ = writeln!(
+                s,
+                "  {} — {} · занято {}/{} · heartbeat {ago} c назад · v{}",
+                w.name,
+                if online { "online" } else { "OFFLINE" },
+                w.slots_busy,
+                w.slots_total,
+                w.version
+            );
+        }
+        s.push_str("Задачи: ");
+        let c: Vec<String> = counts.iter().map(|(st, n)| format!("{st} {n}")).collect();
+        s.push_str(if c.is_empty() { "нет" } else { "" });
+        s.push_str(&c.join(", "));
+        s.push('\n');
+        let mut active = db::list_tasks(&self.st.db, Some("running"), 50)
+            .await
+            .map_err(err)?;
+        active.extend(
+            db::list_tasks(&self.st.db, Some("queued"), 50)
+                .await
+                .map_err(err)?,
+        );
+        active.extend(
+            db::list_tasks(&self.st.db, Some("review"), 50)
+                .await
+                .map_err(err)?,
+        );
+        for t in &active {
+            s.push_str(&task_line(t));
+        }
+        Ok(s)
+    }
+
+    #[tool(
+        description = "Queue a coding task for an agent. Returns the task id immediately; the agent works \
+        on its own branch and the result comes back as a PR for you to review. One focused change per task."
+    )]
+    async fn submit_task(&self, Parameters(p): Parameters<SubmitTask>) -> ToolResult {
+        let cfg = &self.st.cfg;
+        let repo = match p.repo.or_else(|| cfg.default_repo.clone()) {
+            Some(r) => r,
+            None => {
+                return Err(err(format!(
+                    "укажи repo, доступны: {}",
+                    cfg.repos.join(", ")
+                )));
+            }
+        };
+        if !cfg.repos.contains(&repo) {
+            return Err(err(format!(
+                "репозиторий {repo} не разрешён, доступны: {}",
+                cfg.repos.join(", ")
+            )));
+        }
+        if p.title.trim().is_empty() || p.spec.trim().is_empty() {
+            return Err(err("title и spec обязательны"));
+        }
+        let timeout_min = p
+            .timeout_min
+            .unwrap_or(cfg.default_timeout_min)
+            .clamp(1, cfg.max_timeout_min);
+        let (task, created) = db::insert_task(
+            &self.st.db,
+            NewTask {
+                title: p.title.trim().to_string(),
+                repo,
+                base_branch: p
+                    .base_branch
+                    .unwrap_or_else(|| cfg.default_base_branch.clone()),
+                branch_prefix: cfg.branch_prefix.clone(),
+                spec: p.spec,
+                acceptance: p.acceptance,
+                verify_cmd: p.verify_cmd.filter(|c| !c.trim().is_empty()),
+                model: p.model,
+                timeout_sec: (timeout_min * 60) as i32,
+                priority: p.priority.unwrap_or(0),
+                idempotency_key: p.idempotency_key,
+            },
+        )
+        .await
+        .map_err(err)?;
+        if created {
+            self.st.queued.notify_waiters();
+            Ok(format!(
+                "Задача #{} создана, ветка {}. Жди через wait_tasks.",
+                task.id, task.branch
+            ))
+        } else {
+            Ok(format!(
+                "Задача с таким idempotency_key уже есть: #{} ({})",
+                task.id, task.status
+            ))
+        }
+    }
+
+    #[tool(description = "List tasks, newest first.")]
+    async fn list_tasks(&self, Parameters(p): Parameters<ListTasks>) -> ToolResult {
+        if let Some(s) = &p.status
+            && TaskStatus::parse(s).is_none()
+        {
+            return Err(err(format!("неизвестный статус {s}")));
+        }
+        let rows = db::list_tasks(
+            &self.st.db,
+            p.status.as_deref(),
+            p.limit.unwrap_or(20).clamp(1, 200),
+        )
+        .await
+        .map_err(err)?;
+        if rows.is_empty() {
+            return Ok("Задач нет.".into());
+        }
+        Ok(rows.iter().map(task_line).collect())
+    }
+
+    #[tool(
+        description = "Wait until tasks leave queued/running (any or all of them), at most a few minutes. \
+        Returns their statuses; call again if some are still running."
+    )]
+    async fn wait_tasks(&self, Parameters(p): Parameters<WaitTasks>) -> ToolResult {
+        if p.ids.is_empty() {
+            return Err(err("ids пуст"));
+        }
+        let all = match p.until.as_deref() {
+            None | Some("any") => false,
+            Some("all") => true,
+            Some(o) => return Err(err(format!("until: any или all, а не {o}"))),
+        };
+        let max = self.st.cfg.max_wait_sec;
+        let timeout = Duration::from_secs(p.timeout_sec.unwrap_or(max).min(max));
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rows = db::statuses(&self.st.db, &p.ids).await.map_err(err)?;
+            if rows.len() != p.ids.len() {
+                let missing: Vec<_> = p
+                    .ids
+                    .iter()
+                    .filter(|i| !rows.iter().any(|(r, _)| r == *i))
+                    .collect();
+                return Err(err(format!("нет задач {missing:?}")));
+            }
+            let done = rows
+                .iter()
+                .filter(|(_, s)| !TaskStatus::parse(s).is_some_and(TaskStatus::is_active))
+                .count();
+            let finished = if all { done == rows.len() } else { done > 0 };
+            if finished || tokio::time::Instant::now() >= deadline {
+                let mut s = String::new();
+                if !finished {
+                    s.push_str("Время ожидания вышло, задачи ещё в работе.\n");
+                }
+                for (id, st) in rows {
+                    let _ = writeln!(s, "#{id}: {st}");
+                }
+                return Ok(s);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    #[tool(
+        description = "Task details: status, PR, head commit, the agent's report, changed files, \
+        verification result, review history. Does not include the diff (see get_diff)."
+    )]
+    async fn get_task(&self, Parameters(p): Parameters<GetTask>) -> ToolResult {
+        let t = db::get_task(&self.st.db, p.id)
+            .await
+            .map_err(err)?
+            .ok_or_else(|| err("задача не найдена"))?;
+        let mut s = String::new();
+        let _ = writeln!(s, "#{} {} — {}", t.id, t.title, t.status);
+        if let Some(r) = &t.failure_reason {
+            let _ = writeln!(s, "Причина: {r}");
+        }
+        let _ = writeln!(
+            s,
+            "Репозиторий {} · ветка {} → {} · итерация {}",
+            t.repo, t.branch, t.base_branch, t.iteration
+        );
+        if let Some(w) = &t.worker {
+            let _ = writeln!(s, "Воркер {w}, попытка {}", t.attempt);
+        }
+        if let Some(url) = &t.pr_url {
+            let _ = writeln!(s, "PR: {url}");
+        }
+        if let Some(sha) = &t.head_sha {
+            let _ = writeln!(s, "Head: {sha}");
+        }
+        if let Some(sha) = &t.merge_sha {
+            let _ = writeln!(s, "Merge commit: {sha}");
+        }
+        if let Some(r) = &t.report {
+            s.push('\n');
+            s.push_str(&report_markdown(&t, &r.0));
+            if let Some(e) = &r.0.error {
+                let _ = writeln!(s, "\nОшибка: {e}");
+            }
+            if p.include_log {
+                let _ = writeln!(
+                    s,
+                    "\n### Лог агента (хвост)\n```\n{}\n```",
+                    tail_lines(&r.0.agent_log_tail, 80)
+                );
+            }
+        } else if t.iteration == 1 {
+            let _ = writeln!(s, "\nПостановка:\n{}", t.spec.trim());
+        }
+        let feedback = db::feedback(&self.st.db, t.id).await.map_err(err)?;
+        if !feedback.is_empty() {
+            s.push_str("\n### Замечания ревью\n");
+            for f in feedback {
+                let _ = writeln!(s, "- после итерации {}: {}", f.iteration, f.feedback.trim());
+            }
+        }
+        let events = db::events(&self.st.db, t.id, 8).await.map_err(err)?;
+        s.push_str("\n### События\n");
+        for e in events {
+            let _ = writeln!(s, "- {} {}", e.at.format("%m-%d %H:%M:%S"), e.message);
+        }
+        Ok(s)
+    }
+
+    #[tool(
+        description = "The task's diff against its base branch (whole PR, all iterations). \
+        Filter by path prefix and keep max_bytes small to save context."
+    )]
+    async fn get_diff(&self, Parameters(p): Parameters<GetDiff>) -> ToolResult {
+        let diff = db::get_diff(&self.st.db, p.id)
+            .await
+            .map_err(err)?
+            .ok_or_else(|| err("диффа нет"))?;
+        let diff = match &p.path {
+            Some(prefix) => filter_diff(&diff, prefix),
+            None => diff,
+        };
+        if diff.is_empty() {
+            return Ok("Пусто: нет изменений по этому пути.".into());
+        }
+        let max = p.max_bytes.unwrap_or(40_000).max(1000);
+        if diff.len() <= max {
+            return Ok(diff);
+        }
+        let mut cut = max;
+        while !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        Ok(format!(
+            "{}\n\n… обрезано: показано {cut} из {} байт. Сузь path.",
+            &diff[..cut],
+            diff.len()
+        ))
+    }
+
+    #[tool(
+        description = "Send the task back to an agent with review feedback. Works for tasks in review or \
+        failed. The agent continues on the same branch, the PR gets updated."
+    )]
+    async fn request_changes(&self, Parameters(p): Parameters<RequestChanges>) -> ToolResult {
+        if p.feedback.trim().is_empty() {
+            return Err(err("feedback пуст"));
+        }
+        match db::request_changes(&self.st.db, p.id, &p.feedback)
+            .await
+            .map_err(err)?
+        {
+            Some(it) => {
+                self.st.queued.notify_waiters();
+                Ok(format!("#{} снова в очереди, итерация {it}.", p.id))
+            }
+            None => Err(err(
+                "доработку можно запросить только для задачи в review или failed",
+            )),
+        }
+    }
+
+    #[tool(
+        description = "Merge the task's PR into its base branch. Only you decide this. \
+        Pass the head sha you reviewed so nothing unreviewed gets merged."
+    )]
+    async fn merge_task(&self, Parameters(p): Parameters<MergeTask>) -> ToolResult {
+        let sha = self
+            .st
+            .merge(
+                p.id,
+                p.sha.as_deref(),
+                p.method.as_deref().unwrap_or("squash"),
+            )
+            .await
+            .map_err(err)?;
+        Ok(format!("#{} смержена, коммит {sha}.", p.id))
+    }
+
+    #[tool(
+        description = "Cancel a task: stops the agent if it is running and closes the PR if there is one."
+    )]
+    async fn cancel_task(&self, Parameters(p): Parameters<CancelTask>) -> ToolResult {
+        let reason = p.reason.unwrap_or_else(|| "отменено оркестратором".into());
+        self.st.cancel(p.id, &reason).await.map_err(err)?;
+        Ok(format!("#{} отменена.", p.id))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for ClusterMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("ai-cluster", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+}
+
+fn task_line(t: &TaskRow) -> String {
+    let mut s = format!("#{} [{}] {}", t.id, t.status, t.title);
+    if let Some(w) = &t.worker
+        && t.status() == TaskStatus::Running
+    {
+        let _ = write!(s, " · {w}");
+    }
+    if t.iteration > 1 {
+        let _ = write!(s, " · итерация {}", t.iteration);
+    }
+    if let Some(v) = t.report.as_ref().and_then(|r| r.0.verify.as_ref())
+        && t.status() == TaskStatus::Review
+    {
+        s.push_str(if v.passed {
+            " · проверка ✓"
+        } else {
+            " · проверка ✗"
+        });
+    }
+    if let Some(r) = &t.failure_reason {
+        let _ = write!(s, " · {r}");
+    }
+    s.push('\n');
+    s
+}
+
+/// Keeps the `diff --git` sections whose path starts with `prefix`.
+fn filter_diff(diff: &str, prefix: &str) -> String {
+    let mut out = String::new();
+    let mut keep = false;
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            keep = rest.starts_with(prefix) || rest.contains(&format!(" b/{prefix}"));
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_diff;
+
+    #[test]
+    fn filters_diff_by_path() {
+        let d = "diff --git a/src/a.rs b/src/a.rs\n+a\ndiff --git a/README.md b/README.md\n+r\n";
+        assert_eq!(
+            filter_diff(d, "src/"),
+            "diff --git a/src/a.rs b/src/a.rs\n+a\n"
+        );
+        assert_eq!(
+            filter_diff(d, "README"),
+            "diff --git a/README.md b/README.md\n+r\n"
+        );
+        assert_eq!(filter_diff(d, "nope"), "");
+    }
+}

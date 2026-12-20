@@ -1,0 +1,257 @@
+//! Task operations shared by the MCP tools and the worker API.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, bail};
+use cluster_protocol::{Assignment, Outcome, Report, TaskStatus};
+use tokio::sync::Notify;
+
+use crate::config::{Config, Secrets};
+use crate::db::{self, Db, TaskRow};
+use crate::github::GitHub;
+use crate::prompt;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub cfg: Arc<Config>,
+    pub secrets: Arc<Secrets>,
+    pub gh: GitHub,
+    /// Woken whenever a task becomes queued, so long-polling workers claim it at once.
+    pub queued: Arc<Notify>,
+    pub template: Arc<String>,
+}
+
+impl AppState {
+    pub async fn assignment(&self, task: &TaskRow) -> Result<Assignment> {
+        let feedback = db::feedback(&self.db, task.id).await?;
+        Ok(Assignment {
+            task_id: task.id,
+            attempt: task.attempt,
+            iteration: task.iteration,
+            title: task.title.clone(),
+            repo: task.repo.clone(),
+            base_branch: task.base_branch.clone(),
+            branch: task.branch.clone(),
+            branch_exists: task.head_sha.is_some(),
+            prompt: prompt::render(&self.template, task, &feedback),
+            verify_cmd: task.verify_cmd.clone(),
+            model: task.model.clone(),
+            timeout_sec: task.timeout_sec as u64,
+        })
+    }
+
+    /// Applies a worker's report: stores it, opens or updates the PR, and moves
+    /// the task to `review` or `failed`.
+    pub async fn handle_report(&self, mut report: Report) -> Result<()> {
+        let Some(task) = db::get_task(&self.db, report.task_id).await? else {
+            bail!("task {} not found", report.task_id);
+        };
+        let diff = std::mem::take(&mut report.diff);
+        let diff = (!diff.is_empty()).then_some(diff);
+
+        let (status, reason): (TaskStatus, Option<String>) = match report.outcome {
+            Outcome::Pushed => (TaskStatus::Review, None),
+            // A revision that changed nothing still leaves the earlier PR to review.
+            Outcome::NoChanges if task.pr_number.is_some() => (TaskStatus::Review, None),
+            Outcome::NoChanges => (TaskStatus::Failed, Some("no_changes".into())),
+            Outcome::TimedOut => (TaskStatus::Failed, Some("timeout".into())),
+            Outcome::Cancelled => (TaskStatus::Cancelled, Some("cancelled".into())),
+            Outcome::Error => (
+                TaskStatus::Failed,
+                Some(format!(
+                    "error: {}",
+                    report.error.as_deref().unwrap_or("unknown")
+                )),
+            ),
+        };
+        let stored = db::store_report(
+            &self.db,
+            &report,
+            diff.as_deref(),
+            status,
+            reason.as_deref(),
+        )
+        .await?;
+        if !stored {
+            tracing::warn!(
+                task = report.task_id,
+                attempt = report.attempt,
+                "stale report ignored"
+            );
+            return Ok(());
+        }
+
+        let verify = match &report.verify {
+            Some(v) if v.passed => " · проверка ✓",
+            Some(_) => " · проверка ✗",
+            None => "",
+        };
+        let msg = match (&status, &reason) {
+            (TaskStatus::Review, _) => format!("{}: готово к ревью{verify}", report.worker),
+            (_, Some(r)) => format!("{}: {r}", report.worker),
+            _ => report.worker.clone(),
+        };
+        db::add_event(&self.db, task.id, "finished", &msg).await?;
+
+        if report.outcome != Outcome::Pushed {
+            return Ok(());
+        }
+        let Some(task) = db::get_task(&self.db, report.task_id).await? else {
+            return Ok(());
+        };
+        let body = report_markdown(&task, &report);
+        let gh_result = match task.pr_number {
+            None => match self
+                .gh
+                .create_pr(
+                    &task.repo,
+                    &task.branch,
+                    &task.base_branch,
+                    &format!("#{} {}", task.id, task.title),
+                    &body,
+                )
+                .await
+            {
+                Ok(pr) => {
+                    db::set_pr(&self.db, task.id, pr.number, &pr.html_url).await?;
+                    db::add_event(
+                        &self.db,
+                        task.id,
+                        "pr",
+                        &format!("PR #{} открыт", pr.number),
+                    )
+                    .await?;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Some(n) => self.gh.comment(&task.repo, n, &body).await,
+        };
+        if let Err(e) = gh_result {
+            tracing::error!(task = task.id, "GitHub: {e:#}");
+            db::fail(&self.db, task.id, &format!("github: {e}")).await?;
+            db::add_event(&self.db, task.id, "error", &format!("GitHub: {e}")).await?;
+        }
+        Ok(())
+    }
+
+    /// Merges a task's PR, but only at the commit that was reviewed.
+    pub async fn merge(&self, id: i64, expected_sha: Option<&str>, method: &str) -> Result<String> {
+        let task = db::get_task(&self.db, id)
+            .await?
+            .ok_or_else(|| anyhow!("задача {id} не найдена"))?;
+        if task.status() != TaskStatus::Review {
+            bail!(
+                "задача {id} в статусе {}, смержить можно только из review",
+                task.status
+            );
+        }
+        let (Some(pr), Some(head)) = (task.pr_number, task.head_sha.as_deref()) else {
+            bail!("у задачи {id} нет PR");
+        };
+        if let Some(exp) = expected_sha
+            && (!head.starts_with(exp) || exp.len() < 7)
+        {
+            bail!("head ветки сейчас {head}, а не {exp}: код изменился после ревью");
+        }
+        if !matches!(method, "squash" | "merge" | "rebase") {
+            bail!("method должен быть squash, merge или rebase");
+        }
+        let sha = self
+            .gh
+            .merge(
+                &task.repo,
+                pr,
+                head,
+                method,
+                &format!("#{} {} (#{pr})", task.id, task.title),
+            )
+            .await?;
+        db::mark_merged(&self.db, id, &sha).await?;
+        if self.cfg.delete_branch_on_merge
+            && let Err(e) = self.gh.delete_branch(&task.repo, &task.branch).await
+        {
+            tracing::warn!(task = id, "delete branch: {e:#}");
+        }
+        Ok(sha)
+    }
+
+    pub async fn cancel(&self, id: i64, reason: &str) -> Result<()> {
+        let Some(before) = db::cancel(&self.db, id, reason).await? else {
+            bail!("задача {id} не найдена или уже завершена");
+        };
+        if let Some(pr) = before.pr_number
+            && let Err(e) = self.gh.close_pr(&before.repo, pr).await
+        {
+            tracing::warn!(task = id, "close PR: {e:#}");
+        }
+        Ok(())
+    }
+}
+
+/// The report as markdown: used for the PR body/comment and for `get_task`.
+pub fn report_markdown(task: &TaskRow, r: &Report) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "**Задача #{}**, итерация {} · воркер `{}` · {} c",
+        task.id, task.iteration, r.worker, r.duration_sec
+    );
+    if task.iteration == 1 {
+        let _ = writeln!(s, "\n### Постановка\n\n{}", task.spec.trim());
+        if !task.acceptance.0.is_empty() {
+            let _ = writeln!(s, "\n**Критерии приёмки:**");
+            for a in task.acceptance.0.iter() {
+                let _ = writeln!(s, "- {a}");
+            }
+        }
+    }
+    let _ = writeln!(s, "\n### Отчёт агента\n");
+    match &r.agent_summary {
+        Some(sum) if !sum.trim().is_empty() => {
+            let _ = writeln!(s, "{}", sum.trim());
+        }
+        _ => {
+            let _ = writeln!(s, "_агент не оставил отчёт_");
+        }
+    }
+    if let Some(v) = &r.verify {
+        let mark = if v.passed {
+            "✅"
+        } else if v.timed_out {
+            "⏱"
+        } else {
+            "❌"
+        };
+        let code = v
+            .exit_code
+            .map_or_else(|| "—".to_string(), |c| c.to_string());
+        let _ = writeln!(s, "\n### Проверка {mark} `{}` (код {code})", v.command);
+        if !v.passed && !v.output_tail.trim().is_empty() {
+            let _ = writeln!(s, "\n```\n{}\n```", tail_lines(&v.output_tail, 40));
+        }
+    }
+    let _ = writeln!(s, "\n### Файлы ({})\n", r.files.len());
+    for f in r.files.iter().take(60) {
+        match (f.added, f.removed) {
+            (Some(a), Some(d)) => {
+                let _ = writeln!(s, "- `{}` +{a} −{d}", f.path);
+            }
+            _ => {
+                let _ = writeln!(s, "- `{}` (binary)", f.path);
+            }
+        }
+    }
+    if r.files.len() > 60 {
+        let _ = writeln!(s, "- … и ещё {}", r.files.len() - 60);
+    }
+    s
+}
+
+pub fn tail_lines(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}

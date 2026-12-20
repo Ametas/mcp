@@ -1,0 +1,477 @@
+//! All SQL lives here. Queries are checked at runtime (no `query!` macros), so
+//! the project builds without a live database.
+
+use chrono::{DateTime, Utc};
+use cluster_protocol::{Heartbeat, TaskStatus};
+use serde::Serialize;
+use sqlx::{FromRow, PgPool, types::Json};
+
+pub type Db = PgPool;
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct TaskRow {
+    pub id: i64,
+    pub title: String,
+    pub repo: String,
+    pub base_branch: String,
+    pub branch: String,
+    pub spec: String,
+    pub acceptance: Json<Vec<String>>,
+    pub verify_cmd: Option<String>,
+    pub model: Option<String>,
+    pub timeout_sec: i32,
+    pub priority: i32,
+    pub status: String,
+    pub failure_reason: Option<String>,
+    pub worker: Option<String>,
+    pub attempt: i32,
+    pub iteration: i32,
+    pub lease_until: Option<DateTime<Utc>>,
+    pub head_sha: Option<String>,
+    pub pr_number: Option<i32>,
+    pub pr_url: Option<String>,
+    pub merge_sha: Option<String>,
+    pub report: Option<Json<cluster_protocol::Report>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl TaskRow {
+    pub fn status(&self) -> TaskStatus {
+        TaskStatus::parse(&self.status).unwrap_or(TaskStatus::Failed)
+    }
+}
+
+/// Every column except the (potentially large) `diff`.
+const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
+    timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
+    pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at";
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct WorkerRow {
+    pub name: String,
+    pub version: String,
+    pub slots_total: i32,
+    pub slots_busy: i32,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct EventRow {
+    pub at: DateTime<Utc>,
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct FeedbackRow {
+    pub iteration: i32,
+    pub feedback: String,
+    pub created_at: DateTime<Utc>,
+}
+
+pub struct NewTask {
+    pub title: String,
+    pub repo: String,
+    pub base_branch: String,
+    pub branch_prefix: String,
+    pub spec: String,
+    pub acceptance: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub model: Option<String>,
+    pub timeout_sec: i32,
+    pub priority: i32,
+    pub idempotency_key: Option<String>,
+}
+
+/// Inserts a task, or returns the existing one with the same idempotency key.
+/// The bool is `true` when a new task was created.
+pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
+    if let Some(key) = &t.idempotency_key {
+        let existing: Option<TaskRow> = sqlx::query_as(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE idempotency_key = $1"
+        ))
+        .bind(key)
+        .fetch_optional(db)
+        .await?;
+        if let Some(row) = existing {
+            return Ok((row, false));
+        }
+    }
+    let mut tx = db.begin().await?;
+    let id: i64 = sqlx::query_scalar("SELECT nextval(pg_get_serial_sequence('tasks', 'id'))")
+        .fetch_one(&mut *tx)
+        .await?;
+    let branch = format!("{}/task-{}-{}", t.branch_prefix, id, slug(&t.title));
+    let row: TaskRow = sqlx::query_as(&format!(
+        "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
+         timeout_sec, priority, idempotency_key) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING {TASK_COLS}"
+    ))
+    .bind(id)
+    .bind(&t.title)
+    .bind(&t.repo)
+    .bind(&t.base_branch)
+    .bind(&branch)
+    .bind(&t.spec)
+    .bind(Json(&t.acceptance))
+    .bind(&t.verify_cmd)
+    .bind(&t.model)
+    .bind(t.timeout_sec)
+    .bind(t.priority)
+    .bind(&t.idempotency_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
+    tx.commit().await?;
+    Ok((row, true))
+}
+
+fn slug(title: &str) -> String {
+    let mut s = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c.to_ascii_lowercase());
+        } else if !s.ends_with('-') && !s.is_empty() {
+            s.push('-');
+        }
+        if s.len() >= 40 {
+            break;
+        }
+    }
+    let s = s.trim_end_matches('-').to_string();
+    if s.is_empty() { "change".into() } else { s }
+}
+
+pub async fn get_task(db: &Db, id: i64) -> sqlx::Result<Option<TaskRow>> {
+    sqlx::query_as(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn get_diff(db: &Db, id: i64) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT diff FROM tasks WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn list_tasks(db: &Db, status: Option<&str>, limit: i64) -> sqlx::Result<Vec<TaskRow>> {
+    sqlx::query_as(&format!(
+        "SELECT {TASK_COLS} FROM tasks WHERE ($1::text IS NULL OR status = $1) ORDER BY id DESC LIMIT $2"
+    ))
+    .bind(status)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn statuses(db: &Db, ids: &[i64]) -> sqlx::Result<Vec<(i64, String)>> {
+    sqlx::query_as("SELECT id, status FROM tasks WHERE id = ANY($1) ORDER BY id")
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
+/// Atomically hands the oldest queued task to `worker`.
+pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option<TaskRow>> {
+    let mut tx = db.begin().await?;
+    let row: Option<TaskRow> = sqlx::query_as(&format!(
+        "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, \
+             started_at = now(), updated_at = now(), failure_reason = NULL, \
+             lease_until = now() + make_interval(secs => $2) \
+         WHERE id = (SELECT id FROM tasks WHERE status = 'queued' \
+                     ORDER BY priority DESC, id FOR UPDATE SKIP LOCKED LIMIT 1) \
+         RETURNING {TASK_COLS}"
+    ))
+    .bind(worker)
+    .bind(lease_sec as f64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(t) = &row {
+        add_event_tx(
+            &mut tx,
+            t.id,
+            "started",
+            &format!("{worker}: итерация {}, попытка {}", t.iteration, t.attempt),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Records the heartbeat, extends leases of tasks the worker still owns and
+/// returns the ones it should stop.
+pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query(
+        "INSERT INTO workers (name, version, slots_total, slots_busy) VALUES ($1,$2,$3,$4) \
+         ON CONFLICT (name) DO UPDATE SET version = $2, slots_total = $3, slots_busy = $4, last_seen = now()",
+    )
+    .bind(&hb.worker)
+    .bind(&hb.version)
+    .bind(hb.slots_total as i32)
+    .bind(hb.running.len() as i32)
+    .execute(db)
+    .await?;
+
+    let ids: Vec<i64> = hb.running.iter().map(|r| r.task_id).collect();
+    let attempts: Vec<i32> = hb.running.iter().map(|r| r.attempt).collect();
+    // Extend leases where the worker still owns the run.
+    sqlx::query(
+        "UPDATE tasks t SET lease_until = now() + make_interval(secs => $2) \
+         FROM unnest($3::bigint[], $4::int[]) AS r(id, attempt) \
+         WHERE t.id = r.id AND t.attempt = r.attempt AND t.worker = $1 AND t.status = 'running'",
+    )
+    .bind(&hb.worker)
+    .bind(lease_sec as f64)
+    .bind(&ids)
+    .bind(&attempts)
+    .execute(db)
+    .await?;
+    // Anything else the worker is running is no longer its job.
+    sqlx::query_scalar(
+        "SELECT r.id FROM unnest($2::bigint[], $3::int[]) AS r(id, attempt) \
+         LEFT JOIN tasks t ON t.id = r.id \
+         WHERE t.id IS NULL OR t.status <> 'running' OR t.worker <> $1 OR t.attempt <> r.attempt",
+    )
+    .bind(&hb.worker)
+    .bind(&ids)
+    .bind(&attempts)
+    .fetch_all(db)
+    .await
+}
+
+/// Re-queues (or fails) running tasks whose lease expired. Returns how many.
+pub async fn reap_expired(db: &Db, max_attempts: i32) -> sqlx::Result<u64> {
+    let mut tx = db.begin().await?;
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "UPDATE tasks SET \
+             status = CASE WHEN attempt >= $1 THEN 'failed' ELSE 'queued' END, \
+             failure_reason = CASE WHEN attempt >= $1 THEN 'worker_lost' ELSE NULL END, \
+             finished_at = CASE WHEN attempt >= $1 THEN now() ELSE NULL END, \
+             lease_until = NULL, updated_at = now() \
+         WHERE status = 'running' AND lease_until < now() \
+         RETURNING id, status, worker",
+    )
+    .bind(max_attempts)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, status, worker) in &rows {
+        let w = worker.as_deref().unwrap_or("?");
+        let msg = if status == "queued" {
+            format!("воркер {w} пропал, задача вернулась в очередь")
+        } else {
+            format!("воркер {w} пропал, попытки исчерпаны")
+        };
+        add_event_tx(&mut tx, *id, "lease_expired", &msg).await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len() as u64)
+}
+
+pub async fn list_workers(db: &Db) -> sqlx::Result<Vec<WorkerRow>> {
+    sqlx::query_as(
+        "SELECT w.name, w.version, w.slots_total, w.first_seen, w.last_seen, \
+           (SELECT count(*) FROM tasks t WHERE t.worker = w.name AND t.status = 'running')::int AS slots_busy \
+         FROM workers w ORDER BY w.name",
+    )
+        .fetch_all(db)
+        .await
+}
+
+pub async fn status_counts(db: &Db) -> sqlx::Result<Vec<(String, i64)>> {
+    sqlx::query_as("SELECT status, count(*) FROM tasks GROUP BY status")
+        .fetch_all(db)
+        .await
+}
+
+pub async fn add_event(db: &Db, task_id: i64, kind: &str, message: &str) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO task_events (task_id, kind, message) VALUES ($1,$2,$3)")
+        .bind(task_id)
+        .bind(kind)
+        .bind(message)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn add_event_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: i64,
+    kind: &str,
+    message: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO task_events (task_id, kind, message) VALUES ($1,$2,$3)")
+        .bind(task_id)
+        .bind(kind)
+        .bind(message)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn events(db: &Db, task_id: i64, limit: i64) -> sqlx::Result<Vec<EventRow>> {
+    let mut rows: Vec<EventRow> = sqlx::query_as(
+        "SELECT at, kind, message FROM task_events WHERE task_id = $1 ORDER BY id DESC LIMIT $2",
+    )
+    .bind(task_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    rows.reverse();
+    Ok(rows)
+}
+
+pub async fn recent_events(db: &Db, limit: i64) -> sqlx::Result<Vec<(i64, EventRow)>> {
+    let rows: Vec<(i64, DateTime<Utc>, String, String)> = sqlx::query_as(
+        "SELECT task_id, at, kind, message FROM task_events ORDER BY id DESC LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, at, kind, message)| (id, EventRow { at, kind, message }))
+        .collect())
+}
+
+pub async fn feedback(db: &Db, task_id: i64) -> sqlx::Result<Vec<FeedbackRow>> {
+    sqlx::query_as(
+        "SELECT iteration, feedback, created_at FROM task_feedback WHERE task_id = $1 ORDER BY id",
+    )
+    .bind(task_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Stores a finished run. Only accepted if the worker still owns this attempt.
+/// Returns false when the report is stale (task re-queued or cancelled meanwhile).
+pub async fn store_report(
+    db: &Db,
+    report: &cluster_protocol::Report,
+    diff: Option<&str>,
+    new_status: TaskStatus,
+    failure_reason: Option<&str>,
+) -> sqlx::Result<bool> {
+    let terminal = !new_status.is_active();
+    let res = sqlx::query(
+        "UPDATE tasks SET status = $1, failure_reason = $2, report = $3, \
+             diff = CASE WHEN $4::text IS NULL THEN diff ELSE $4 END, \
+             head_sha = COALESCE($5, head_sha), lease_until = NULL, updated_at = now(), \
+             finished_at = CASE WHEN $8 THEN now() ELSE NULL END \
+         WHERE id = $6 AND attempt = $7 AND status = 'running'",
+    )
+    .bind(new_status.as_str())
+    .bind(failure_reason)
+    .bind(Json(report))
+    .bind(diff)
+    .bind(&report.head_sha)
+    .bind(report.task_id)
+    .bind(report.attempt)
+    .bind(terminal)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn set_pr(db: &Db, id: i64, number: i32, url: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE tasks SET pr_number = $2, pr_url = $3, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(number)
+        .bind(url)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn fail(db: &Db, id: i64, reason: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE tasks SET status = 'failed', failure_reason = $2, finished_at = now(), updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// review|failed → queued, with the orchestrator's feedback for the next iteration.
+pub async fn request_changes(db: &Db, id: i64, feedback: &str) -> sqlx::Result<Option<i32>> {
+    let mut tx = db.begin().await?;
+    let iteration: Option<i32> = sqlx::query_scalar(
+        "UPDATE tasks SET status = 'queued', iteration = iteration + 1, attempt = 0, failure_reason = NULL, \
+             worker = NULL, finished_at = NULL, updated_at = now() \
+         WHERE id = $1 AND status IN ('review', 'failed') RETURNING iteration",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(it) = iteration {
+        // Feedback belongs to the iteration it was written about.
+        sqlx::query("INSERT INTO task_feedback (task_id, iteration, feedback) VALUES ($1,$2,$3)")
+            .bind(id)
+            .bind(it - 1)
+            .bind(feedback)
+            .execute(&mut *tx)
+            .await?;
+        add_event_tx(
+            &mut tx,
+            id,
+            "changes_requested",
+            &format!("доработка, итерация {it}"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(iteration)
+}
+
+pub async fn mark_merged(db: &Db, id: i64, merge_sha: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE tasks SET status = 'merged', merge_sha = $2, finished_at = now(), updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(merge_sha)
+    .execute(db)
+    .await?;
+    add_event(db, id, "merged", &format!("смержено ({merge_sha})")).await
+}
+
+/// Cancels a task that is not already finished. Returns the row before cancelling.
+pub async fn cancel(db: &Db, id: i64, reason: &str) -> sqlx::Result<Option<TaskRow>> {
+    let before = get_task(db, id).await?;
+    let res = sqlx::query(
+        "UPDATE tasks SET status = 'cancelled', failure_reason = $2, lease_until = NULL, \
+             finished_at = now(), updated_at = now() \
+         WHERE id = $1 AND status IN ('queued', 'running', 'review', 'failed')",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    add_event(db, id, "cancelled", reason).await?;
+    Ok(before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slug;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Add /health endpoint!"), "add-health-endpoint");
+        assert_eq!(slug("Починить логин"), "change");
+        assert_eq!(slug("fix: login (v2)"), "fix-login-v2");
+    }
+}
