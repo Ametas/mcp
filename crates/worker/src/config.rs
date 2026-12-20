@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -136,6 +137,11 @@ pub struct AgentConfig {
     /// when the first task needs one.
     #[serde(default = "default_true")]
     pub prebuild: bool,
+    /// Per-worker caches shared by all tasks on this worker: cache name to
+    /// the environment variable that points the tool at its cache directory.
+    /// Defaults to cargo, npm and pip; `caches = {}` disables caching.
+    #[serde(default = "default_caches")]
+    pub caches: BTreeMap<String, String>,
 }
 
 fn default_slots() -> u32 {
@@ -211,8 +217,80 @@ fn default_docker() -> String {
 fn default_build_timeout_min() -> u64 {
     30
 }
+fn default_caches() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("cargo".to_string(), "CARGO_HOME".to_string()),
+        ("npm".to_string(), "npm_config_cache".to_string()),
+        ("pip".to_string(), "PIP_CACHE_DIR".to_string()),
+    ])
+}
 fn default_verify_timeout_min() -> u64 {
     15
+}
+
+/// A tool cache shared by all tasks on this worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cache {
+    /// Cache name: on the host the directory is `<workspace_dir>/.cache/<name>`.
+    pub name: String,
+    /// Environment variable the tool reads its cache directory from.
+    pub env: String,
+    /// Host directory of the cache.
+    pub host: PathBuf,
+    /// Where the cache is mounted inside the container.
+    pub container: String,
+}
+
+impl AgentConfig {
+    /// Caches shared by every task on this worker, in name order.
+    pub fn caches(&self, workspace_dir: &Path) -> Vec<Cache> {
+        self.caches
+            .iter()
+            .map(|(name, env)| Cache {
+                name: name.clone(),
+                env: env.clone(),
+                host: workspace_dir.join(".cache").join(name),
+                container: format!("/cache/{name}"),
+            })
+            .collect()
+    }
+
+    /// Docker arguments that mount the caches and point the tools at them.
+    pub fn cache_docker_args(&self, workspace_dir: &Path) -> Vec<String> {
+        self.caches(workspace_dir)
+            .into_iter()
+            .flat_map(|c| {
+                [
+                    "-v".to_string(),
+                    format!("{}:{}", c.host.display(), c.container),
+                    "-e".to_string(),
+                    format!("{}={}", c.env, c.container),
+                ]
+            })
+            .collect()
+    }
+
+    fn validate_caches(&self) -> Result<()> {
+        for (name, var) in &self.caches {
+            let name_ok = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !name_ok {
+                bail!("agent.caches: bad cache name {name:?} (letters, digits, '-', '_' only)");
+            }
+            let mut chars = var.chars();
+            let var_ok = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !var_ok {
+                bail!("agent.caches: bad environment variable name {var:?} for {name:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -233,6 +311,7 @@ impl Config {
         if cfg.agent.command.is_empty() {
             bail!("agent.command is empty");
         }
+        cfg.agent.validate_caches()?;
         if cfg.agent.isolation == Isolation::None {
             tracing::warn!(
                 "agent.isolation = \"none\": agents run directly on this host, development only"
@@ -253,5 +332,65 @@ impl Secrets {
             worker_token: std::env::var("CLUSTER_WORKER_TOKEN")
                 .context("CLUSTER_WORKER_TOKEN is not set")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(extra: &str) -> AgentConfig {
+        toml::from_str(&format!("default_model = \"m\"\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn default_caches() {
+        let ag = agent("");
+        let names: Vec<&str> = ag.caches.keys().map(|k| k.as_str()).collect();
+        assert_eq!(names, ["cargo", "npm", "pip"]);
+    }
+
+    #[test]
+    fn cache_docker_args() {
+        let ag = agent("[caches]\ncargo = \"CARGO_HOME\"\nnpm = \"npm_config_cache\"\n");
+        let args = ag.cache_docker_args(Path::new("/work"));
+        let expected = [
+            "-v",
+            "/work/.cache/cargo:/cache/cargo",
+            "-e",
+            "CARGO_HOME=/cache/cargo",
+            "-v",
+            "/work/.cache/npm:/cache/npm",
+            "-e",
+            "npm_config_cache=/cache/npm",
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn no_caches() {
+        let ag = agent("caches = {}\n");
+        assert!(ag.caches(Path::new("/work")).is_empty());
+        assert!(ag.cache_docker_args(Path::new("/work")).is_empty());
+    }
+
+    #[test]
+    fn cache_validation() {
+        assert!(agent("").validate_caches().is_ok());
+        assert!(
+            agent("[caches]\ncargo = \"CARGO_HOME\"\n")
+                .validate_caches()
+                .is_ok()
+        );
+        assert!(
+            agent("[caches]\n\"../x\" = \"CARGO_HOME\"\n")
+                .validate_caches()
+                .is_err()
+        );
+        assert!(
+            agent("[caches]\ncargo = \"1BAD\"\n")
+                .validate_caches()
+                .is_err()
+        );
     }
 }
