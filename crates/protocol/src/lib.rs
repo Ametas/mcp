@@ -316,6 +316,10 @@ pub struct Report {
     /// Tokens and cost as reported by the agent, if it reports them.
     #[serde(default)]
     pub usage: Option<Usage>,
+    /// How a revision synced with its base branch: "up to date", "merged" or
+    /// "conflicts: a.rs, b.rs". `None` for the first iteration.
+    #[serde(default)]
+    pub base_sync: Option<String>,
 }
 
 /// Token usage and cost of one agent run (summed over its steps).

@@ -260,6 +260,9 @@ pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
                 .unwrap_or_default()
         );
     }
+    if let Some(sync) = &r.base_sync {
+        let _ = writeln!(s, "Синхронизация с базовой веткой: {sync}");
+    }
     if task.iteration == 1 {
         let _ = writeln!(s, "\n### Постановка\n\n{}", task.spec.trim());
         if !task.acceptance.0.is_empty() {
@@ -440,5 +443,64 @@ mod tests {
             activity_suffix(&verifying, now, 10),
             " · verify · шаг 3 · 660 с назад"
         );
+    }
+
+    #[test]
+    fn report_shows_base_sync() {
+        let now = Utc.timestamp_opt(10_000, 0).unwrap();
+        let task = TaskRow {
+            id: 1,
+            title: "t".into(),
+            repo: "o/r".into(),
+            base_branch: "main".into(),
+            branch: "agent/task-1".into(),
+            spec: String::new(),
+            acceptance: sqlx::types::Json(vec![]),
+            verify_cmd: None,
+            model: None,
+            timeout_sec: 60,
+            priority: 0,
+            status: "review".into(),
+            failure_reason: None,
+            worker: None,
+            attempt: 1,
+            iteration: 2,
+            lease_until: None,
+            head_sha: None,
+            pr_number: None,
+            pr_url: None,
+            merge_sha: None,
+            report: None,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            finished_at: None,
+            sandbox: None,
+            key_id: None,
+            pinned_worker: None,
+            activity: None,
+        };
+        let r = Report {
+            task_id: 1,
+            attempt: 1,
+            iteration: 2,
+            worker: "w".into(),
+            outcome: Outcome::Pushed,
+            head_sha: None,
+            agent_summary: None,
+            agent_exit_code: None,
+            agent_log_tail: String::new(),
+            files: vec![],
+            diff: String::new(),
+            diff_truncated: false,
+            verify: None,
+            error: None,
+            duration_sec: 0,
+            model: None,
+            usage: None,
+            base_sync: Some("conflicts: a.rs, b.rs".into()),
+        };
+        let md = report_markdown(&task, &r, "$");
+        assert!(md.contains("Синхронизация с базовой веткой: conflicts: a.rs, b.rs"));
     }
 }
