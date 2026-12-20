@@ -82,6 +82,12 @@ function scanTimes(root = document) {
   for (const el of liveTimes) if (!el.isConnected) liveTimes.delete(el);
 }
 setInterval(() => { for (const el of liveTimes) if (el.isConnected) renderAgo(el); else liveTimes.delete(el); }, 1000);
+setInterval(() => {
+  document.querySelectorAll("[data-idle]").forEach(el => {
+    const base = Number(el.dataset.idle), at = Number(el.dataset.idleAt);
+    if (Number.isFinite(base) && Number.isFinite(at)) el.textContent = "событие " + secs(base + Math.max(0, (Date.now() - at) / 1000)) + " назад";
+  });
+}, 1000);
 
 /* ---------- collapse ---------- */
 function applyCollapse() {
@@ -275,10 +281,12 @@ function renderWorkers(d) {
     return `<div class="card worker">
       <div class="whead">
         <span class="dot ${w.online ? "pulse" : ""}" style="background:var(${w.online ? "--ok" : "--bad"})"></span>
-        <span class="name">${esc(w.name)}</span>
-        <span class="tag">v${esc(w.version)}</span>
-        ${w.conflict ? '<span class="badge s-failed" title="Два процесса сердебитятся с этим именем">конфликт имён</span>' : ""}
-        <span class="badge ${w.online ? "s-merged" : "s-failed"}" style="margin-left:auto">${w.online ? "online" : "offline"}</span>
+        <span class="name" title="${esc(w.name)}">${esc(w.name)}</span>
+        <span class="wbadges">
+          <span class="tag">v${esc(w.version)}</span>
+          ${w.conflict ? '<span class="badge s-failed" title="Два процесса сердебитятся с этим именем">конфликт имён</span>' : ""}
+          <span class="badge ${w.online ? "s-merged" : "s-failed"}">${w.online ? "online" : "offline"}</span>
+        </span>
       </div>
       <div class="meta">heartbeat ${secs(w.last_seen_sec)} назад · слотов занято <b>${w.slots_busy}/${w.slots_total}</b></div>
       ${mem}
@@ -426,14 +434,15 @@ function renderTasks(d) {
     let act = "";
     if (state.showActivity && t.activity) {
       const a = t.activity;
-      const stall = a.stalled ? ` · <span class="stall">${esc(a.stalled)}</span>` : "";
-      act = `<div class="act"><span class="act-phase">${esc(a.phase)}</span>${a.steps ? ` · шаг ${a.steps}` : ""}<span class="act-text">${a.last_line ? " · " + esc(a.last_line) : ""}</span>${stall}</div>`;
+      const stall = a.stalled ? `<span class="stall">⚠ ${esc(a.stalled)}</span>` : "";
+      const step = a.steps ? `<span class="act-step">шаг ${esc(a.steps)}</span>` : "";
+      act = `<div class="act"><span class="act-phase">${esc(a.phase)}</span>${step}<span class="act-text">${a.last_line ? esc(a.last_line) : ""}</span>${stall}</div>`;
     }
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
       <td><div class="cell-title">${esc(t.title)}${it}</div>${meta}${act}${reason}</td>
-      <td><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
-      <td class="hide-sm">${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
+      <td class="status-cell"><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
+      <td class="hide-sm worker-cell">${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
       <td class="hide-sm">${v}</td><td>${cost}</td><td class="hide-sm">${pr}</td>
       <td class="num" data-ago="${esc(t.updated_at)}">${ago(t.updated_at)}</td></tr>`;
   }).join("");
@@ -454,9 +463,22 @@ function renderEvents(d) {
       <span class="m">${esc(e.message)}</span></div>`).join("");
 }
 
+/* Seconds since the last agent event, or null when unknown (never NaN).
+   The API gives idle_sec and last_event_unix in unix seconds; t.now may be
+   ISO or unix seconds depending on the endpoint, so normalise both. */
+function idleSec(a, now) {
+  if (!a) return null;
+  if (typeof a.idle_sec === "number" && Number.isFinite(a.idle_sec)) return Math.max(0, a.idle_sec);
+  if (typeof a.last_event_unix === "number" && Number.isFinite(a.last_event_unix)) {
+    const nowSec = typeof now === "number" ? now : Date.parse(now) / 1000;
+    if (Number.isFinite(nowSec)) return Math.max(0, Math.round(nowSec - a.last_event_unix));
+  }
+  return null;
+}
+
 /* ---------- task drawer ---------- */
 const drawer = $("drawer");
-function openDrawer(id) {
+function openDrawer(id, fromHash) {
   selectedTaskId = id;
   document.querySelectorAll("#tasks-body tr").forEach(tr => tr.classList.toggle("selected", Number(tr.dataset.task) === id));
   drawer.classList.add("open");
@@ -468,15 +490,15 @@ function openDrawer(id) {
   $("drawer-badges").innerHTML = "";
   $("drawer-body").innerHTML = `<div class="muted">Загружаем детали…</div>`;
   loadDrawer(id, false);
-  history.replaceState(null, "", "#task-" + id);
+  if (!fromHash) setHash("#task-" + id);
 }
-function closeDrawer() {
+function closeDrawer(fromHash) {
   selectedTaskId = null;
   drawer.classList.remove("open");
   drawer.setAttribute("aria-hidden", "true");
   $("drawer-backdrop").classList.remove("open");
   document.querySelectorAll("#tasks-body tr.selected").forEach(tr => tr.classList.remove("selected"));
-  history.replaceState(null, "", location.pathname + location.search);
+  if (!fromHash) setHash("");
 }
 async function loadDrawer(id, keepScroll) {
   const seq = ++drawerSeq;
@@ -499,8 +521,8 @@ async function loadDrawer(id, keepScroll) {
     if (seq === drawerSeq) toast("Не удалось загрузить задачу: " + e.message, "bad");
   }
 }
-$("drawer-close").addEventListener("click", closeDrawer);
-$("drawer-backdrop").addEventListener("click", closeDrawer);
+$("drawer-close").addEventListener("click", () => closeDrawer());
+$("drawer-backdrop").addEventListener("click", () => closeDrawer());
 
 function renderDrawer(t) {
   $("drawer-id").textContent = `#${t.id} · ${t.repo}`;
@@ -548,7 +570,7 @@ function renderDrawer(t) {
         <span class="muted">шаг ${a.steps} · ${tok(a.tokens)} ток.</span></div>
       <div class="d-bbody d-live">
         <div class="phase"><span class="badge s-running">${esc(a.phase)}</span>
-          ${a.last_event_unix ? `<span class="muted">событие ${secs(Math.max(0, Math.round(t.now - a.last_event_unix)))} назад</span>` : ""}
+          ${idleSec(a, t.now) != null ? `<span class="muted" data-idle="${idleSec(a, t.now)}" data-idle-at="${Date.now()}">событие ${esc(secs(idleSec(a, t.now)))} назад</span>` : ""}
           ${a.stalled ? `<span class="warn">⚠ ${esc(a.stalled)}</span>` : ""}</div>
         ${a.last_line ? `<div class="md">${esc(a.last_line)}</div>` : ""}
         ${(a.tail && a.tail.length) ? `<pre class="tail">${esc(a.tail.join("\n"))}</pre>` : '<div class="muted">Лог пока пуст</div>'}
@@ -759,11 +781,23 @@ document.addEventListener("keydown", e => {
   }
 });
 
-/* open task from hash */
+/* open task from hash (initial load, links, back/forward) */
+let syncingHash = false;
+function setHash(hash) {
+  syncingHash = true;
+  history.replaceState(null, "", hash ? hash : location.pathname + location.search);
+  setTimeout(() => { syncingHash = false; }, 0);
+}
 function openFromHash() {
   const m = location.hash.match(/^#task-(\d+)$/);
-  if (m) openDrawer(Number(m[1]));
+  if (m) {
+    const id = Number(m[1]);
+    if (selectedTaskId !== id) openDrawer(id, true);
+  } else if (selectedTaskId != null && drawer.classList.contains("open")) {
+    closeDrawer(true);
+  }
 }
+window.addEventListener("hashchange", () => { if (!syncingHash) openFromHash(); });
 
 /* boot */
 $("toggle-activity").style.borderColor = state.showActivity ? "var(--info)" : "";
