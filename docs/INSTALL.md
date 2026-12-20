@@ -12,16 +12,56 @@
 
 ## 0. Что нужно заранее
 
-- Три сервера в одной сети Tailscale. На каждом Docker (с плагином compose) и git.
+- Три сервера с Docker (с плагином compose) и git.
 - На мастере Caddy.
 - DNS: A-запись `cluster.example.com` → публичный IP мастера.
-- Ключ DeepSeek API.
+- Ключ модели (например A-hub) — его добавишь в админке на шаге 7.
 - Telegram, чтобы входить в админку.
 
-Имя сервера в tailnet задаётся при подключении (на каждом своё):
+## 0.1. Сеть Tailscale
+
+Воркеры подключаются к мастеру по частной сети Tailscale, снаружи API воркеров не виден. Нужен аккаунт: вход через Google, GitHub или Microsoft на https://login.tailscale.com, сеть (tailnet) создаётся при первом входе. Для трёх серверов хватает бесплатного тарифа Personal (он для некоммерческого использования).
+
+**Ключ для серверов.** В админке Tailscale: **Settings → Keys → Generate auth key**, отметь **Reusable** (один ключ на все три сервера). С ним серверы подключаются без браузера.
+
+**Имена.** Имя сервера в tailnet — это адрес, по которому его находят остальные (MagicDNS включён по умолчанию). Дальше в конфигах используются именно эти имена:
+
+| Сервер | Имя в tailnet | Где это имя используется |
+|---|---|---|
+| Мастер | `ai-master` | `master_url` у воркеров (`http://ai-master:8080`, порт = `MASTER_PORT`), `mcp_allowed_hosts` в `master.toml` |
+| Воркер 1 | `worker-01` | для удобства совпадает с `name` в его `worker.toml` |
+| Воркер 2 | `worker-02` | то же |
+
+`name` в `worker.toml` — это имя воркера в админке и логах, к Tailscale оно не привязано. Но проще, когда они совпадают.
+
+**На каждом сервере** (имя своё):
 
 ```bash
-sudo tailscale up --hostname=ai-master
+curl -fsSL https://tailscale.com/install.sh | sh
+```
+
+```bash
+sudo tailscale up --authkey=tskey-auth-XXXX --hostname=ai-master
+```
+
+**Отключи истечение ключа.** В админке Tailscale: **Machines → ⋯ у каждого из трёх серверов → Disable key expiry**. Иначе примерно через полгода серверы выпадут из сети и потребуют повторного входа.
+
+**Проверка.** С каждого воркера:
+
+```bash
+tailscale ping ai-master
+```
+
+Адрес мастера в tailnet (понадобится в `.env` как `TAILSCALE_IP`):
+
+```bash
+tailscale ip -4
+```
+
+**Порядок запуска после перезагрузки.** Мастер публикует порт на адресе Tailscale. Если Docker стартует раньше Tailscale, контейнер не сможет занять этот адрес. Сделай так, чтобы Docker ждал Tailscale (на мастере):
+
+```bash
+sudo mkdir -p /etc/systemd/system/docker.service.d && printf '[Unit]\nAfter=tailscaled.service\nWants=tailscaled.service\n' | sudo tee /etc/systemd/system/docker.service.d/tailscale.conf && sudo systemctl daemon-reload
 ```
 
 ## 1. Бот для входа в админку
@@ -48,7 +88,7 @@ openssl rand -hex 32
 Заполни `.env`:
 
 ```ini
-TAILSCALE_IP=100.x.y.z            # вывод: tailscale ip -4
+TAILSCALE_IP=100.x.y.z            # вывод: tailscale ip -4 (на мастере)
 POSTGRES_PASSWORD=<секрет 1>
 CLUSTER_MCP_TOKEN=<секрет 2>      # с ним Claude Code ходит в /mcp
 CLUSTER_WORKER_TOKEN=<секрет 3>   # тот же впишешь на обоих воркерах
@@ -267,6 +307,7 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
 
 | Симптом | Что проверить |
 |---|---|
+| После перезагрузки мастер не стартует, в логах `cannot assign requested address` | Docker поднялся раньше Tailscale: см. «Порядок запуска» в шаге 0.1 |
 | Воркер offline в админке | `master_url` в `worker.toml`; `tailscale ping ai-master` с воркера; совпадает ли `CLUSTER_WORKER_TOKEN`; `journalctl -u cluster-worker` |
 | Вместо кнопки Telegram «Bot domain invalid» | `/setdomain` в @BotFather должен совпадать с доменом |
 | «Username invalid» на странице входа | `bot_username` в `master.toml` без `@` и с точным именем бота |
