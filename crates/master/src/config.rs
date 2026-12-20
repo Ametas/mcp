@@ -36,9 +36,14 @@ pub struct Config {
     /// A worker is shown offline after this long without a heartbeat.
     #[serde(default = "default_worker_offline_sec")]
     pub worker_offline_sec: i64,
-    /// Upper bound for `wait_tasks`, so a tool call never outlives the client's timeout.
+    /// Upper bound for a blocking `wait_tasks`, so a tool call never outlives the
+    /// client's (or a proxy's) timeout.
     #[serde(default = "default_max_wait_sec")]
     pub max_wait_sec: u64,
+    /// Upper bound for `wait_tasks` run as an MCP background task (clients with
+    /// the Tasks extension poll it with short requests, so it can be long).
+    #[serde(default = "default_max_task_wait_min")]
+    pub max_task_wait_min: u64,
 
     /// `Host` values accepted on `/mcp`. Empty disables the check (the bearer
     /// token still applies).
@@ -101,6 +106,9 @@ fn default_lease_sec() -> i64 {
 }
 fn default_worker_offline_sec() -> i64 {
     45
+}
+fn default_max_task_wait_min() -> u64 {
+    180
 }
 fn default_max_wait_sec() -> u64 {
     240

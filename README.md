@@ -44,7 +44,7 @@ queued ──▶ running ──▶ review ──merge_task──▶ merged
 | `list_repos` | репозитории, доступные GitHub App |
 | `list_sandboxes` | песочницы, их модели, занятые слоты ключей и очередь по каждой модели |
 | `submit_task` | поставить задачу: `title`, `spec`, `acceptance[]`, `verify_cmd`, `repo`, `base_branch`, `sandbox`, `model`, `timeout_min`, `priority`, `idempotency_key`. Сразу возвращает id |
-| `wait_tasks` | ждать, пока задачи (`any`/`all`) выйдут из queued/running, но не дольше `max_wait_sec` |
+| `wait_tasks` | ждать, пока задачи (`any`/`all`) выйдут из queued/running. Клиенту с расширением MCP Tasks (Claude Code) отвечает фоновой задачей: ожидание идёт до `max_task_wait_min`, а клиент сообщает модели о завершении. Остальным — блокирующий ответ не дольше `max_wait_sec` |
 | `get_task` | статус, PR, head sha, отчёт агента, файлы, проверка, затраты, история ревью и событий. Без диффа |
 | `get_diff` | дифф всего PR, можно отфильтровать по `path` и ограничить `max_bytes` |
 | `request_changes` | вернуть задачу агенту с замечаниями |

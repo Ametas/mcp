@@ -145,7 +145,7 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST https://cluster.example.com/api
 curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" https://cluster.example.com/          # 303 …/login
 ```
 
-Если DNS домена проксирует Cloudflare (оранжевое облако), он обрывает запросы через 100 секунд, а `wait_tasks` держит запрос до 4 минут. Тогда либо сделай запись DNS-only (серое облако), либо поставь `max_wait_sec = 90` в `master.toml`.
+Если DNS домена проксирует Cloudflare (оранжевое облако), он обрывает запросы через 100 секунд. Claude Code это не мешает: `wait_tasks` для него работает как фоновая MCP-задача и опрашивается короткими запросами. Но клиентам без поддержки MCP Tasks блокирующий `wait_tasks` держит запрос до `max_wait_sec` (240 с): для них поставь `max_wait_sec = 90` или сделай запись DNS-only (серое облако). Ещё Cloudflare может отсекать запросы с «небраузерным» User-Agent (ошибка 1010): Claude Code и curl проходят, скрипты на Python — нет.
 
 ## 4. Вход в админку
 

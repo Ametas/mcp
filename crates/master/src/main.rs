@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
         queued: Arc::new(Notify::new()),
         template: Arc::new(template),
         oauth_states: Default::default(),
+        mcp_tasks: rmcp::task_manager::TaskManager::new(),
     };
 
     let shutdown = CancellationToken::new();

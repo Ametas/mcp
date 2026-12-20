@@ -12,9 +12,16 @@ use std::time::Duration;
 use chrono::Utc;
 use cluster_protocol::TaskStatus;
 use rmcp::{
-    ServerHandler,
+    ErrorData, ServerHandler,
+    handler::server::tool::ToolCallContext,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+        CreateTaskResult, GetTaskParams, GetTaskResult, UpdateTaskParams,
+    },
     model::{Implementation, ServerCapabilities, ServerConfig},
+    service::{RequestContext, RoleServer},
+    task_manager::{TaskExit, TaskOptions},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -453,48 +460,19 @@ impl ClusterMcp {
     }
 
     #[tool(
-        description = "Wait until tasks leave queued/running (any or all of them), at most a few minutes. \
-        Returns their statuses; call again if some are still running."
+        description = "Wait until tasks leave queued/running (any or all of them). With MCP Tasks support it \
+        runs in the background until they finish (up to a few hours) and you are told when it is done; \
+        otherwise it waits a few minutes at most, then call it again. Returns each task's status line."
     )]
     async fn wait_tasks(&self, Parameters(p): Parameters<WaitTasks>) -> ToolResult {
-        if p.ids.is_empty() {
-            return Err(err("ids пуст"));
-        }
-        let all = match p.until.as_deref() {
-            None | Some("any") => false,
-            Some("all") => true,
-            Some(o) => return Err(err(format!("until: any или all, а не {o}"))),
-        };
-        let max = self.st.cfg.max_wait_sec;
-        let timeout = Duration::from_secs(p.timeout_sec.unwrap_or(max).min(max));
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let rows = db::statuses(&self.st.db, &p.ids).await.map_err(err)?;
-            if rows.len() != p.ids.len() {
-                let missing: Vec<_> = p
-                    .ids
-                    .iter()
-                    .filter(|i| !rows.iter().any(|(r, _)| r == *i))
-                    .collect();
-                return Err(err(format!("нет задач {missing:?}")));
-            }
-            let done = rows
-                .iter()
-                .filter(|(_, s)| !TaskStatus::parse(s).is_some_and(TaskStatus::is_active))
-                .count();
-            let finished = if all { done == rows.len() } else { done > 0 };
-            if finished || tokio::time::Instant::now() >= deadline {
-                let mut s = String::new();
-                if !finished {
-                    s.push_str("Время ожидания вышло, задачи ещё в работе.\n");
-                }
-                for (id, st) in rows {
-                    let _ = writeln!(s, "#{id}: {st}");
-                }
-                return Ok(s);
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+        // Blocking form, for clients without the Tasks extension (see call_tool).
+        let (ids, all) = wait_args(&p)?;
+        let max = Duration::from_secs(self.st.cfg.max_wait_sec);
+        let timeout = p
+            .timeout_sec
+            .map(Duration::from_secs)
+            .map_or(max, |t| t.min(max));
+        wait_for(&self.st, &ids, all, timeout, |_| {}).await
     }
 
     #[tool(
@@ -651,10 +629,158 @@ impl ClusterMcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ClusterMcp {
+    /// `wait_tasks` becomes an MCP background task for clients that support the
+    /// Tasks extension: the client polls it with short `tasks/get` requests (no
+    /// proxy timeout applies) and is told when it completes. Everything else, and
+    /// clients without the extension, go through the tool router as usual.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let background = request.name == "wait_tasks"
+            && context
+                .client_capabilities()
+                .is_some_and(|c| c.supports_tasks());
+        if !background {
+            let tcc = ToolCallContext::new(self, request, context);
+            return self.tool_router.call(tcc).await;
+        }
+        let p: WaitTasks = serde_json::from_value(serde_json::Value::Object(
+            request.arguments.unwrap_or_default(),
+        ))
+        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let (ids, all) = match wait_args(&p) {
+            Ok(v) => v,
+            Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
+        };
+        let max = Duration::from_secs(self.st.cfg.max_task_wait_min * 60);
+        let timeout = p
+            .timeout_sec
+            .map(Duration::from_secs)
+            .map_or(max, |t| t.min(max));
+        let st = self.st.clone();
+        let wait_ids = ids.clone();
+        let options = TaskOptions::new()
+            // Kept a while after the wait ends, so the client can still fetch the result.
+            .with_ttl_ms((timeout + Duration::from_secs(1800)).as_millis() as u64)
+            .with_poll_interval_ms(5000)
+            .with_status_message("ждём задачи кластера");
+        let task = self.st.mcp_tasks.spawn(options, move |ctx| {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = ctx.cancelled() => Err(TaskExit::Cancelled),
+                    r = wait_for(&st, &ids, all, timeout, |m| ctx.set_status_message(m)) => Ok(match r {
+                        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                        Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
+                    }),
+                }
+            })
+        });
+        tracing::info!(task_id = %task.task_id, ?wait_ids, "wait_tasks running as an MCP task");
+        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        Ok(GetTaskResult::new(
+            self.st.mcp_tasks.get_task(&request.task_id)?,
+        ))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.st
+            .mcp_tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.st.mcp_tasks.cancel_task(&request.task_id)
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("ai-cluster", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+        .with_server_info(Implementation::new("ai-cluster", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
+    }
+}
+
+/// Validated `wait_tasks` arguments.
+fn wait_args(p: &WaitTasks) -> Result<(Vec<i64>, bool), String> {
+    if p.ids.is_empty() {
+        return Err(err("ids пуст"));
+    }
+    let all = match p.until.as_deref() {
+        None | Some("any") => false,
+        Some("all") => true,
+        Some(o) => return Err(err(format!("until: any или all, а не {o}"))),
+    };
+    Ok((p.ids.clone(), all))
+}
+
+/// Waits until any/all of `ids` leave queued/running or `timeout` passes, then
+/// describes them. `progress` gets a one-line summary whenever it changes.
+async fn wait_for(
+    st: &AppState,
+    ids: &[i64],
+    all: bool,
+    timeout: Duration,
+    progress: impl Fn(&str),
+) -> ToolResult {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = String::new();
+    loop {
+        let rows = db::statuses(&st.db, ids).await.map_err(err)?;
+        if rows.len() != ids.len() {
+            let missing: Vec<_> = ids
+                .iter()
+                .filter(|i| !rows.iter().any(|(r, _)| r == *i))
+                .collect();
+            return Err(err(format!("нет задач {missing:?}")));
+        }
+        let done = rows
+            .iter()
+            .filter(|(_, s)| !TaskStatus::parse(s).is_some_and(TaskStatus::is_active))
+            .count();
+        let summary: Vec<String> = rows.iter().map(|(id, s)| format!("#{id} {s}")).collect();
+        let summary = summary.join(" · ");
+        if summary != last {
+            progress(&summary);
+            last = summary;
+        }
+        let finished = if all { done == rows.len() } else { done > 0 };
+        if finished || tokio::time::Instant::now() >= deadline {
+            let mut s = String::new();
+            if !finished {
+                s.push_str("Время ожидания вышло, задачи ещё в работе.\n");
+            }
+            for id in ids {
+                match db::get_task(&st.db, *id).await.map_err(err)? {
+                    Some(t) => s.push_str(&task_line(&t)),
+                    None => {
+                        let _ = writeln!(s, "#{id}: нет такой задачи");
+                    }
+                }
+            }
+            return Ok(s);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 

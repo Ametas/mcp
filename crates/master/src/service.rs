@@ -23,6 +23,8 @@ pub struct AppState {
     pub queued: Arc<Notify>,
     pub template: Arc<String>,
     /// `state` values of GitHub App manifest flows in progress, with their start time.
+    /// MCP Tasks (background tool calls) in flight, shared by all MCP requests.
+    pub mcp_tasks: rmcp::task_manager::TaskManager,
     pub oauth_states: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
 }
 
