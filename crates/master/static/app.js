@@ -650,6 +650,20 @@ function renderDrawer(t) {
         ${r.error ? `<div class="err" style="margin-top:8px">${esc(r.error)}</div>` : ""}
         ${r.agent_log_tail && r.agent_log_tail.trim() ? `<details style="margin-top:10px"><summary class="muted" style="cursor:pointer;font-size:12px">Хвост лога агента</summary><pre class="tail" style="margin-top:6px">${esc(r.agent_log_tail)}</pre></details>` : ""}
       </div></div>`;
+    if (r.token_stats) {
+      const ts = r.token_stats;
+      const kt = n => { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n); };
+      const calls = (ts.top_calls || []).slice(0, 5).map(c => `<li><code>${esc(c.label ? c.tool + " " + c.label : c.tool)}</code> — ${esc(kt(c.est_tokens))} ток. × ${esc(c.carried_steps)} шагов ≈ ${esc(kt(c.est_paid_tokens))} ток.</li>`).join("");
+      const tools = (ts.by_tool || []).map(t => `${esc(t.tool)}: ${esc(t.calls)} выз., ${esc(kt(t.chars))} симв., ≈ ${esc(kt(t.est_paid_tokens))} ток.`).join("; ");
+      const rereads = (ts.rereads || []).map(f => `<code>${esc(f.path)}</code> ×${esc(f.count)}${f.partial ? " (частями)" : ""}`).join(", ");
+      html += `<div class="d-block"><div class="d-bbody">
+        <details><summary class="muted" style="cursor:pointer;font-size:12px">Куда ушли токены</summary>
+          <div style="margin-top:6px;font-size:12px">Шагов ${esc(ts.steps)} · база ${esc(kt(ts.base_context))} · в среднем ${esc(kt(ts.avg_context))} · макс ${esc(kt(ts.max_context))}</div>
+          ${calls ? `<ul style="margin:6px 0;padding-left:18px">${calls}</ul>` : ""}
+          ${tools ? `<div class="muted" style="margin-top:4px">По инструментам: ${tools}</div>` : ""}
+          ${rereads ? `<div class="muted" style="margin-top:4px">Перечитывания: ${rereads}</div>` : ""}
+        </details></div></div>`;
+    }
     if (v) {
       const mark = v.passed ? '<span class="badge s-merged">✓ пройдена</span>' : v.timed_out ? '<span class="badge s-review">⏱ таймаут</span>' : '<span class="badge s-failed">✗ не пройдена</span>';
       html += `<div class="d-block">

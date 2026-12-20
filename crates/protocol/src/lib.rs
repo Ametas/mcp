@@ -341,6 +341,69 @@ pub struct Report {
     /// by the worker); `None` when not measured or with isolation "none".
     #[serde(default)]
     pub memory_peak_mb: Option<u64>,
+    /// Where the run's context tokens went (per tool call); `None` for old
+    /// workers or runs without tool events.
+    #[serde(default)]
+    pub token_stats: Option<TokenStats>,
+}
+
+/// Context growth and tool output cost of one agent run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenStats {
+    /// Number of `step_finish` events seen.
+    pub steps: u32,
+    /// Context size of the first step (system prompt + task + tool defs).
+    pub base_context: u64,
+    /// Largest context size of any step.
+    pub max_context: u64,
+    /// Average context size over the steps.
+    pub avg_context: u64,
+    /// Tool calls with the highest estimated paid tokens (up to 10).
+    #[serde(default)]
+    pub top_calls: Vec<ToolCallStat>,
+    /// Totals per tool name.
+    #[serde(default)]
+    pub by_tool: Vec<ToolTotal>,
+    /// Files read more than once.
+    #[serde(default)]
+    pub rereads: Vec<RereadFile>,
+}
+
+/// One tool call: its output's size and the tokens it cost to carry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallStat {
+    pub tool: String,
+    /// Short description (command, file path, pattern, title), ≤ 120 chars.
+    pub label: String,
+    /// Output size in characters.
+    pub chars: u64,
+    /// Estimated tokens of the output (`chars / 4`).
+    pub est_tokens: u64,
+    /// Step index (0-based) at which the call happened.
+    pub step: u32,
+    /// Steps after the call.
+    pub carried_steps: u32,
+    /// `est_tokens * max(carried_steps, 1)`.
+    pub est_paid_tokens: u64,
+}
+
+/// Totals for one tool name.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolTotal {
+    pub tool: String,
+    pub calls: u32,
+    pub chars: u64,
+    pub est_paid_tokens: u64,
+}
+
+/// A file that was read more than once.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RereadFile {
+    pub path: String,
+    pub count: u32,
+    /// All reads had an explicit `limit` (the file was read in parts).
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Token usage and cost of one agent run (summed over its steps).
