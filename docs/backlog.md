@@ -272,6 +272,52 @@ merge the base. Do it automatically.
 
 ---
 
+## 7. Память агентов: реальное потребление и откуда берётся лимит
+
+Замечено: в админке «память агентов» на воркере никогда не больше 2 ГБ на задачу, хотя
+память подняли до 3 ГБ. Что уже видно: блок показывает **резерв** (сумму `tasks.memory_mb`
+запущенных задач), а не реальное потребление. Резерв берётся из `memory_mb` песочницы
+(`sandboxes.memory_mb`), а `agent.memory_mb` из `worker.toml` действует только на задачи без
+песочницы. На проде у песочницы `rust` в базе 2048 МБ (`list_sandboxes`: «ресурсы агента:
+2048 МБ, 3 CPU»), отсюда 2 ГБ. Сначала проверить, где ставили 3 ГБ; если в форме песочницы,
+то значение не сохранилось, и это отдельный баг формы.
+
+**title:** Agent memory: report real usage next to the reservation, and make the limit's source visible
+
+**spec:**
+
+The admin's "память агентов" bar and `cluster_status` show the memory *reserved* by running
+tasks (`SUM(tasks.memory_mb)`), which users read as usage. The limit comes from the task's
+sandbox (`sandboxes.memory_mb`) and only falls back to the worker's `agent.memory_mb` for
+tasks without a sandbox; nothing in the UI says so.
+
+- Investigate first, and put the findings in the report: with the admin form, change a
+  sandbox's memory (e.g. 2048 → 3072) and save; check that `sandboxes.memory_mb` changes, that
+  `list_sandboxes` shows it, and that the next claimed task gets `tasks.memory_mb = 3072` and its
+  container `--memory 3072m` (worker `runner.rs`, `resources` from the assignment). Fix whatever
+  is broken on that path, with a test.
+- Real usage: the worker samples its running agent containers (`docker stats --no-stream
+  --format '{{.Name}} {{.MemUsage}}'` for the containers it started, at most every heartbeat)
+  and reports per task the current and peak memory in MB in the heartbeat (`#[serde(default)]`
+  fields, `None` with isolation "none"). The master keeps the peak in `tasks` (migration) and
+  the latest value in memory or the activity JSON.
+- Admin and `cluster_status`/`get_task`: show "используется X / зарезервировано Y" per worker
+  and per running task, and the peak in the task's report, so a too small or too large
+  `memory_mb` is visible. Say in the sandbox form that the memory value is the hard container
+  limit for that sandbox's tasks and overrides the worker's `agent.memory_mb`.
+- Also show it when a container was killed for memory (`docker inspect` `OOMKilled` after the
+  run): the report says "агент упёрся в лимит памяти N МБ" instead of a bare exit code.
+
+**acceptance:**
+
+- The report lists what was checked on the save → claim → `--memory` path and what was fixed.
+- Unit tests for parsing `docker stats` output (`MiB`, `GiB`, `kB` units) and the OOM message.
+- The admin shows used vs reserved memory for workers and running tasks.
+
+**verify_cmd:** the common check above, plus `node --check crates/master/static/app.js`.
+
+---
+
 ## Потом
 
 - (перенесено в задачу 6)

@@ -542,10 +542,12 @@ impl Runner<'_> {
                     .args(["--network", &ag.network])
                     .args(["-v", &format!("{}:/workspace", repo.display())])
                     .args(["-w", "/workspace", "-e", "HOME=/workspace/.cluster/home"])
-                    // OpenCode reads its config dir from $XDG_CONFIG_HOME.
+                    // OpenCode reads its working directory from $PWD.
                     .args(["-e", "PWD=/workspace"]);
                 if agent_events {
-                    // The image pre-installs the plugin in this read-only dir.
+                    // OpenCode reads its config dir from $XDG_CONFIG_HOME: the image
+                    // pre-installs the plugin there, read-only, so a fresh HOME needs
+                    // no npm install (about a minute and 23 MB per run otherwise).
                     c.args(["-e", "XDG_CONFIG_HOME=/opt/opencode-xdg"]);
                 }
                 for var in &ag.env {
