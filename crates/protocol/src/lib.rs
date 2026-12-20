@@ -115,6 +115,15 @@ pub struct BuildStatus {
     pub error: Option<String>,
     /// Tools found in the image, one `name: version` per line.
     pub tools: Option<String>,
+    /// Unix seconds when the build started, while it is building.
+    #[serde(default)]
+    pub started_at_unix: Option<u64>,
+    /// How long the build took, once it is ready or failed.
+    #[serde(default)]
+    pub duration_sec: Option<u64>,
+    /// Last line of the build output while it is building.
+    #[serde(default)]
+    pub last_line: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
