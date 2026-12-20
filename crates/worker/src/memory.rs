@@ -68,7 +68,8 @@ impl MemoryTracker {
 
 /// Samples all tracked agent containers in one `docker stats --no-stream`
 /// call, recording each result into its tracker. On timeout or error the
-/// round is skipped. Returns the names it parsed (for tests).
+/// round is skipped. Returns the number of tracked containers that were found
+/// in the output (for tests).
 pub async fn sample_once(
     docker: &str,
     trackers: &[Arc<MemoryTracker>],
@@ -81,20 +82,24 @@ pub async fn sample_once(
     if pairs.is_empty() {
         return None;
     }
-    let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
-    let out = docker_stats(&names, docker, timeout).await?;
+    let out = docker_stats(docker, timeout).await?;
     let samples = parse_stats(&out);
+    let mut found = 0;
     for (name, tracker) in &pairs {
         if let Some(mb) = samples.get(name) {
             tracker.record(*mb);
+            found += 1;
         }
     }
-    Some(samples.len())
+    Some(found)
 }
 
 /// Runs `docker stats --no-stream --no-trunc --format '{{.Name}} {{.MemUsage}}'`
-/// for the given containers (one Docker call for all), bounded by `timeout`.
-pub async fn docker_stats(names: &[&str], docker: &str, timeout: Duration) -> Option<String> {
+/// without container names: naming containers makes the whole call fail
+/// ("No such container") if any one of them has just exited, losing the round
+/// for every task. The caller keeps only the names it tracks. Bounded by
+/// `timeout`, and the child is killed if the timeout fires.
+pub async fn docker_stats(docker: &str, timeout: Duration) -> Option<String> {
     let mut cmd = tokio::process::Command::new(docker);
     cmd.args([
         "stats",
@@ -103,8 +108,8 @@ pub async fn docker_stats(names: &[&str], docker: &str, timeout: Duration) -> Op
         "--format",
         "{{.Name}} {{.MemUsage}}",
     ])
-    .args(names)
-    .stdin(std::process::Stdio::null());
+    .stdin(std::process::Stdio::null())
+    .kill_on_drop(true);
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .ok()?
@@ -307,13 +312,14 @@ mod tests {
     #[tokio::test]
     async fn sample_once_records_all_trackers() {
         // A fake docker that prints two containers; sample_once must record
-        // each into its own tracker (no Docker in this test sandbox).
+        // each into its own tracker and ignore the one it does not track (no
+        // Docker in this test sandbox).
         let dir = std::env::temp_dir().join(format!("cluster-mem-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let fake = dir.join("fake-docker");
         std::fs::write(
             &fake,
-            "#!/bin/sh\necho 'ai-cluster-w1-t1-a1-agent 123.4MiB / 3GiB'\necho 'ai-cluster-w1-t2-a1-agent 2.5GiB / 3GiB'\n",
+            "#!/bin/sh\necho 'ai-cluster-w1-t1-a1-agent 123.4MiB / 3GiB'\necho 'ai-cluster-w1-t2-a1-agent 2.5GiB / 3GiB'\necho 'unrelated 99MiB / 1GiB'\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -334,6 +340,40 @@ mod tests {
         assert_eq!(t2.sample().current_mb, Some(2560));
         assert_eq!(t2.peak_mb(), Some(2560));
         assert_eq!(idle.sample().current_mb, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn docker_stats_asks_for_all_containers() {
+        // `docker stats` is called without container names, so one exited
+        // container cannot fail the whole round. The fake records its args.
+        let dir = std::env::temp_dir().join(format!("cluster-mem-args-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake = dir.join("fake-docker");
+        let log = dir.join("args");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho 'c1 1MiB / 2GiB'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Arc::new(MemoryTracker::new());
+        t.set_container(Some("c1".into()));
+        let n = sample_once(
+            fake.to_str().unwrap(),
+            std::slice::from_ref(&t),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(n, Some(1));
+        assert_eq!(t.sample().current_mb, Some(1));
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.contains("stats\n--no-stream\n--no-trunc\n"));
+        assert!(!args.contains("c1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,10 @@ struct Worker {
     /// Random id of this process: two processes with one name are told apart by it.
     instance: String,
     refusal: RefusalTracker,
+    /// Set once the master accepted this process's first heartbeat; until then
+    /// it must neither remove leftover containers nor claim tasks.
+    accepted: tokio::sync::Notify,
+    accepted_flag: AtomicBool,
 }
 
 /// Remembers that the master refused this process because another live worker
@@ -117,12 +121,13 @@ async fn main() -> Result<()> {
         shutdown: CancellationToken::new(),
         instance,
         refusal: RefusalTracker::default(),
+        accepted: tokio::sync::Notify::new(),
+        accepted_flag: AtomicBool::new(false),
     });
     tracing::info!(name = %w.cfg.name, instance = %w.instance, master = %w.cfg.master_url, slots = w.cfg.slots, "cluster-worker started");
 
     tokio::spawn(heartbeat_loop(w.clone()));
     tokio::spawn(memory_loop(w.clone()));
-    cleanup_containers(&w.cfg).await;
     let claims = tokio::spawn(claim_loop(w.clone()));
 
     tokio::signal::ctrl_c().await?;
@@ -205,6 +210,8 @@ impl Worker {
             bail!("heartbeat: HTTP {}", resp.status());
         }
         self.refusal.clear();
+        self.accepted_flag.store(true, Ordering::Release);
+        self.accepted.notify_waiters();
         let r: HeartbeatResponse = resp.json().await?;
         {
             let running = self.running.lock().unwrap();
@@ -359,6 +366,21 @@ pub(crate) async fn cleanup_containers(cfg: &Config) {
 }
 
 async fn claim_loop(w: Arc<Worker>) {
+    // Wait until the master accepted a heartbeat from this process before
+    // touching Docker: a second process with the same name would otherwise
+    // `docker rm -f` the live worker's containers before being refused (409).
+    // While refused, `accepted` is never set, so it neither cleans up nor claims.
+    while !w.accepted_flag.load(Ordering::Acquire) {
+        let notified = w.accepted.notified();
+        if w.accepted_flag.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            _ = w.shutdown.cancelled() => return,
+            _ = notified => {}
+        }
+    }
+    cleanup_containers(&w.cfg).await;
     let slots = Arc::new(Semaphore::new(w.cfg.slots as usize));
     let mut backoff = Duration::from_secs(1);
     loop {
