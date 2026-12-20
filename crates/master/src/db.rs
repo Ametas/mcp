@@ -70,6 +70,8 @@ pub struct WorkerRow {
     pub memory_capacity_mb: Option<i64>,
     /// Memory held by this worker's running tasks.
     pub memory_used_mb: i64,
+    /// Two live processes recently used this name.
+    pub conflict: bool,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -272,12 +274,156 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
     Ok(row)
 }
 
+/// Which process is the worker behind a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceDecision {
+    /// This instance owns the name (an old worker without an id always does).
+    Accept,
+    /// This instance becomes the current one.
+    TakeOver,
+    /// This instance was here first and is alive again: take the name back.
+    Restore,
+    /// Another process owns the name: the sender is refused.
+    Refuse,
+}
+
+/// What the `workers` row currently knows about a name's instances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Instances<'a> {
+    /// The instance that owns the name.
+    pub current: Option<&'a str>,
+    /// The instance that owned the name before `current`.
+    pub previous: Option<&'a str>,
+    /// The instance refused because two processes used this name.
+    pub rejected: Option<&'a str>,
+    /// The current instance heartbeated within `worker_offline_sec`.
+    pub current_alive: bool,
+}
+
+/// Decides what a heartbeat, claim or git-token request from `instance`
+/// means for `st`. A restart (a new process after the old one stopped
+/// heartbeating) is a takeover, never a conflict; two live processes with
+/// one name are a conflict that refuses the newcomer.
+pub fn decide_instance(instance: &str, st: Instances<'_>) -> InstanceDecision {
+    if instance.is_empty() || st.current == Some(instance) {
+        return InstanceDecision::Accept;
+    }
+    if st.current.is_none() || !st.current_alive {
+        return InstanceDecision::TakeOver;
+    }
+    if st.rejected == Some(instance) {
+        return InstanceDecision::Refuse;
+    }
+    if st.previous == Some(instance) {
+        return InstanceDecision::Restore;
+    }
+    InstanceDecision::TakeOver
+}
+
+#[derive(Debug, FromRow)]
+struct InstanceStateRow {
+    instance: Option<String>,
+    previous_instance: Option<String>,
+    rejected_instance: Option<String>,
+    current_alive: bool,
+}
+
+impl InstanceStateRow {
+    fn instances(&self) -> Instances<'_> {
+        Instances {
+            current: self.instance.as_deref(),
+            previous: self.previous_instance.as_deref(),
+            rejected: self.rejected_instance.as_deref(),
+            current_alive: self.current_alive,
+        }
+    }
+}
+
+const INSTANCE_STATE_SQL: &str = "SELECT instance, previous_instance, rejected_instance, \
+     last_seen > now() - make_interval(secs => $2) AS current_alive \
+     FROM workers WHERE name = $1";
+
+fn refusal(worker: &str) -> String {
+    format!(
+        "another worker named {worker} is running; this instance is refused, fix `name` in worker.toml"
+    )
+}
+
+/// Returns the refusal message when `instance` was refused for this worker
+/// name. Old workers without an instance are never refused.
+pub async fn refused_instance(
+    db: &Db,
+    worker: &str,
+    instance: &str,
+    offline_sec: i64,
+) -> sqlx::Result<Option<String>> {
+    if instance.is_empty() {
+        return Ok(None);
+    }
+    let state: Option<InstanceStateRow> = sqlx::query_as(INSTANCE_STATE_SQL)
+        .bind(worker)
+        .bind(offline_sec as f64)
+        .fetch_optional(db)
+        .await?;
+    let Some(s) = state else { return Ok(None) };
+    Ok(
+        (decide_instance(instance, s.instances()) == InstanceDecision::Refuse)
+            .then(|| refusal(worker)),
+    )
+}
+
+/// What a heartbeat did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeartbeatOutcome {
+    /// Normal heartbeat: leases were extended, `cancel` tasks must stop.
+    Accepted(Vec<i64>),
+    /// Another process holds this worker name; nothing was extended.
+    Refused(String),
+}
+
 /// Records the heartbeat, extends leases of tasks the worker still owns and
-/// returns the ones it should stop.
-pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<Vec<i64>> {
+/// returns the ones it should stop. A heartbeat from a refused instance does
+/// not update `last_seen` or leases: its tasks are re-queued by the reaper.
+pub async fn heartbeat(
+    db: &Db,
+    hb: &Heartbeat,
+    lease_sec: i64,
+    offline_sec: i64,
+) -> sqlx::Result<HeartbeatOutcome> {
+    let mut tx = db.begin().await?;
+    // Serialize heartbeats of one name so two live processes cannot both win.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(&hb.worker)
+        .execute(&mut *tx)
+        .await?;
+    let state: Option<InstanceStateRow> = sqlx::query_as(INSTANCE_STATE_SQL)
+        .bind(&hb.worker)
+        .bind(offline_sec as f64)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let instances = state
+        .as_ref()
+        .map(InstanceStateRow::instances)
+        .unwrap_or_default();
+    let decision = decide_instance(&hb.instance, instances);
+    if decision == InstanceDecision::Refuse {
+        // Keep the conflict mark fresh for the admin, but touch neither
+        // `last_seen` nor leases: this process does not keep the name alive.
+        sqlx::query(
+            "UPDATE workers SET conflict_at = now() WHERE name = $1 AND rejected_instance = $2",
+        )
+        .bind(&hb.worker)
+        .bind(&hb.instance)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(HeartbeatOutcome::Refused(refusal(&hb.worker)));
+    }
+    let new_instance = (!hb.instance.is_empty()).then_some(hb.instance.as_str());
     sqlx::query(
-        "INSERT INTO workers (name, version, slots_total, slots_busy, memory_capacity_mb, default_memory_mb) \
-         VALUES ($1,$2,$3,$4,$5,$6) \
+        "INSERT INTO workers (name, version, slots_total, slots_busy, memory_capacity_mb, \
+             default_memory_mb, instance) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7) \
          ON CONFLICT (name) DO UPDATE SET version = $2, slots_total = $3, slots_busy = $4, \
              memory_capacity_mb = $5, default_memory_mb = $6, last_seen = now()",
     )
@@ -287,8 +433,34 @@ pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<
     .bind(hb.running.len() as i32)
     .bind(hb.memory_capacity_mb.map(|v| v as i64))
     .bind(hb.default_memory_mb.map(|v| v as i32))
-    .execute(db)
+    .bind(new_instance)
+    .execute(&mut *tx)
     .await?;
+    match decision {
+        InstanceDecision::TakeOver => {
+            sqlx::query(
+                "UPDATE workers SET instance = $2, previous_instance = $3, \
+                     rejected_instance = NULL, conflict_at = NULL WHERE name = $1",
+            )
+            .bind(&hb.worker)
+            .bind(new_instance)
+            .bind(instances.current)
+            .execute(&mut *tx)
+            .await?;
+        }
+        InstanceDecision::Restore => {
+            sqlx::query(
+                "UPDATE workers SET instance = $2, previous_instance = $3, rejected_instance = $3, \
+                     conflict_at = now() WHERE name = $1",
+            )
+            .bind(&hb.worker)
+            .bind(new_instance)
+            .bind(instances.current)
+            .execute(&mut *tx)
+            .await?;
+        }
+        InstanceDecision::Accept | InstanceDecision::Refuse => {}
+    }
 
     let ids: Vec<i64> = hb.running.iter().map(|r| r.task_id).collect();
     let attempts: Vec<i32> = hb.running.iter().map(|r| r.attempt).collect();
@@ -310,10 +482,10 @@ pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<
     .bind(&ids)
     .bind(&attempts)
     .bind(&activities)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     // Anything else the worker is running is no longer its job.
-    sqlx::query_scalar(
+    let cancel: Vec<i64> = sqlx::query_scalar(
         "SELECT r.id FROM unnest($2::bigint[], $3::int[]) AS r(id, attempt) \
          LEFT JOIN tasks t ON t.id = r.id \
          WHERE t.id IS NULL OR t.status <> 'running' OR t.worker <> $1 OR t.attempt <> r.attempt",
@@ -321,8 +493,10 @@ pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<
     .bind(&hb.worker)
     .bind(&ids)
     .bind(&attempts)
-    .fetch_all(db)
-    .await
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(HeartbeatOutcome::Accepted(cancel))
 }
 
 /// Gives every running task a fresh lease (used at master start-up).
@@ -364,16 +538,19 @@ pub async fn reap_expired(db: &Db, max_attempts: i32) -> sqlx::Result<u64> {
     Ok(rows.len() as u64)
 }
 
-pub async fn list_workers(db: &Db) -> sqlx::Result<Vec<WorkerRow>> {
+pub async fn list_workers(db: &Db, offline_sec: i64) -> sqlx::Result<Vec<WorkerRow>> {
     sqlx::query_as(
         "SELECT w.name, w.version, w.slots_total, w.first_seen, w.last_seen, w.memory_capacity_mb, \
-           (SELECT count(*) FROM tasks t WHERE t.worker = w.name AND t.status = 'running')::int AS slots_busy, \
-           (SELECT COALESCE(SUM(t.memory_mb), 0) FROM tasks t \
-              WHERE t.worker = w.name AND t.status = 'running')::bigint AS memory_used_mb \
+            (w.rejected_instance IS NOT NULL \
+                AND w.conflict_at > now() - make_interval(secs => $1)) AS conflict, \
+            (SELECT count(*) FROM tasks t WHERE t.worker = w.name AND t.status = 'running')::int AS slots_busy, \
+            (SELECT COALESCE(SUM(t.memory_mb), 0) FROM tasks t \
+               WHERE t.worker = w.name AND t.status = 'running')::bigint AS memory_used_mb \
          FROM workers w ORDER BY w.name",
     )
-        .fetch_all(db)
-        .await
+    .bind(offline_sec as f64)
+    .fetch_all(db)
+    .await
 }
 
 pub async fn status_counts(db: &Db) -> sqlx::Result<Vec<(String, i64)>> {
@@ -557,13 +734,115 @@ pub async fn cancel(db: &Db, id: i64, reason: &str) -> sqlx::Result<Option<TaskR
 
 #[cfg(test)]
 mod tests {
-    use super::slug;
+    use super::{InstanceDecision, Instances, decide_instance, slug};
+
+    fn inst<'a>(
+        current: Option<&'a str>,
+        previous: Option<&'a str>,
+        rejected: Option<&'a str>,
+        current_alive: bool,
+    ) -> Instances<'a> {
+        Instances {
+            current,
+            previous,
+            rejected,
+            current_alive,
+        }
+    }
 
     #[test]
     fn slugs() {
         assert_eq!(slug("Add /health endpoint!"), "add-health-endpoint");
         assert_eq!(slug("Починить логин"), "change");
         assert_eq!(slug("fix: login (v2)"), "fix-login-v2");
+    }
+
+    #[test]
+    fn first_instance_takes_the_name() {
+        assert_eq!(
+            decide_instance("a", inst(None, None, None, false)),
+            InstanceDecision::TakeOver
+        );
+    }
+
+    #[test]
+    fn same_instance_is_accepted() {
+        assert_eq!(
+            decide_instance("a", inst(Some("a"), None, None, true)),
+            InstanceDecision::Accept
+        );
+        assert_eq!(
+            decide_instance("a", inst(Some("a"), Some("b"), Some("b"), true)),
+            InstanceDecision::Accept
+        );
+        assert_eq!(
+            decide_instance("a", inst(Some("a"), Some("b"), Some("b"), false)),
+            InstanceDecision::Accept
+        );
+    }
+
+    #[test]
+    fn old_worker_without_instance_is_always_accepted() {
+        let states = [
+            inst(None, None, None, false),
+            inst(Some("a"), Some("b"), Some("b"), true),
+            inst(Some("a"), Some("b"), Some(""), true),
+        ];
+        for st in states {
+            assert_eq!(decide_instance("", st), InstanceDecision::Accept);
+        }
+    }
+
+    #[test]
+    fn restart_after_stop_is_a_takeover_not_a_conflict() {
+        // A stopped heartbeating: its row is stale, B takes over.
+        assert_eq!(
+            decide_instance("b", inst(Some("a"), None, None, false)),
+            InstanceDecision::TakeOver
+        );
+        // A stale current never gets a conflict mark either.
+        assert_eq!(
+            decide_instance("b", inst(Some("a"), Some("a"), None, false)),
+            InstanceDecision::TakeOver
+        );
+    }
+
+    #[test]
+    fn two_live_workers_with_one_name() {
+        // A is alive and current, B starts: B becomes current, A goes to previous.
+        assert_eq!(
+            decide_instance("b", inst(Some("a"), None, None, true)),
+            InstanceDecision::TakeOver
+        );
+        // A heartbeats again: it was first, so it takes the name back.
+        let after_takeover = inst(Some("b"), Some("a"), None, true);
+        assert_eq!(
+            decide_instance("a", after_takeover),
+            InstanceDecision::Restore
+        );
+        // B, the newcomer, is now refused while A is alive.
+        let after_restore = inst(Some("a"), Some("b"), Some("b"), true);
+        assert_eq!(
+            decide_instance("b", after_restore),
+            InstanceDecision::Refuse
+        );
+        assert_eq!(
+            decide_instance("a", after_restore),
+            InstanceDecision::Accept
+        );
+        // A third new process takes over while the current one is alive.
+        assert_eq!(
+            decide_instance("c", after_restore),
+            InstanceDecision::TakeOver
+        );
+    }
+
+    #[test]
+    fn rejected_instance_recovers_once_the_other_is_gone() {
+        let conflict = inst(Some("a"), Some("b"), Some("b"), true);
+        assert_eq!(decide_instance("b", conflict), InstanceDecision::Refuse);
+        let gone = inst(Some("a"), Some("b"), Some("b"), false);
+        assert_eq!(decide_instance("b", gone), InstanceDecision::TakeOver);
     }
 }
 

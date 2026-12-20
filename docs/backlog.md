@@ -230,7 +230,48 @@ dependency on the npm registry being reachable. Make agent runs start without it
 
 ---
 
+## 6. Подтягивать свежий main перед доработкой
+
+**title:** Bring the task branch up to date with its base branch before each revision
+
+**spec:**
+
+A revision (iteration 2+, `Assignment.branch_exists == true`) continues the task branch from
+where it was. If the base branch moved meanwhile (other tasks merged), the PR ends up with
+merge conflicts and `merge_task` fails; today the orchestrator has to ask the agent by hand to
+merge the base. Do it automatically.
+
+- Worker (`crates/worker/src/runner.rs`, `run_inner`, after checking out an existing task
+  branch, before the agent starts): run host git (the existing `Git` helper, hooks disabled)
+  `merge --no-edit origin/<base_branch>` with the configured author.
+  - Clean merge (or already up to date): the merge commit stays on the branch; continue.
+  - Conflicts: `merge --abort`, collect the conflicting paths (from `git status --porcelain`
+    during the merge, or `git diff --name-only --diff-filter=U`), and append a section to the
+    prompt the agent receives (like the "Installed in this sandbox" section):
+    "## The base branch moved" — the base branch `<base>` has new commits that conflict with
+    this branch in: `<files>`; start by running `git merge origin/<base>`, resolve the
+    conflicts keeping the intent of both sides, commit the merge, then continue with the task.
+- Report (`crates/protocol/src/lib.rs`, `Report`): `#[serde(default)] base_sync: Option<String>`
+  — `"up to date"`, `"merged"` or `"conflicts: a.rs, b.rs"`. The master shows it in `get_task`
+  (`crates/master/src/service.rs::report_markdown`, one line) — no migration needed, the report
+  is stored as JSON.
+- First iterations (new branch from `origin/<base>`) are unchanged.
+- The diff in the report is computed against the merge base with `origin/<base>` as now, so
+  after a sync it shows only the task's own changes.
+
+**acceptance:**
+
+- Integration tests with real git in a temporary directory (git is available in the sandbox):
+  a bare "remote", a base branch and a task branch; (1) base moved without conflicts → the
+  sync produces a merge commit and reports `merged`; (2) conflicting change → the sync aborts,
+  the working tree is clean and the conflicting file is reported; (3) nothing new → `up to date`.
+- The prompt section is added only in the conflict case (unit test for building it).
+- `get_task` shows the sync result for revisions.
+
+**verify_cmd:** the common check above.
+
+---
+
 ## Потом
 
-- Доработка поверх свежего `main`: перед новой итерацией агента воркер делает rebase (или
-  merge) ветки задачи на базовую ветку, чтобы PR не устаревал.
+- (перенесено в задачу 6)

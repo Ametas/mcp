@@ -277,6 +277,7 @@ function renderWorkers(d) {
         <span class="dot ${w.online ? "pulse" : ""}" style="background:var(${w.online ? "--ok" : "--bad"})"></span>
         <span class="name">${esc(w.name)}</span>
         <span class="tag">v${esc(w.version)}</span>
+        ${w.conflict ? '<span class="badge s-failed" title="Два процесса сердебитятся с этим именем">конфликт имён</span>' : ""}
         <span class="badge ${w.online ? "s-merged" : "s-failed"}" style="margin-left:auto">${w.online ? "online" : "offline"}</span>
       </div>
       <div class="meta">heartbeat ${secs(w.last_seen_sec)} назад · слотов занято <b>${w.slots_busy}/${w.slots_total}</b></div>

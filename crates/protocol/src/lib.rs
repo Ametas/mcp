@@ -58,6 +58,10 @@ impl TaskStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub worker: String,
+    /// Random id of this worker process: two processes with the same `worker`
+    /// name are told apart by it. Empty for old workers.
+    #[serde(default)]
+    pub instance: String,
     pub version: String,
     pub slots_total: u32,
     /// Tasks this worker is executing right now, as `(task_id, attempt)`.
@@ -152,6 +156,9 @@ pub struct HeartbeatResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimRequest {
     pub worker: String,
+    /// Random id of this worker process (see [`Heartbeat::instance`]).
+    #[serde(default)]
+    pub instance: String,
 }
 
 /// Everything a worker needs to execute one run of a task. The master builds
@@ -334,6 +341,9 @@ impl Usage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitTokenRequest {
     pub worker: String,
+    /// Random id of this worker process (see [`Heartbeat::instance`]).
+    #[serde(default)]
+    pub instance: String,
     pub task_id: i64,
     pub attempt: i32,
 }

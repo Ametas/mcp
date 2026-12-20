@@ -79,7 +79,7 @@ async fn overview(State(st): State<AppState>) -> impl IntoResponse {
 
 async fn build(st: &AppState) -> anyhow::Result<Value> {
     let now = Utc::now();
-    let workers: Vec<Value> = db::list_workers(&st.db)
+    let workers: Vec<Value> = db::list_workers(&st.db, st.cfg.worker_offline_sec)
         .await?
         .into_iter()
         .map(|w| {
@@ -88,6 +88,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "name": w.name,
                 "version": w.version,
                 "online": ago <= st.cfg.worker_offline_sec,
+                "conflict": w.conflict,
                 "last_seen_sec": ago,
                 "slots_total": w.slots_total,
                 "slots_busy": w.slots_busy,
