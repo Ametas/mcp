@@ -31,7 +31,8 @@ use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
 use crate::service::{
     AppState, activity_idle_sec, activity_suffix, activity_tokens, fmt_cost, fmt_tokens,
-    report_markdown, stall_warning, start_of_today, tail_lines,
+    memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
+    task_memory_suffix,
 };
 
 const INSTRUCTIONS: &str = "\
@@ -246,8 +247,18 @@ impl ClusterMcp {
                 w.slots_busy,
                 w.slots_total,
                 w.memory_capacity_mb
-                    .map(|c| format!(" · память агентов {}/{c} МБ", w.memory_used_mb))
-                    .unwrap_or_default(),
+                    .map(|c| {
+                        format!(
+                            " · память агентов: {} из {c} МБ",
+                            memory_used_reserved(w.memory_used_mb, w.memory_reserved_mb)
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            " · память агентов: {}",
+                            memory_used_reserved(w.memory_used_mb, w.memory_reserved_mb)
+                        )
+                    }),
                 w.version,
                 if w.conflict {
                     " · КОНФЛИКТ ИМЁН"
@@ -577,6 +588,16 @@ impl ClusterMcp {
             if let Some(idle) = activity_idle_sec(a, now) {
                 let _ = write!(s, " · {idle} с назад");
             }
+            if let Some(reserved) = t.memory_mb {
+                let _ = write!(
+                    s,
+                    " · {}",
+                    memory_used_reserved(a.memory_used_mb.map(|v| v as i64), reserved as i64)
+                );
+                if let Some(peak) = a.memory_peak_mb.map(|v| v as i64).or(t.memory_peak_mb) {
+                    let _ = write!(s, ", пик {peak} МБ");
+                }
+            }
             s.push('\n');
             if let Some(warn) = stall_warning(a, now, self.st.cfg.stall_warn_min) {
                 let _ = writeln!(s, "⚠ {warn}");
@@ -873,6 +894,7 @@ fn task_line(t: &TaskRow, now: chrono::DateTime<Utc>, stall_warn_min: u64) -> St
         && t.status() == TaskStatus::Running
     {
         let _ = write!(s, " · {w}");
+        s.push_str(&task_memory_suffix(t));
         if let Some(a) = &t.activity {
             s.push_str(&activity_suffix(&a.0, now, stall_warn_min));
         }

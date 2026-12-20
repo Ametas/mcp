@@ -263,6 +263,15 @@ pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
     if let Some(sync) = &r.base_sync {
         let _ = writeln!(s, "Синхронизация с базовой веткой: {sync}");
     }
+    if let Some(peak) = r.memory_peak_mb {
+        let _ = writeln!(
+            s,
+            "Память агента: пик {peak} МБ{}",
+            task.memory_mb
+                .map(|m| format!(" · лимит {m} МБ"))
+                .unwrap_or_default()
+        );
+    }
     if task.iteration == 1 {
         let _ = writeln!(s, "\n### Постановка\n\n{}", task.spec.trim());
         if !task.acceptance.0.is_empty() {
@@ -371,6 +380,42 @@ pub fn stall_warning(
     (idle > (stall_warn_min as i64) * 60).then(|| format!("нет активности {} мин", idle / 60))
 }
 
+/// `используется X / зарезервировано Y МБ` for a worker or a running task.
+/// `used` is the real container usage (`None`: not sampled), `reserved` the
+/// task's `memory_mb`.
+pub fn memory_used_reserved(used: Option<i64>, reserved: i64) -> String {
+    match used {
+        Some(u) => format!("используется {u} / зарезервировано {reserved} МБ"),
+        None => format!("зарезервировано {reserved} МБ"),
+    }
+}
+
+/// Memory part of a running task's line: `· используется X / зарезервировано Y`,
+/// with the peak when it differs from the current value.
+pub fn task_memory_suffix(t: &TaskRow) -> String {
+    let Some(reserved) = t.memory_mb else {
+        return String::new();
+    };
+    let used = t
+        .activity
+        .as_ref()
+        .and_then(|a| a.0.memory_used_mb)
+        .map(|v| v as i64);
+    let mut s = format!(" · {}", memory_used_reserved(used, reserved as i64));
+    let peak = t.memory_peak_mb.or_else(|| {
+        t.activity
+            .as_ref()
+            .and_then(|a| a.0.memory_peak_mb)
+            .map(|v| v as i64)
+    });
+    if let Some(p) = peak
+        && used != Some(p)
+    {
+        let _ = write!(s, ", пик {p} МБ");
+    }
+    s
+}
+
 /// `· <phase> · шаг N · <seconds> с назад` for running tasks, plus a stall warning.
 pub fn activity_suffix(
     a: &Activity,
@@ -414,6 +459,7 @@ mod tests {
             steps: 3,
             tokens: 1200,
             tail: vec![],
+            ..Default::default()
         };
         assert_eq!(activity_tokens(&a), 1200);
         assert_eq!(
@@ -479,6 +525,8 @@ mod tests {
             key_id: None,
             pinned_worker: None,
             activity: None,
+            memory_mb: None,
+            memory_peak_mb: None,
         };
         let r = Report {
             task_id: 1,
@@ -499,6 +547,7 @@ mod tests {
             model: None,
             usage: None,
             base_sync: Some("conflicts: a.rs, b.rs".into()),
+            memory_peak_mb: None,
         };
         let md = report_markdown(&task, &r, "$");
         assert!(md.contains("Синхронизация с базовой веткой: conflicts: a.rs, b.rs"));

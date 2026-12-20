@@ -94,6 +94,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "slots_busy": w.slots_busy,
                 "memory_capacity_mb": w.memory_capacity_mb,
                 "memory_used_mb": w.memory_used_mb,
+                "memory_reserved_mb": w.memory_reserved_mb,
             })
         })
         .collect();
@@ -128,6 +129,8 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                     "tokens": a.tokens,
                     "tail": a.tail,
                     "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
+                    "memory_used_mb": a.memory_used_mb,
+                    "memory_peak_mb": a.memory_peak_mb,
                 })
             });
             json!({
@@ -146,6 +149,8 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "cost_usd": usage.map(|u| u.cost_usd()),
                 "tokens": usage.map(|u| u.tokens()),
                 "activity": activity,
+                "memory_mb": t.memory_mb,
+                "memory_peak_mb": t.memory_peak_mb,
                 "updated_at": t.updated_at,
                 "created_at": t.created_at,
             })
@@ -204,6 +209,8 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
             "tokens": a.tokens,
             "tail": a.tail,
             "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
+            "memory_used_mb": a.memory_used_mb,
+            "memory_peak_mb": a.memory_peak_mb,
         })
     });
     let report = t.report.as_ref().map(|r| {
@@ -223,6 +230,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
             "duration_sec": r.duration_sec,
             "model": r.model,
             "usage": r.usage,
+            "memory_peak_mb": r.memory_peak_mb,
         })
     });
     let usage = db::task_usage(&st.db, id).await?;
@@ -265,6 +273,8 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "started_at": t.started_at,
         "finished_at": t.finished_at,
         "activity": activity,
+        "memory_mb": t.memory_mb,
+        "memory_peak_mb": t.memory_peak_mb,
         "report": report,
         "usage": { "cost_usd": usage.cost_usd(), "tokens": usage.tokens(), "runs": usage.runs },
         "events": events,
