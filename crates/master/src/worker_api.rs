@@ -44,11 +44,28 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Refused because another live process is using the same worker name.
+struct Refused(String);
+
+impl From<Refused> for Response {
+    fn from(r: Refused) -> Response {
+        (StatusCode::CONFLICT, r.0).into_response()
+    }
+}
+
 async fn heartbeat(
     State(st): State<AppState>,
     Json(hb): Json<Heartbeat>,
-) -> Result<Json<HeartbeatResponse>, ApiError> {
-    let cancel = db::heartbeat(&st.db, &hb, st.cfg.lease_sec).await?;
+) -> Result<Response, ApiError> {
+    let (cancel, refused) =
+        match db::heartbeat(&st.db, &hb, st.cfg.lease_sec, st.cfg.worker_offline_sec).await? {
+            db::HeartbeatOutcome::Accepted(cancel) => (cancel, None),
+            db::HeartbeatOutcome::Refused(msg) => (Vec::new(), Some(Refused(msg))),
+        };
+    if let Some(r) = refused {
+        tracing::warn!(worker = %hb.worker, "refused heartbeat: {}", r.0);
+        return Ok(r.into());
+    }
     if !cancel.is_empty() {
         tracing::info!(worker = %hb.worker, ?cancel, "telling worker to stop tasks");
     }
@@ -60,7 +77,7 @@ async fn heartbeat(
         .filter(|s| s.enabled)
         .map(catalog::Sandbox::spec)
         .collect();
-    Ok(Json(HeartbeatResponse { cancel, sandboxes }))
+    Ok(Json(HeartbeatResponse { cancel, sandboxes }).into_response())
 }
 
 /// Long-poll: returns 200 with an assignment, or 204 after `CLAIM_HOLD`.
@@ -72,6 +89,18 @@ async fn claim(
     loop {
         // Register interest before checking, so a task queued in between is not missed.
         let notified = st.queued.notified();
+        // The other process may show up while we are held open: refuse then too.
+        if let Some(msg) = db::refused_instance(
+            &st.db,
+            &req.worker,
+            &req.instance,
+            st.cfg.worker_offline_sec,
+        )
+        .await?
+        {
+            tracing::warn!(worker = %req.worker, "refused claim: {msg}");
+            return Ok(Refused(msg).into());
+        }
         if let Some(task) = db::claim(&st.db, &req.worker, st.cfg.lease_sec).await? {
             tracing::info!(task = task.id, worker = %req.worker, "assigned");
             let a = st.assignment(&task).await?;
@@ -102,6 +131,12 @@ async fn git_token(
     State(st): State<AppState>,
     Json(r): Json<GitTokenRequest>,
 ) -> Result<Response, ApiError> {
+    if let Some(msg) =
+        db::refused_instance(&st.db, &r.worker, &r.instance, st.cfg.worker_offline_sec).await?
+    {
+        tracing::warn!(worker = %r.worker, "refused git token: {msg}");
+        return Ok(Refused(msg).into());
+    }
     let Some(task) = db::get_task(&st.db, r.task_id).await? else {
         return Ok((StatusCode::NOT_FOUND, "no such task").into_response());
     };

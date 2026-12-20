@@ -202,7 +202,9 @@ impl ClusterMcp {
             )));
         }
         // A task that fits on no online worker would wait forever.
-        let workers = db::list_workers(&self.st.db).await.map_err(err)?;
+        let workers = db::list_workers(&self.st.db, self.st.cfg.worker_offline_sec)
+            .await
+            .map_err(err)?;
         let now = chrono::Utc::now();
         let capacities: Vec<i64> = workers
             .iter()
@@ -224,7 +226,9 @@ impl ClusterMcp {
         description = "Cluster overview: workers (online, busy slots), task counts by status, active tasks."
     )]
     async fn cluster_status(&self) -> ToolResult {
-        let workers = db::list_workers(&self.st.db).await.map_err(err)?;
+        let workers = db::list_workers(&self.st.db, self.st.cfg.worker_offline_sec)
+            .await
+            .map_err(err)?;
         let counts = db::status_counts(&self.st.db).await.map_err(err)?;
         let mut s = String::from("Воркеры:\n");
         if workers.is_empty() {
@@ -236,7 +240,7 @@ impl ClusterMcp {
             let online = ago <= self.st.cfg.worker_offline_sec;
             let _ = writeln!(
                 s,
-                "  {} — {} · занято {}/{}{} · heartbeat {ago} c назад · v{}",
+                "  {} — {} · занято {}/{}{} · heartbeat {ago} c назад · v{}{}",
                 w.name,
                 if online { "online" } else { "OFFLINE" },
                 w.slots_busy,
@@ -244,7 +248,12 @@ impl ClusterMcp {
                 w.memory_capacity_mb
                     .map(|c| format!(" · память агентов {}/{c} МБ", w.memory_used_mb))
                     .unwrap_or_default(),
-                w.version
+                w.version,
+                if w.conflict {
+                    " · КОНФЛИКТ ИМЁН"
+                } else {
+                    ""
+                }
             );
         }
         let today = db::usage_since(&self.st.db, Some(start_of_today()))
@@ -429,7 +438,9 @@ impl ClusterMcp {
         let (sandbox, model) = self.pick_sandbox(p.sandbox, p.model).await?;
         let pinned_worker = match p.worker.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
             Some(w) => {
-                let known = db::list_workers(&self.st.db).await.map_err(err)?;
+                let known = db::list_workers(&self.st.db, self.st.cfg.worker_offline_sec)
+                    .await
+                    .map_err(err)?;
                 if !known.iter().any(|k| k.name == w) {
                     let names: Vec<&str> = known.iter().map(|k| k.name.as_str()).collect();
                     return Err(err(format!("нет воркера {w}, есть: {}", names.join(", "))));

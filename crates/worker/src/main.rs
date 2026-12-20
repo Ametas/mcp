@@ -4,9 +4,11 @@ mod images;
 mod runner;
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cluster_protocol::{
@@ -30,6 +32,51 @@ struct Worker {
     running: Mutex<HashMap<i64, Running>>,
     shutdown: CancellationToken,
     images: Arc<images::Images>,
+    /// Random id of this process: two processes with one name are told apart by it.
+    instance: String,
+    refusal: RefusalTracker,
+}
+
+/// Remembers that the master refused this process because another live worker
+/// uses the same name.
+#[derive(Default)]
+pub(crate) struct RefusalTracker {
+    refused: AtomicBool,
+    last_log: Mutex<Option<Instant>>,
+}
+
+impl RefusalTracker {
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Marks this process refused, logging the reason at most once a minute.
+    pub(crate) fn note(&self, worker: &str) {
+        self.refused.store(true, Ordering::Relaxed);
+        let mut last = self.last_log.lock().unwrap();
+        let now = Instant::now();
+        if last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+            tracing::error!(
+                "another worker named {} is running; this one is refused, fix `name` in worker.toml",
+                worker
+            );
+            *last = Some(now);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.refused.store(false, Ordering::Relaxed);
+    }
+}
+
+/// 16 random bytes from `/dev/urandom`, hex-encoded.
+fn new_instance() -> Result<String> {
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .context("opening /dev/urandom")?
+        .read_exact(&mut buf)
+        .context("reading /dev/urandom")?;
+    Ok(hex::encode(buf))
 }
 
 #[tokio::main]
@@ -43,6 +90,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "/etc/ai-cluster/worker.toml".into());
     let cfg = Config::load(&PathBuf::from(&path))?;
     let secrets = Secrets::from_env()?;
+    let instance = new_instance()?;
     std::fs::create_dir_all(&cfg.workspace_dir)
         .with_context(|| format!("creating {}", cfg.workspace_dir.display()))?;
 
@@ -60,8 +108,10 @@ async fn main() -> Result<()> {
         secrets,
         running: Mutex::new(HashMap::new()),
         shutdown: CancellationToken::new(),
+        instance,
+        refusal: RefusalTracker::default(),
     });
-    tracing::info!(name = %w.cfg.name, master = %w.cfg.master_url, slots = w.cfg.slots, "cluster-worker started");
+    tracing::info!(name = %w.cfg.name, instance = %w.instance, master = %w.cfg.master_url, slots = w.cfg.slots, "cluster-worker started");
 
     tokio::spawn(heartbeat_loop(w.clone()));
     let claims = tokio::spawn(claim_loop(w.clone()));
@@ -108,6 +158,7 @@ impl Worker {
             .collect();
         let hb = Heartbeat {
             worker: self.cfg.name.clone(),
+            instance: self.instance.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
             slots_total: self.cfg.slots,
             running,
@@ -121,9 +172,14 @@ impl Worker {
             .json(&hb)
             .send()
             .await?;
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            self.refusal.note(&self.cfg.name);
+            return Ok(());
+        }
         if !resp.status().is_success() {
             bail!("heartbeat: HTTP {}", resp.status());
         }
+        self.refusal.clear();
         let r: HeartbeatResponse = resp.json().await?;
         {
             let running = self.running.lock().unwrap();
@@ -147,11 +203,16 @@ impl Worker {
             .timeout(Duration::from_secs(60))
             .json(&ClaimRequest {
                 worker: self.cfg.name.clone(),
+                instance: self.instance.clone(),
             })
             .send()
             .await?;
         match resp.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(None),
+            reqwest::StatusCode::CONFLICT => {
+                self.refusal.note(&self.cfg.name);
+                Ok(None)
+            }
             s if s.is_success() => Ok(Some(resp.json().await?)),
             s => bail!("claim: HTTP {s}: {}", resp.text().await.unwrap_or_default()),
         }
@@ -215,6 +276,15 @@ async fn claim_loop(w: Arc<Worker>) {
     let slots = Arc::new(Semaphore::new(w.cfg.slots as usize));
     let mut backoff = Duration::from_secs(1);
     loop {
+        // Refused: another live process owns this name. Keep heartbeating and
+        // wait until a heartbeat is accepted again.
+        if w.refusal.refused() {
+            tokio::select! {
+                _ = w.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            continue;
+        }
         let permit = slots
             .clone()
             .acquire_owned()
@@ -252,6 +322,8 @@ async fn execute(w: &Worker, a: Assignment) {
         cfg: &w.cfg,
         secrets: &w.secrets,
         http: &w.http,
+        instance: &w.instance,
+        refusal: &w.refusal,
         a: &a,
         cancel,
         shutdown: w.shutdown.clone(),
