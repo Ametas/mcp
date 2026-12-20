@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use cluster_protocol::{Assignment, LlmEndpoint, Outcome, Report, TaskStatus};
+use cluster_protocol::{Activity, Assignment, LlmEndpoint, Outcome, Report, TaskStatus};
 use tokio::sync::Notify;
 
 use crate::catalog;
@@ -344,8 +344,101 @@ pub fn fmt_tokens(n: i64) -> String {
     }
 }
 
+/// Tokens of a live activity record, summed as in [`Usage`].
+pub fn activity_tokens(a: &Activity) -> i64 {
+    a.tokens as i64
+}
+
+/// Seconds since the last agent event, or `None` if the worker reported none.
+pub fn activity_idle_sec(a: &Activity, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    a.last_event_unix.map(|t| (now.timestamp() - t).max(0))
+}
+
+/// `нет активности N мин` when a task in the `agent` phase has been silent
+/// longer than `stall_warn_min`. Other phases produce no agent events.
+pub fn stall_warning(
+    a: &Activity,
+    now: chrono::DateTime<chrono::Utc>,
+    stall_warn_min: u64,
+) -> Option<String> {
+    if a.phase != "agent" {
+        return None;
+    }
+    let idle = activity_idle_sec(a, now)?;
+    (idle > (stall_warn_min as i64) * 60).then(|| format!("нет активности {} мин", idle / 60))
+}
+
+/// `· <phase> · шаг N · <seconds> с назад` for running tasks, plus a stall warning.
+pub fn activity_suffix(
+    a: &Activity,
+    now: chrono::DateTime<chrono::Utc>,
+    stall_warn_min: u64,
+) -> String {
+    let mut s = String::new();
+    if !a.phase.is_empty() {
+        let _ = write!(s, " · {}", a.phase);
+    }
+    let _ = write!(s, " · шаг {}", a.steps);
+    if let Some(idle) = activity_idle_sec(a, now) {
+        if let Some(warn) = stall_warning(a, now, stall_warn_min) {
+            let _ = write!(s, " · {warn}");
+        } else {
+            let _ = write!(s, " · {idle} с назад");
+        }
+    }
+    s
+}
+
 pub fn tail_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let start = lines.len().saturating_sub(n);
     lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use cluster_protocol::Activity;
+
+    #[test]
+    fn activity_suffix_and_stall() {
+        let now = Utc.timestamp_opt(10_000, 0).unwrap();
+        let a = Activity {
+            phase: "agent".into(),
+            last_line: Some("▸ bash cargo test".into()),
+            last_event_unix: Some(10_000 - 30),
+            steps: 3,
+            tokens: 1200,
+            tail: vec![],
+        };
+        assert_eq!(activity_tokens(&a), 1200);
+        assert_eq!(
+            activity_suffix(&a, now, 10),
+            " · agent · шаг 3 · 30 с назад"
+        );
+        assert_eq!(stall_warning(&a, now, 10), None);
+        let silent = Activity {
+            last_event_unix: Some(10_000 - 11 * 60),
+            ..a.clone()
+        };
+        assert_eq!(
+            stall_warning(&silent, now, 10).as_deref(),
+            Some("нет активности 11 мин")
+        );
+        assert_eq!(
+            activity_suffix(&silent, now, 10),
+            " · agent · шаг 3 · нет активности 11 мин"
+        );
+        let verifying = Activity {
+            phase: "verify".into(),
+            last_event_unix: Some(10_000 - 11 * 60),
+            ..a
+        };
+        assert_eq!(stall_warning(&verifying, now, 10), None);
+        assert_eq!(
+            activity_suffix(&verifying, now, 10),
+            " · verify · шаг 3 · 660 с назад"
+        );
+    }
 }

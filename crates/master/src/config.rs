@@ -36,6 +36,9 @@ pub struct Config {
     /// A worker is shown offline after this long without a heartbeat.
     #[serde(default = "default_worker_offline_sec")]
     pub worker_offline_sec: i64,
+    /// A running task with no agent event for this many minutes is marked stalled.
+    #[serde(default = "default_stall_warn_min")]
+    pub stall_warn_min: u64,
     /// Upper bound for a blocking `wait_tasks`, so a tool call never outlives the
     /// client's (or a proxy's) timeout.
     #[serde(default = "default_max_wait_sec")]
@@ -106,6 +109,9 @@ fn default_lease_sec() -> i64 {
 }
 fn default_worker_offline_sec() -> i64 {
     45
+}
+fn default_stall_warn_min() -> u64 {
+    10
 }
 fn default_max_task_wait_min() -> u64 {
     180

@@ -113,10 +113,31 @@ pub struct BuildStatus {
     pub tools: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunningTask {
     pub task_id: i64,
     pub attempt: i32,
+    /// Live progress of the run; `None` for old workers that do not report it.
+    #[serde(default)]
+    pub activity: Option<Activity>,
+}
+
+/// Live progress of one running task, sent with every heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    /// `building image`, `cloning`, `agent`, `verify` or `pushing`.
+    pub phase: String,
+    /// Last rendered log line (tool call, message or reasoning).
+    pub last_line: Option<String>,
+    /// Unix time (seconds) of the last agent event.
+    pub last_event_unix: Option<i64>,
+    /// `step_finish` events so far.
+    pub steps: u32,
+    /// Tokens so far, summed as in [`Usage`].
+    pub tokens: u64,
+    /// Last ~30 rendered lines, each cut to 300 chars.
+    #[serde(default)]
+    pub tail: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
