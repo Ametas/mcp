@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::RefusalTracker;
 use crate::agent_output;
 use crate::config::{Config, Isolation, OutputFormat, Secrets};
 use crate::images::Images;
@@ -41,6 +42,9 @@ pub struct Runner<'a> {
     pub cfg: &'a Config,
     pub secrets: &'a Secrets,
     pub http: &'a reqwest::Client,
+    /// Id of this worker process, sent with git-token requests.
+    pub instance: &'a str,
+    pub refusal: &'a RefusalTracker,
     pub a: &'a Assignment,
     pub cancel: CancellationToken,
     pub shutdown: CancellationToken,
@@ -406,6 +410,7 @@ impl Runner<'_> {
         );
         let req = GitTokenRequest {
             worker: self.cfg.name.clone(),
+            instance: self.instance.to_string(),
             task_id: self.a.task_id,
             attempt: self.a.attempt,
         };
@@ -425,6 +430,16 @@ impl Runner<'_> {
                 .await;
             let retry_reason = match res {
                 Ok(r) if r.status().is_success() => break r,
+                // Another live process owns this worker name: this run is not ours.
+                Ok(r) if r.status() == reqwest::StatusCode::CONFLICT => {
+                    self.refusal.note(&self.cfg.name);
+                    let msg = format!(
+                        "git token: HTTP {}: {}",
+                        r.status(),
+                        r.text().await.unwrap_or_default()
+                    );
+                    return Err(anyhow!(TokenRefused).context(msg));
+                }
                 // The task was cancelled or moved, or the worker is not trusted: final.
                 Ok(r) if r.status().is_client_error() => {
                     let msg = format!(

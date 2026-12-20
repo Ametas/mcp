@@ -354,6 +354,7 @@ function render(d) {
   document.getElementById("workers").innerHTML = d.workers.length ? d.workers.map(w => `
     <div class="card worker">
       <div class="name"><span class="dot" style="background:var(${w.online ? "--ok" : "--bad"})"></span>${esc(w.name)}</div>
+      ${w.conflict ? '<div><span class="badge s-failed">конфликт имён</span></div>' : ""}
       <div class="meta">${w.online ? "online" : "offline"} · heartbeat ${secs(w.last_seen_sec)} назад · v${esc(w.version)}</div>
       ${w.memory_capacity_mb != null ? `<div class="meta">память агентов ${gb(w.memory_used_mb)} из ${gb(w.memory_capacity_mb)}</div>` : ""}
       <div class="slots">${Array.from({length: w.slots_total}, (_, i) =>
