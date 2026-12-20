@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -21,7 +21,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::RefusalTracker;
-use crate::agent_output;
+use crate::agent_output::{self, ActivityTracker};
 use crate::config::{Config, Isolation, OutputFormat, Secrets};
 use crate::images::Images;
 
@@ -51,6 +51,8 @@ pub struct Runner<'a> {
     /// Cost and tokens of the agent run, filled while it streams events; kept
     /// even when the run is cancelled or times out (the money is spent anyway).
     pub usage: Arc<Mutex<Usage>>,
+    /// Live progress of the run, sent by the worker's heartbeat.
+    pub activity: Arc<Mutex<ActivityTracker>>,
     pub images: &'a Images,
 }
 
@@ -165,6 +167,7 @@ impl Runner<'_> {
         };
 
         // 1. Checkout.
+        self.activity.lock().unwrap().set_phase("cloning");
         let url = self.cfg.git.url.replace("{repo}", &a.repo);
         self.authed_git()
             .await?
@@ -210,6 +213,7 @@ impl Runner<'_> {
         let git_config = tokio::fs::read(repo.join(".git/config")).await?;
 
         // 2. Agent.
+        self.activity.lock().unwrap().set_phase("agent");
         // With an endpoint from the master the agent gets a generated OpenCode
         // config for it; otherwise the worker's own agent config applies.
         let model = match &a.llm {
@@ -321,6 +325,7 @@ impl Runner<'_> {
 
         // 4. Verify (after committing, so build artefacts never get committed).
         if let Some(cmd) = &a.verify_cmd {
+            self.activity.lock().unwrap().set_phase("verify");
             tokio::fs::create_dir_all(scratch.join("home")).await?;
             let argv = vec!["sh".to_string(), "-c".to_string(), cmd.clone()];
             let timeout = Duration::from_secs(self.cfg.agent.verify_timeout_min * 60);
@@ -343,6 +348,7 @@ impl Runner<'_> {
             });
         }
 
+        self.activity.lock().unwrap().set_phase("pushing");
         // 5. Describe the change, then push. The description comes first so the
         // agent's work reaches the report even if the push never succeeds.
         let base = git
@@ -559,7 +565,12 @@ impl Runner<'_> {
         let stdout = child.stdout.take().unwrap();
         let readers = [
             if agent_events && self.cfg.agent.output == OutputFormat::OpencodeJson {
-                tokio::spawn(pump_events(stdout, buf.clone(), self.usage.clone()))
+                tokio::spawn(pump_events(
+                    stdout,
+                    buf.clone(),
+                    self.usage.clone(),
+                    self.activity.clone(),
+                ))
             } else {
                 tokio::spawn(pump(stdout, buf.clone()))
             },
@@ -713,17 +724,36 @@ impl std::fmt::Display for Tail {
     }
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Reads the agent's JSON event stream line by line: usage goes to `usage`,
-/// a readable rendering to the log.
-async fn pump_events(r: impl AsyncRead + Unpin, buf: Arc<Mutex<Tail>>, usage: Arc<Mutex<Usage>>) {
+/// a readable rendering to the log and the live activity record.
+async fn pump_events(
+    r: impl AsyncRead + Unpin,
+    buf: Arc<Mutex<Tail>>,
+    usage: Arc<Mutex<Usage>>,
+    activity: Arc<Mutex<ActivityTracker>>,
+) {
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let rendered = agent_output::opencode_line(&line, &mut usage.lock().unwrap());
+        let (rendered, u) = {
+            let mut u = usage.lock().unwrap();
+            let r = agent_output::opencode_line(&line, &mut u);
+            (r, u.clone())
+        };
         if let Some(text) = rendered {
-            let mut b = buf.lock().unwrap();
-            b.push(text.as_bytes());
-            b.push(b"\n");
+            {
+                let mut b = buf.lock().unwrap();
+                b.push(text.as_bytes());
+                b.push(b"\n");
+            }
+            activity.lock().unwrap().record(&text, &u, unix_now());
         }
     }
 }

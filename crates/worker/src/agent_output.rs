@@ -5,7 +5,7 @@
 //! cost and tokens of `step_finish` events and turn the rest into a short,
 //! readable log (the raw stream is mostly noise for a reviewer).
 
-use cluster_protocol::{ApiFormat, LlmEndpoint, Usage};
+use cluster_protocol::{Activity, ApiFormat, LlmEndpoint, Usage};
 use serde_json::{Value, json};
 
 /// Provider id the generated config registers; the model is `cluster/<model>`.
@@ -65,6 +65,64 @@ pub fn opencode_config(llm: &LlmEndpoint) -> Value {
     })
 }
 
+/// Rendered lines kept in the live activity tail.
+pub const TAIL_LINES: usize = 30;
+/// Max characters of one rendered tail line.
+pub const TAIL_LINE_CHARS: usize = 300;
+/// Max characters of a reasoning/text block in a rendered line.
+pub const BLOCK_CHARS: usize = 200;
+
+/// Cuts `s` to at most `max` characters (not bytes).
+pub fn cut_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Live progress of one running task, updated from the agent's event stream.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityTracker {
+    activity: Activity,
+}
+
+impl ActivityTracker {
+    /// Starts at `building image`.
+    pub fn new() -> Self {
+        Self {
+            activity: Activity {
+                phase: "building image".into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn set_phase(&mut self, phase: &str) {
+        self.activity.phase = phase.to_string();
+    }
+
+    /// Records one rendered agent line at `now` (unix seconds).
+    pub fn record(&mut self, line: &str, usage: &Usage, now: i64) {
+        let line = cut_chars(line, TAIL_LINE_CHARS);
+        self.activity.last_line = Some(line.clone());
+        self.activity.last_event_unix = Some(now);
+        self.activity.steps = usage.steps;
+        self.activity.tokens = usage.input_tokens
+            + usage.output_tokens
+            + usage.reasoning_tokens
+            + usage.cache_read_tokens
+            + usage.cache_write_tokens;
+        if self.activity.tail.len() >= TAIL_LINES {
+            self.activity.tail.remove(0);
+        }
+        self.activity.tail.push(line);
+    }
+
+    pub fn snapshot(&self) -> Activity {
+        self.activity.clone()
+    }
+}
+
 /// Handles one line of agent output. Updates `usage` and returns the text to
 /// keep in the log, if any.
 pub fn opencode_line(line: &str, usage: &mut Usage) -> Option<String> {
@@ -91,13 +149,19 @@ pub fn opencode_line(line: &str, usage: &mut Usage) -> Option<String> {
             usage.cache_write_tokens += n("/tokens/cache/write");
             None
         }
-        "text" => str_at(part, "/text").filter(|t| !t.trim().is_empty()),
+        "text" => str_at(part, "/text")
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!("💬 {}", cut_chars(t.trim(), BLOCK_CHARS))),
+        "reasoning" => str_at(part, "/text")
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!("💭 {}", cut_chars(t.trim(), BLOCK_CHARS))),
         "tool_use" => {
             let tool = str_at(part, "/tool").unwrap_or_else(|| "tool".into());
             let title = str_at(part, "/state/title")
                 .or_else(|| str_at(part, "/state/input/command"))
                 .or_else(|| str_at(part, "/state/input/filePath"))
                 .unwrap_or_default();
+            let title = cut_chars(&title, BLOCK_CHARS);
             let mut s = format!("▸ {tool} {title}").trim_end().to_string();
             if str_at(part, "/state/status").as_deref() == Some("error") {
                 let e = str_at(part, "/state/error").unwrap_or_default();
@@ -112,7 +176,7 @@ pub fn opencode_line(line: &str, usage: &mut Usage) -> Option<String> {
                 .unwrap_or_else(|| "unknown error".into());
             Some(format!("ERROR: {msg}"))
         }
-        // step_start, reasoning and anything new: not useful in the log.
+        // step_start and anything new: not useful in the log.
         _ => None,
     }
 }
@@ -199,7 +263,7 @@ mod tests {
             vec![
                 "▸ bash cargo test",
                 "▸ edit src/a.rs  ✗ no match",
-                "Done.",
+                "💬 Done.",
                 "ERROR: rate limited",
                 "plain line"
             ]
@@ -211,5 +275,50 @@ mod tests {
             (1500, 300, 50)
         );
         assert_eq!((u.cache_read_tokens, u.cache_write_tokens), (1200, 10));
+    }
+
+    #[test]
+    fn renders_reasoning_and_cuts_blocks() {
+        let mut u = Usage::default();
+        let long = "x".repeat(500);
+        let line = format!(r#"{{"type":"reasoning","part":{{"text":"{long}"}}}}"#);
+        let r = opencode_line(&line, &mut u).unwrap();
+        assert!(r.starts_with("💭 "));
+        assert_eq!(r.chars().count(), 2 + BLOCK_CHARS);
+        let text = format!(r#"{{"type":"text","part":{{"text":"{long}"}}}}"#);
+        let r = opencode_line(&text, &mut u).unwrap();
+        assert!(r.starts_with("💬 "));
+        assert_eq!(r.chars().count(), 2 + BLOCK_CHARS);
+    }
+
+    #[test]
+    fn activity_tracks_events_tail_and_cuts() {
+        let mut t = ActivityTracker::new();
+        assert_eq!(t.snapshot().phase, "building image");
+        t.set_phase("agent");
+        let mut u = Usage::default();
+        for i in 0..40 {
+            let ev = format!(
+                r#"{{"type":"tool_use","part":{{"tool":"bash","state":{{"status":"completed","title":"cmd {i}"}}}}}}"#
+            );
+            let line = opencode_line(&ev, &mut u).unwrap();
+            t.record(&line, &u, 1000 + i);
+        }
+        let fin = r#"{"type":"step_finish","part":{"cost":0.01,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":10,"write":2}}}}"#;
+        assert!(opencode_line(fin, &mut u).is_none());
+        t.record(&"y".repeat(400), &u, 2000);
+        let a = t.snapshot();
+        assert_eq!(a.phase, "agent");
+        assert_eq!(a.steps, 1);
+        assert_eq!(a.tokens, 137);
+        assert_eq!(a.last_event_unix, Some(2000));
+        assert_eq!(a.tail.len(), TAIL_LINES);
+        assert_eq!(a.tail.last().unwrap().chars().count(), TAIL_LINE_CHARS);
+        assert_eq!(
+            a.last_line.as_ref().unwrap().chars().count(),
+            TAIL_LINE_CHARS
+        );
+        assert_eq!(a.tail[0], "▸ bash cmd 11");
+        assert_eq!(a.tail[TAIL_LINES - 2], "▸ bash cmd 39");
     }
 }

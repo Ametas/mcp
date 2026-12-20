@@ -29,7 +29,10 @@ use serde::Deserialize;
 
 use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
-use crate::service::{AppState, fmt_cost, fmt_tokens, report_markdown, start_of_today, tail_lines};
+use crate::service::{
+    AppState, activity_idle_sec, activity_suffix, activity_tokens, fmt_cost, fmt_tokens,
+    report_markdown, stall_warning, start_of_today, tail_lines,
+};
 
 const INSTRUCTIONS: &str = "\
 AI cluster: delegate coding tasks to agents running on worker servers.
@@ -300,7 +303,7 @@ impl ClusterMcp {
                 .map_err(err)?,
         );
         for t in &active {
-            s.push_str(&task_line(t));
+            s.push_str(&task_line(t, now, self.st.cfg.stall_warn_min));
         }
         Ok(s)
     }
@@ -501,7 +504,11 @@ impl ClusterMcp {
         if rows.is_empty() {
             return Ok("Задач нет.".into());
         }
-        Ok(rows.iter().map(task_line).collect())
+        let now = Utc::now();
+        Ok(rows
+            .iter()
+            .map(|t| task_line(t, now, self.st.cfg.stall_warn_min))
+            .collect())
     }
 
     #[tool(
@@ -550,6 +557,37 @@ impl ClusterMcp {
         }
         if let Some(sha) = &t.merge_sha {
             let _ = writeln!(s, "Merge commit: {sha}");
+        }
+        let now = Utc::now();
+        if t.status() == TaskStatus::Running
+            && let Some(a) = &t.activity
+        {
+            let a = &a.0;
+            s.push_str("\nСейчас: ");
+            let _ = write!(s, "{}", a.phase);
+            if let Some(l) = &a.last_line {
+                let _ = write!(s, " · {}", l.trim());
+            }
+            let _ = write!(
+                s,
+                " · шаг {} · {} токенов",
+                a.steps,
+                fmt_tokens(activity_tokens(a))
+            );
+            if let Some(idle) = activity_idle_sec(a, now) {
+                let _ = write!(s, " · {idle} с назад");
+            }
+            s.push('\n');
+            if let Some(warn) = stall_warning(a, now, self.st.cfg.stall_warn_min) {
+                let _ = writeln!(s, "⚠ {warn}");
+            }
+            if p.include_log && !a.tail.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "\n### Лог агента (сейчас)\n```\n{}\n```",
+                    a.tail.join("\n")
+                );
+            }
         }
         let usage = db::task_usage(&self.st.db, t.id).await.map_err(err)?;
         if usage.runs > 0 {
@@ -817,7 +855,7 @@ async fn wait_for(
             }
             for id in ids {
                 match db::get_task(&st.db, *id).await.map_err(err)? {
-                    Some(t) => s.push_str(&task_line(&t)),
+                    Some(t) => s.push_str(&task_line(&t, Utc::now(), st.cfg.stall_warn_min)),
                     None => {
                         let _ = writeln!(s, "#{id}: нет такой задачи");
                     }
@@ -829,12 +867,15 @@ async fn wait_for(
     }
 }
 
-fn task_line(t: &TaskRow) -> String {
+fn task_line(t: &TaskRow, now: chrono::DateTime<Utc>, stall_warn_min: u64) -> String {
     let mut s = format!("#{} [{}] {}", t.id, t.status, t.title);
     if let Some(w) = &t.worker
         && t.status() == TaskStatus::Running
     {
         let _ = write!(s, " · {w}");
+        if let Some(a) = &t.activity {
+            s.push_str(&activity_suffix(&a.0, now, stall_warn_min));
+        }
     }
     if t.iteration > 1 {
         let _ = write!(s, " · итерация {}", t.iteration);

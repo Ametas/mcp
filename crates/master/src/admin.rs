@@ -19,7 +19,7 @@ use crate::auth;
 use crate::catalog::{self, KeyInput, SandboxInput};
 use crate::db;
 use crate::github_setup;
-use crate::service::{AppState, start_of_today};
+use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
 
 const PAGE: &str = include_str!("../static/index.html");
 
@@ -99,6 +99,20 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 .map(|v| v.passed);
             let files = t.report.as_ref().map(|r| r.0.files.len());
             let duration = t.report.as_ref().map(|r| r.0.duration_sec);
+            let running = t.status() == cluster_protocol::TaskStatus::Running;
+            let activity = t.activity.as_ref().filter(|_| running).map(|a| {
+                let a = &a.0;
+                json!({
+                    "phase": a.phase,
+                    "last_line": a.last_line,
+                    "last_event_unix": a.last_event_unix,
+                    "idle_sec": activity_idle_sec(a, now),
+                    "steps": a.steps,
+                    "tokens": a.tokens,
+                    "tail": a.tail,
+                    "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
+                })
+            });
             json!({
                 "id": t.id,
                 "title": t.title,
@@ -114,6 +128,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "duration_sec": duration,
                 "cost_usd": usage.map(|u| u.cost_usd()),
                 "tokens": usage.map(|u| u.tokens()),
+                "activity": activity,
                 "updated_at": t.updated_at,
                 "created_at": t.created_at,
             })

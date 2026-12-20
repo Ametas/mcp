@@ -18,15 +18,18 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+use crate::agent_output::ActivityTracker;
 use crate::config::{Config, Secrets};
 use crate::runner::Runner;
+
+type Running = (i32, CancellationToken, Arc<Mutex<ActivityTracker>>);
 
 struct Worker {
     cfg: Config,
     secrets: Secrets,
     http: reqwest::Client,
-    /// task id → (attempt, cancel token)
-    running: Mutex<HashMap<i64, (i32, CancellationToken)>>,
+    /// task id → (attempt, cancel token, live activity)
+    running: Mutex<HashMap<i64, Running>>,
     shutdown: CancellationToken,
     images: Arc<images::Images>,
     /// Random id of this process: two processes with one name are told apart by it.
@@ -147,9 +150,10 @@ impl Worker {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, (attempt, _))| RunningTask {
+            .map(|(id, (attempt, _, activity))| RunningTask {
                 task_id: *id,
                 attempt: *attempt,
+                activity: Some(activity.lock().unwrap().snapshot()),
             })
             .collect();
         let hb = Heartbeat {
@@ -180,7 +184,7 @@ impl Worker {
         {
             let running = self.running.lock().unwrap();
             for id in &r.cancel {
-                if let Some((_, token)) = running.get(id) {
+                if let Some((_, token, _)) = running.get(id) {
                     tracing::warn!(task = id, "master says stop");
                     token.cancel();
                 }
@@ -308,10 +312,11 @@ async fn claim_loop(w: Arc<Worker>) {
 
 async fn execute(w: &Worker, a: Assignment) {
     let cancel = CancellationToken::new();
+    let activity = Arc::new(Mutex::new(ActivityTracker::new()));
     w.running
         .lock()
         .unwrap()
-        .insert(a.task_id, (a.attempt, cancel.clone()));
+        .insert(a.task_id, (a.attempt, cancel.clone(), activity.clone()));
     tracing::info!(task = a.task_id, attempt = a.attempt, iteration = a.iteration, title = %a.title, "task claimed");
     let runner = Runner {
         cfg: &w.cfg,
@@ -323,6 +328,7 @@ async fn execute(w: &Worker, a: Assignment) {
         cancel,
         shutdown: w.shutdown.clone(),
         usage: Default::default(),
+        activity,
         images: &w.images,
     };
     let report = runner.run().await;
