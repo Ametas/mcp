@@ -201,7 +201,10 @@ impl Runner<'_> {
         if a.branch_exists {
             self.activity.lock().unwrap().set_phase("syncing");
             let base_ref = format!("origin/{}", a.base_branch);
-            let sync = sync_base(&git, &repo, &base_ref).await?;
+            // Authenticated: the clone is a partial one and the base branch's
+            // blobs are fetched lazily from origin during the merge.
+            let sync_git = self.authed_git().await?;
+            let sync = sync_base(&sync_git, &repo, &base_ref).await?;
             if let SyncResult::Conflicts { files } = &sync {
                 prompt = with_conflict_section(&prompt, &a.base_branch, files);
             }
@@ -359,15 +362,22 @@ impl Runner<'_> {
         self.activity.lock().unwrap().set_phase("pushing");
         // 5. Describe the change, then push. The description comes first so the
         // agent's work reaches the report even if the push never succeeds.
-        let base = git
+        // Authenticated too: in a partial clone the merge base's blobs may
+        // still have to be fetched from origin for the diff.
+        let diff_git = self.authed_git().await?;
+        let base = diff_git
             .run(
                 &repo,
                 &["merge-base", &format!("origin/{}", a.base_branch), "HEAD"],
             )
             .await?;
         let base = base.trim();
-        report.files = parse_numstat(&git.run(&repo, &["diff", "--numstat", base, "HEAD"]).await?);
-        let diff = git.run(&repo, &["diff", base, "HEAD"]).await?;
+        report.files = parse_numstat(
+            &diff_git
+                .run(&repo, &["diff", "--numstat", base, "HEAD"])
+                .await?,
+        );
+        let diff = diff_git.run(&repo, &["diff", base, "HEAD"]).await?;
         let max = self.cfg.max_diff_kb * 1024;
         report.diff_truncated = diff.len() > max;
         report.diff = truncate(&diff, max).to_string();
@@ -758,6 +768,10 @@ async fn sync_base(git: &Git<'_>, repo: &Path, base_ref: &str) -> Result<SyncRes
                 let _ = git.run(repo, &["merge", "--abort"]).await;
                 return Err(e);
             }
+            // Abort only after the merge attempt, which ran with credentials:
+            // the blobs it fetched stay in the local object store, so the
+            // agent's unauthenticated `git merge origin/<base>` can resolve
+            // the conflicts without fetching from origin.
             git.run(repo, &["merge", "--abort"]).await?;
             Ok(SyncResult::Conflicts { files })
         }
