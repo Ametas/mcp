@@ -344,8 +344,8 @@ impl Runner<'_> {
             });
         }
 
-        // 5. Describe the change, then push. The description comes first so the
         self.activity.lock().unwrap().set_phase("pushing");
+        // 5. Describe the change, then push. The description comes first so the
         // agent's work reaches the report even if the push never succeeds.
         let base = git
             .run(

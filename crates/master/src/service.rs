@@ -354,12 +354,16 @@ pub fn activity_idle_sec(a: &Activity, now: chrono::DateTime<chrono::Utc>) -> Op
     a.last_event_unix.map(|t| (now.timestamp() - t).max(0))
 }
 
-/// `нет активности N мин` when the task has been silent longer than `stall_warn_min`.
+/// `нет активности N мин` when a task in the `agent` phase has been silent
+/// longer than `stall_warn_min`. Other phases produce no agent events.
 pub fn stall_warning(
     a: &Activity,
     now: chrono::DateTime<chrono::Utc>,
     stall_warn_min: u64,
 ) -> Option<String> {
+    if a.phase != "agent" {
+        return None;
+    }
     let idle = activity_idle_sec(a, now)?;
     (idle > (stall_warn_min as i64) * 60).then(|| format!("нет активности {} мин", idle / 60))
 }
@@ -416,7 +420,7 @@ mod tests {
         assert_eq!(stall_warning(&a, now, 10), None);
         let silent = Activity {
             last_event_unix: Some(10_000 - 11 * 60),
-            ..a
+            ..a.clone()
         };
         assert_eq!(
             stall_warning(&silent, now, 10).as_deref(),
@@ -425,6 +429,16 @@ mod tests {
         assert_eq!(
             activity_suffix(&silent, now, 10),
             " · agent · шаг 3 · нет активности 11 мин"
+        );
+        let verifying = Activity {
+            phase: "verify".into(),
+            last_event_unix: Some(10_000 - 11 * 60),
+            ..a
+        };
+        assert_eq!(stall_warning(&verifying, now, 10), None);
+        assert_eq!(
+            activity_suffix(&verifying, now, 10),
+            " · verify · шаг 3 · 660 с назад"
         );
     }
 }
