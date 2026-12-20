@@ -207,7 +207,9 @@ const numOrNull = v => v === "" ? null : Number(v);
 
 let lastCatalog = "";
 function renderCatalog(d) {
-  const key = JSON.stringify([d.keys, d.sandboxes, d.models, d.currency, d.builds]);
+  const building = d.builds.some(b => b.state === "building");
+  // Re-render every tick while a build runs, so its elapsed time moves.
+  const key = JSON.stringify([d.keys, d.sandboxes, d.models, d.currency, d.builds]) + (building ? ":" + Math.floor(Date.now() / 5000) : "");
   if (key === lastCatalog) return;
   lastCatalog = key;
   state = { keys: d.keys, sandboxes: d.sandboxes, currency: d.currency };
@@ -251,10 +253,20 @@ function renderCatalog(d) {
 
 function buildCell(bs) {
   if (!bs.length) return '<span class="muted">—</span>';
+  const now = Math.floor(Date.now() / 1000);
   return bs.map(b => {
     const [cls, mark] = b.state === "ready" ? ["s-merged", "✓"] : b.state === "building" ? ["s-running", "⏳"] : ["s-failed", "✗"];
-    const title = b.state === "failed" ? (b.error || "") : (b.tools || "");
-    return `<div class="build ${cls}" title="${esc(title)}">${mark} ${esc(b.worker)}</div>`;
+    let text = `${mark} ${esc(b.worker)}`;
+    let title = "";
+    if (b.state === "building") {
+      if (b.started_at_unix != null) text += " · " + secs(Math.max(0, now - b.started_at_unix));
+      title = b.last_line || "";
+    } else if (b.state === "failed") {
+      title = [b.duration_sec != null ? "сборка " + secs(b.duration_sec) : "", b.error || ""].filter(Boolean).join(" · ");
+    } else {
+      title = [b.tools || "", b.duration_sec != null ? "сборка " + secs(b.duration_sec) : ""].filter(Boolean).join(" · ");
+    }
+    return `<div class="build ${cls}" title="${esc(title)}">${text}</div>`;
   }).join("");
 }
 
