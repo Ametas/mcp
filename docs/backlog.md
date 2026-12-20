@@ -143,6 +143,51 @@ builds are not logged at all. Make builds observable on the worker and in the ad
 
 ---
 
+## 4. Живой прогресс агента
+
+**title:** Live progress of running agents in get_task, cluster_status and the admin
+
+**spec:**
+
+While an agent runs, the cluster knows nothing about it until the final report: to see
+whether it works or hangs one has to log into the worker and read `docker logs`. Send a
+short live view of each run to the master.
+
+- Worker (`crates/worker/src/runner.rs`, `pump_events`, and `crates/worker/src/main.rs`):
+  per running task keep a small activity record, updated from the agent's event stream:
+  the last rendered log line (tool call or text), the time of the last event, the number of
+  `step_finish` events so far and the tokens so far (sum, as in `Usage`), plus the last ~30
+  rendered lines. Also record the phase: `building image`, `cloning`, `agent`, `verify`,
+  `pushing`.
+- Protocol (`crates/protocol/src/lib.rs`): `RunningTask` gets
+  `#[serde(default)] activity: Option<Activity>` with `phase`, `last_line`,
+  `last_event_unix`, `steps`, `tokens`, `tail: Vec<String>` (at most 30 lines, each cut to
+  300 chars). Sent with every heartbeat.
+- Master: store it per task (new migration: an `activity` JSONB column on `tasks`, cleared
+  when the task leaves `running`). The heartbeat already knows which tasks the worker runs.
+- `get_task` (MCP) for a running task: a "Сейчас" block — phase, last line, steps, tokens,
+  and how long ago the last event was; with `include_log: true` also the tail.
+  `cluster_status` and `list_tasks`: for running tasks append `· <phase> · шаг N · <seconds> с назад`.
+- Stall warning: if a running task had no agent event for more than `stall_warn_min`
+  (master config, default 10), `get_task`, `cluster_status` and the admin say
+  "нет активности N мин" so the orchestrator can cancel it.
+- Admin (`crates/master/static/index.html`): for running tasks show phase and last line under
+  the title; the full tail in a tooltip.
+
+**acceptance:**
+
+- During a run, `get_task` shows the agent's latest action and step count, updated within one
+  heartbeat interval.
+- A run whose agent has been silent longer than `stall_warn_min` is marked as stalled in
+  `get_task`, `cluster_status` and the admin.
+- When the task finishes, the activity is cleared and the normal report is shown.
+- Old workers without `activity` keep working (no live view for them).
+- Unit tests for the activity record (updating from events, tail length and line cuts).
+
+**verify_cmd:** the common check above.
+
+---
+
 ## Потом
 
 - Доработка поверх свежего `main`: перед новой итерацией агента воркер делает rebase (или

@@ -99,10 +99,22 @@ pub struct AgentConfig {
     /// (API keys for the model provider). Values never appear on a command line.
     #[serde(default)]
     pub env: Vec<String>,
+    /// Hard CPU cap per agent container (cores).
     #[serde(default = "default_cpus")]
     pub cpus: f64,
+    /// CPU weight under contention (Docker default for other containers: 1024).
+    /// Lower = the server's own processes win when CPU is scarce; when it is
+    /// idle the agent still gets up to `cpus`.
+    #[serde(default = "default_cpu_shares")]
+    pub cpu_shares: u32,
+    /// Hard memory cap per agent container. Keep `slots * memory_mb` well below
+    /// the server's RAM.
     #[serde(default = "default_memory_mb")]
     pub memory_mb: u64,
+    /// OOM priority of agent processes (-1000..1000). Positive: if the server
+    /// runs out of memory, the kernel kills agents before the server's own processes.
+    #[serde(default = "default_oom_score_adj")]
+    pub oom_score_adj: i32,
     /// Docker network for agent containers.
     #[serde(default = "default_network")]
     pub network: String,
@@ -173,6 +185,12 @@ fn default_output() -> OutputFormat {
 fn default_cpus() -> f64 {
     1.5
 }
+fn default_cpu_shares() -> u32 {
+    256
+}
+fn default_oom_score_adj() -> i32 {
+    500
+}
 fn default_memory_mb() -> u64 {
     2048
 }
@@ -197,6 +215,12 @@ impl Config {
             toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
         if cfg.slots == 0 {
             bail!("slots must be at least 1");
+        }
+        if !(2..=262_144).contains(&cfg.agent.cpu_shares) {
+            bail!("agent.cpu_shares must be between 2 and 262144");
+        }
+        if !(-1000..=1000).contains(&cfg.agent.oom_score_adj) {
+            bail!("agent.oom_score_adj must be between -1000 and 1000");
         }
         if cfg.agent.command.is_empty() {
             bail!("agent.command is empty");

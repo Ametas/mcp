@@ -24,8 +24,12 @@ default_model = "deepseek/deepseek-flash"   # list: opencode models deepseek
 # Model, image and key come from the task's sandbox and the master's keys.
 # These three apply only to tasks without a sandbox:
 env = ["DEEPSEEK_API_KEY"]             # passed from the worker's environment into the container
-cpus = 1.5
+# Resources per agent container. With `slots` agents at once, keep
+# slots * memory_mb well below the server's RAM (8 GB, 2 slots: 3072).
+cpus = 1.5                             # hard cap, cores
+cpu_shares = 256                       # weight under contention (others: 1024) = low priority
 memory_mb = 2048
+oom_score_adj = 500                    # if RAM runs out, the kernel kills agents first
 network = "bridge"
 verify_timeout_min = 15
 build_timeout_min = 30                 # limit for building one sandbox image
