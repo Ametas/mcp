@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use cluster_protocol::{Activity, Assignment, LlmEndpoint, Outcome, Report, TaskStatus};
+use cluster_protocol::{
+    Activity, Assignment, LlmEndpoint, Outcome, Report, TaskStatus, TokenStats,
+};
 use tokio::sync::Notify;
 
 use crate::catalog;
@@ -272,6 +274,9 @@ pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
                 .unwrap_or_default()
         );
     }
+    if let Some(ts) = &r.token_stats {
+        s.push_str(&token_stats_markdown(ts));
+    }
     if task.iteration == 1 {
         let _ = writeln!(s, "\n### Постановка\n\n{}", task.spec.trim());
         if !task.acceptance.0.is_empty() {
@@ -319,6 +324,67 @@ pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
     }
     if r.files.len() > 60 {
         let _ = writeln!(s, "- … и ещё {}", r.files.len() - 60);
+    }
+    s
+}
+
+/// Compact "where the tokens went" section for [`report_markdown`].
+fn token_stats_markdown(ts: &TokenStats) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "\n### Куда ушли токены\n");
+    let _ = writeln!(
+        s,
+        "Шагов {} · база {} · в среднем {} · макс {}",
+        ts.steps,
+        fmt_tokens(ts.base_context as i64),
+        fmt_tokens(ts.avg_context as i64),
+        fmt_tokens(ts.max_context as i64)
+    );
+    for c in ts.top_calls.iter().take(5) {
+        let label = if c.label.is_empty() {
+            c.tool.clone()
+        } else {
+            format!("{} {}", c.tool, c.label)
+        };
+        let _ = writeln!(
+            s,
+            "- `{}` — {} ток. × {} шагов ≈ {} ток.",
+            label.replace('`', "'"),
+            fmt_tokens(c.est_tokens as i64),
+            c.carried_steps,
+            fmt_tokens(c.est_paid_tokens as i64)
+        );
+    }
+    if !ts.by_tool.is_empty() {
+        let parts: Vec<String> = ts
+            .by_tool
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}: {} выз., {} симв., ≈ {} ток.",
+                    t.tool,
+                    t.calls,
+                    fmt_tokens(t.chars as i64),
+                    fmt_tokens(t.est_paid_tokens as i64)
+                )
+            })
+            .collect();
+        let _ = writeln!(s, "По инструментам: {}", parts.join("; "));
+    }
+    if !ts.rereads.is_empty() {
+        let parts: Vec<String> = ts
+            .rereads
+            .iter()
+            .map(|f| {
+                format!(
+                    "`{}` ×{}{}",
+                    f.path.replace('`', "'"),
+                    f.count,
+                    if f.partial { " (частями)" } else { "" }
+                )
+            })
+            .collect();
+        let _ = writeln!(s, "Перечитывания: {}", parts.join(", "));
     }
     s
 }
@@ -548,8 +614,104 @@ mod tests {
             usage: None,
             base_sync: Some("conflicts: a.rs, b.rs".into()),
             memory_peak_mb: None,
+            token_stats: None,
         };
         let md = report_markdown(&task, &r, "$");
         assert!(md.contains("Синхронизация с базовой веткой: conflicts: a.rs, b.rs"));
+    }
+
+    #[test]
+    fn report_shows_token_stats_only_when_present() {
+        use cluster_protocol::{RereadFile, TokenStats, ToolCallStat, ToolTotal};
+        let now = Utc.timestamp_opt(10_000, 0).unwrap();
+        let task = TaskRow {
+            id: 1,
+            title: "t".into(),
+            repo: "o/r".into(),
+            base_branch: "main".into(),
+            branch: "agent/task-1".into(),
+            spec: String::new(),
+            acceptance: sqlx::types::Json(vec![]),
+            verify_cmd: None,
+            model: None,
+            timeout_sec: 60,
+            priority: 0,
+            status: "review".into(),
+            failure_reason: None,
+            worker: None,
+            attempt: 1,
+            iteration: 2,
+            lease_until: None,
+            head_sha: None,
+            pr_number: None,
+            pr_url: None,
+            merge_sha: None,
+            report: None,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            finished_at: None,
+            sandbox: None,
+            key_id: None,
+            pinned_worker: None,
+            activity: None,
+            memory_mb: None,
+            memory_peak_mb: None,
+        };
+        let mut r = Report {
+            task_id: 1,
+            attempt: 1,
+            iteration: 2,
+            worker: "w".into(),
+            outcome: Outcome::Pushed,
+            head_sha: None,
+            agent_summary: None,
+            agent_exit_code: None,
+            agent_log_tail: String::new(),
+            files: vec![],
+            diff: String::new(),
+            diff_truncated: false,
+            verify: None,
+            error: None,
+            duration_sec: 0,
+            model: None,
+            usage: None,
+            base_sync: None,
+            memory_peak_mb: None,
+            token_stats: None,
+        };
+        assert!(!report_markdown(&task, &r, "$").contains("Куда ушли токены"));
+        r.token_stats = Some(TokenStats {
+            steps: 4,
+            base_context: 1600,
+            max_context: 5000,
+            avg_context: 3000,
+            top_calls: vec![ToolCallStat {
+                tool: "bash".into(),
+                label: "cargo test".into(),
+                chars: 8000,
+                est_tokens: 2000,
+                step: 1,
+                carried_steps: 2,
+                est_paid_tokens: 4000,
+            }],
+            by_tool: vec![ToolTotal {
+                tool: "bash".into(),
+                calls: 1,
+                chars: 8000,
+                est_paid_tokens: 4000,
+            }],
+            rereads: vec![RereadFile {
+                path: "src/a.rs".into(),
+                count: 2,
+                partial: true,
+            }],
+        });
+        let md = report_markdown(&task, &r, "$");
+        assert!(md.contains("### Куда ушли токены"));
+        assert!(md.contains("Шагов 4 · база 1.6k · в среднем 3.0k · макс 5.0k"));
+        assert!(md.contains("`bash cargo test` — 2.0k ток. × 2 шагов ≈ 4.0k ток."));
+        assert!(md.contains("bash: 1 выз."));
+        assert!(md.contains("`src/a.rs` ×2 (частями)"));
     }
 }

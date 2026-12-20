@@ -439,6 +439,7 @@ async fn execute(w: &Worker, a: Assignment) {
         shutdown: w.shutdown.clone(),
         usage: Default::default(),
         activity,
+        token_stats: Default::default(),
         memory,
         images: &w.images,
     };

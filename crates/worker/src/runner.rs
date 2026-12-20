@@ -54,6 +54,8 @@ pub struct Runner<'a> {
     pub usage: Arc<Mutex<Usage>>,
     /// Live progress of the run, sent by the worker's heartbeat.
     pub activity: Arc<Mutex<ActivityTracker>>,
+    /// Per-step context and per-tool-call token breakdown, filled from events.
+    pub token_stats: Arc<Mutex<agent_output::TokenStatsAccumulator>>,
     /// Memory of the agent container (current/peak), sampled by the heartbeat;
     /// `None` when isolation is "none" (there is nothing to sample).
     pub memory: Option<Arc<MemoryTracker>>,
@@ -97,6 +99,7 @@ impl Runner<'_> {
             usage: None,
             base_sync: None,
             memory_peak_mb: None,
+            token_stats: None,
         };
         let res = self.run_inner(&ws, &mut report).await;
         report.duration_sec = started.elapsed().as_secs();
@@ -105,6 +108,7 @@ impl Runner<'_> {
         }
         let usage = self.usage.lock().unwrap().clone();
         report.usage = (!usage.is_empty()).then_some(usage);
+        report.token_stats = self.token_stats.lock().unwrap().clone().finish();
         // Work that never reached the remote stays on disk, so it can be recovered.
         let unpushed = res.is_err() && !report.files.is_empty() && report.head_sha.is_none();
         if unpushed {
@@ -618,6 +622,7 @@ impl Runner<'_> {
                     buf.clone(),
                     self.usage.clone(),
                     self.activity.clone(),
+                    self.token_stats.clone(),
                 ))
             } else {
                 tokio::spawn(pump(stdout, buf.clone()))
@@ -958,6 +963,7 @@ async fn pump_events(
     buf: Arc<Mutex<Tail>>,
     usage: Arc<Mutex<Usage>>,
     activity: Arc<Mutex<ActivityTracker>>,
+    token_stats: Arc<Mutex<agent_output::TokenStatsAccumulator>>,
 ) {
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(r).lines();
@@ -965,6 +971,7 @@ async fn pump_events(
         let (rendered, u) = {
             let mut u = usage.lock().unwrap();
             let r = agent_output::opencode_line(&line, &mut u);
+            token_stats.lock().unwrap().feed(&line);
             (r, u.clone())
         };
         if let Some(text) = rendered {

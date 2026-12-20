@@ -231,6 +231,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
             "model": r.model,
             "usage": r.usage,
             "memory_peak_mb": r.memory_peak_mb,
+            "token_stats": r.token_stats,
         })
     });
     let usage = db::task_usage(&st.db, id).await?;
