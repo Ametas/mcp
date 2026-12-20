@@ -74,6 +74,13 @@ async fn main() -> Result<()> {
         mcp_tasks: rmcp::task_manager::TaskManager::new(),
     };
 
+    // Workers could not heartbeat while the master was down: give every running
+    // task a full lease, so a restart of the master never re-queues live work.
+    let extended = db::extend_all_leases(&st.db, st.cfg.lease_sec).await?;
+    if extended > 0 {
+        tracing::info!("extended the leases of {extended} running task(s) after start");
+    }
+
     let shutdown = CancellationToken::new();
     tokio::spawn(reaper(st.clone(), shutdown.clone()));
 

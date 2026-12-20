@@ -48,11 +48,20 @@ pub fn render(
     let feedback = if feedback.is_empty() {
         String::new()
     } else {
-        let mut s = format!(
-            "\n## Review feedback\n\nThis is iteration {} of the task. The branch already contains the previous \
-             work. A reviewer looked at it and asked for the following changes; address all of them.\n",
-            task.iteration
-        );
+        let mut s = if task.head_sha.is_some() {
+            format!(
+                "\n## Review feedback\n\nThis is iteration {} of the task. The branch already contains the previous \
+                 work. A reviewer looked at it and asked for the following changes; address all of them.\n",
+                task.iteration
+            )
+        } else {
+            // The earlier attempt never reached the remote (it failed before pushing).
+            format!(
+                "\n## Earlier attempts\n\nThis is iteration {} of the task. The earlier work was not saved, so the \
+                 branch starts from the base branch again: do the whole task. Notes from the reviewer:\n",
+                task.iteration
+            )
+        };
         for f in feedback {
             s.push_str(&format!(
                 "\n### After iteration {}\n\n{}\n",

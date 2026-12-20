@@ -310,6 +310,17 @@ pub async fn heartbeat(db: &Db, hb: &Heartbeat, lease_sec: i64) -> sqlx::Result<
     .await
 }
 
+/// Gives every running task a fresh lease (used at master start-up).
+pub async fn extend_all_leases(db: &Db, lease_sec: i64) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE tasks SET lease_until = now() + make_interval(secs => $1) WHERE status = 'running'",
+    )
+    .bind(lease_sec as f64)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Re-queues (or fails) running tasks whose lease expired. Returns how many.
 pub async fn reap_expired(db: &Db, max_attempts: i32) -> sqlx::Result<u64> {
     let mut tx = db.begin().await?;

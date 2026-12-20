@@ -81,11 +81,29 @@ impl Runner<'_> {
         report.duration_sec = started.elapsed().as_secs();
         let usage = self.usage.lock().unwrap().clone();
         report.usage = (!usage.is_empty()).then_some(usage);
-        if !self.cfg.keep_workspaces
+        // Work that never reached the remote stays on disk, so it can be recovered.
+        let unpushed = res.is_err() && !report.files.is_empty() && report.head_sha.is_none();
+        if unpushed {
+            tracing::warn!(
+                task = self.a.task_id,
+                "keeping {}: the agent's changes were not pushed",
+                ws.display()
+            );
+        } else if !self.cfg.keep_workspaces
             && let Err(e) = remove_dir(&ws).await
         {
             tracing::warn!(task = self.a.task_id, "cleanup {}: {e:#}", ws.display());
         }
+        let res = res.map_err(|e| {
+            if unpushed {
+                e.context(format!(
+                    "изменения агента не отправлены; они в отчёте (get_diff) и на воркере в {}",
+                    ws.join("repo").display()
+                ))
+            } else {
+                e
+            }
+        });
         match res {
             Ok(()) => Some(report),
             Err(e)
@@ -321,20 +339,8 @@ impl Runner<'_> {
             });
         }
 
-        // 5. Push and describe the change.
-        self.authed_git()
-            .await?
-            .run(
-                &repo,
-                &[
-                    "push",
-                    "-q",
-                    "origin",
-                    &format!("HEAD:refs/heads/{}", a.branch),
-                ],
-            )
-            .await?;
-        report.head_sha = Some(head);
+        // 5. Describe the change, then push. The description comes first so the
+        // agent's work reaches the report even if the push never succeeds.
         let base = git
             .run(
                 &repo,
@@ -347,8 +353,43 @@ impl Runner<'_> {
         let max = self.cfg.max_diff_kb * 1024;
         report.diff_truncated = diff.len() > max;
         report.diff = truncate(&diff, max).to_string();
+        let refspec = format!("HEAD:refs/heads/{}", a.branch);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            // A fresh token each time: the previous one may be what failed.
+            let pushed = match self.authed_git().await {
+                Ok(g) => g.run(&repo, &["push", "-q", "origin", &refspec]).await,
+                Err(e) => Err(e),
+            };
+            match pushed {
+                Ok(_) => break,
+                // Stopped, refused (the task is no longer ours) or out of attempts: give up.
+                Err(e)
+                    if e.downcast_ref::<StopErr>().is_some()
+                        || e.downcast_ref::<TokenRefused>().is_some()
+                        || attempt >= 3 =>
+                {
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(task = a.task_id, "push attempt {attempt} failed: {e:#}");
+                    self.pause(Duration::from_secs(15)).await?;
+                }
+            }
+        }
+        report.head_sha = Some(head);
         report.outcome = Outcome::Pushed;
         Ok(())
+    }
+
+    /// Sleeps, but gives up early if the run is stopped.
+    async fn pause(&self, d: Duration) -> Result<()> {
+        tokio::select! {
+            _ = tokio::time::sleep(d) => Ok(()),
+            _ = self.cancel.cancelled() => Err(StopErr(Stop::Cancelled).into()),
+            _ = self.shutdown.cancelled() => Err(StopErr(Stop::Shutdown).into()),
+        }
     }
 
     /// Git with a short-lived token from the master (GitHub App, this repository only).
@@ -368,22 +409,44 @@ impl Runner<'_> {
             task_id: self.a.task_id,
             attempt: self.a.attempt,
         };
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(&self.secrets.worker_token)
-            .timeout(Duration::from_secs(30))
-            .json(&req)
-            .send()
-            .await
-            .context("asking the master for a git token")?;
-        if !resp.status().is_success() {
-            bail!(
-                "git token: HTTP {}: {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+        // The master may be briefly away (a restart, a network blip): retry for
+        // about five minutes rather than throwing away the agent's work.
+        let mut delay = Duration::from_secs(2);
+        let mut attempt = 0;
+        let resp = loop {
+            attempt += 1;
+            let res = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.secrets.worker_token)
+                .timeout(Duration::from_secs(30))
+                .json(&req)
+                .send()
+                .await;
+            let retry_reason = match res {
+                Ok(r) if r.status().is_success() => break r,
+                // The task was cancelled or moved, or the worker is not trusted: final.
+                Ok(r) if r.status().is_client_error() => {
+                    let msg = format!(
+                        "git token: HTTP {}: {}",
+                        r.status(),
+                        r.text().await.unwrap_or_default()
+                    );
+                    return Err(anyhow!(TokenRefused).context(msg));
+                }
+                Ok(r) => format!("HTTP {}", r.status()),
+                Err(e) => format!("{e:#}"),
+            };
+            if attempt >= 9 {
+                bail!("asking the master for a git token: {retry_reason} ({attempt} attempts)");
+            }
+            tracing::warn!(
+                task = self.a.task_id,
+                "git token attempt {attempt}: {retry_reason}; retrying in {delay:?}"
             );
-        }
+            self.pause(delay).await?;
+            delay = (delay * 2).min(Duration::from_secs(60));
+        };
         let t: GitTokenResponse = resp.json().await?;
         Ok(Git {
             token: Some(t.token),
@@ -524,6 +587,18 @@ struct ExecResult {
     timed_out: bool,
     output: String,
 }
+
+/// The master refused a git token: the task was cancelled or moved elsewhere.
+#[derive(Debug)]
+struct TokenRefused;
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the master refused a git token")
+    }
+}
+
+impl std::error::Error for TokenRefused {}
 
 #[derive(Debug)]
 struct StopErr(Stop);
