@@ -211,12 +211,18 @@ pub fn report_markdown(task: &TaskRow, r: &Report) -> String {
     if let Some(u) = &r.usage {
         let _ = writeln!(
             s,
-            "Прогон: {} · {} токенов (вход {}, выход {}, из кэша {}){}",
+            "Прогон: {} · {} токенов (вход {}, из них из кэша {}; выход {}){}",
             fmt_usd(u.cost_usd),
-            fmt_tokens((u.input_tokens + u.output_tokens + u.reasoning_tokens) as i64),
-            fmt_tokens(u.input_tokens as i64),
-            fmt_tokens((u.output_tokens + u.reasoning_tokens) as i64),
+            fmt_tokens(
+                (u.input_tokens
+                    + u.cache_read_tokens
+                    + u.cache_write_tokens
+                    + u.output_tokens
+                    + u.reasoning_tokens) as i64
+            ),
+            fmt_tokens((u.input_tokens + u.cache_read_tokens + u.cache_write_tokens) as i64),
             fmt_tokens(u.cache_read_tokens as i64),
+            fmt_tokens((u.output_tokens + u.reasoning_tokens) as i64),
             r.model
                 .as_deref()
                 .map(|m| format!(" · `{m}`"))

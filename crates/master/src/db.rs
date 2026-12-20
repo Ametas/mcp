@@ -484,6 +484,7 @@ pub struct UsageTotals {
     pub output_tokens: i64,
     pub reasoning_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
     pub runs: i64,
 }
 
@@ -491,8 +492,15 @@ impl UsageTotals {
     pub fn cost_usd(&self) -> f64 {
         self.cost_micro_usd as f64 / 1e6
     }
+    /// Every token the provider counted. OpenCode reports cached prompt
+    /// tokens separately from `input`, so they are added back here: providers
+    /// that sell token packages usually bill them too.
     pub fn tokens(&self) -> i64 {
-        self.input_tokens + self.output_tokens + self.reasoning_tokens
+        self.input_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
+            + self.output_tokens
+            + self.reasoning_tokens
     }
 }
 
@@ -501,6 +509,7 @@ const USAGE_SUMS: &str = "COALESCE(SUM(cost_micro_usd),0)::bigint AS cost_micro_
     COALESCE(SUM(output_tokens),0)::bigint AS output_tokens, \
     COALESCE(SUM(reasoning_tokens),0)::bigint AS reasoning_tokens, \
     COALESCE(SUM(cache_read_tokens),0)::bigint AS cache_read_tokens, \
+    COALESCE(SUM(cache_write_tokens),0)::bigint AS cache_write_tokens, \
     count(*) AS runs";
 
 /// Records one run's usage. Idempotent per (task, attempt, iteration), so a
