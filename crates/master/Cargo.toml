@@ -16,6 +16,7 @@ chrono.workspace = true
 cluster-protocol.workspace = true
 hex = "0.4.3"
 hmac = "0.13.0"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 reqwest.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

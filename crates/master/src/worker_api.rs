@@ -10,7 +10,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use cluster_protocol::{ClaimRequest, Heartbeat, HeartbeatResponse, Report};
+use cluster_protocol::{
+    ClaimRequest, GitTokenRequest, GitTokenResponse, Heartbeat, HeartbeatResponse, Report,
+};
 
 use crate::db;
 use crate::service::AppState;
@@ -23,6 +25,7 @@ pub fn router() -> Router<AppState> {
         .route("/heartbeat", post(heartbeat))
         .route("/claim", post(claim))
         .route("/report", post(report))
+        .route("/git-token", post(git_token))
 }
 
 struct ApiError(anyhow::Error);
@@ -80,4 +83,23 @@ async fn report(State(st): State<AppState>, Json(r): Json<Report>) -> Result<Sta
     tracing::info!(task = r.task_id, worker = %r.worker, outcome = ?r.outcome, "report");
     st.handle_report(r).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Mints a short-lived token for the task's repository, but only for the worker
+/// that currently runs this attempt.
+async fn git_token(
+    State(st): State<AppState>,
+    Json(r): Json<GitTokenRequest>,
+) -> Result<Response, ApiError> {
+    let Some(task) = db::get_task(&st.db, r.task_id).await? else {
+        return Ok((StatusCode::NOT_FOUND, "no such task").into_response());
+    };
+    let owns = task.status == "running"
+        && task.worker.as_deref() == Some(r.worker.as_str())
+        && task.attempt == r.attempt;
+    if !owns {
+        return Ok((StatusCode::FORBIDDEN, "task is not running on this worker").into_response());
+    }
+    let token = st.gh.worker_token(&task.repo).await?;
+    Ok(Json(GitTokenResponse { token }).into_response())
 }

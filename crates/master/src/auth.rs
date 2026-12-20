@@ -235,12 +235,12 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-const LOGIN_PAGE: &str = r#"<!DOCTYPE html>
+const LOGIN_PAGE: &str = r##"<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
 <title>AI Cluster — вход</title>
 <style>
-  :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --fg:#1d2330; --muted:#6b7385; --line:#e3e6ec; --bad:#c53030; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1a1e24; --fg:#e4e7ec; --muted:#8c94a5; --line:#2a3039; --bad:#fc8181; } }
+  :root { color-scheme: dark; --bg:#000; --card:#000; --fg:#e8e8ea; --muted:#8b8b90; --line:#1f1f23; --bad:#ff453a; }
   body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--fg);
          font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:28px 32px; text-align:center; max-width:380px; }
@@ -254,7 +254,7 @@ const LOGIN_PAGE: &str = r#"<!DOCTYPE html>
   <script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="{{bot}}"
           data-size="large" data-userpic="false" data-auth-url="/auth/telegram"></script>
 </div></body></html>
-"#;
+"##;
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod db;
 mod github;
+mod github_setup;
 mod mcp;
 mod prompt;
 mod service;
@@ -60,7 +61,7 @@ async fn main() -> Result<()> {
         }
         None => prompt::BUILTIN_TEMPLATE.to_string(),
     };
-    let gh = github::GitHub::new(&cfg.github_api, &secrets.github_token)?;
+    let gh = github::GitHub::load(db.clone(), &cfg.github_api, &cfg.github_web).await?;
     let st = AppState {
         db,
         cfg: Arc::new(cfg),
@@ -68,6 +69,7 @@ async fn main() -> Result<()> {
         gh,
         queued: Arc::new(Notify::new()),
         template: Arc::new(template),
+        oauth_states: Default::default(),
     };
 
     let shutdown = CancellationToken::new();

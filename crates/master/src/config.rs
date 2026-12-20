@@ -13,12 +13,12 @@ pub struct Config {
     /// Falls back to the `DATABASE_URL` environment variable.
     pub database_url: Option<String>,
 
-    /// Repositories agents may work on, as `owner/name`. Anything else is refused.
-    pub repos: Vec<String>,
-    /// Used when `submit_task` names no repository.
+    /// Public address of the master, e.g. `https://cluster.example.com`. Used
+    /// for the GitHub App's callback URLs.
+    pub public_url: Option<String>,
+    /// Used when `submit_task` names no repository. Repositories themselves are
+    /// whatever the GitHub App installation has access to.
     pub default_repo: Option<String>,
-    #[serde(default = "default_base_branch")]
-    pub default_base_branch: String,
     /// Prefix of the branches agents push to: `<prefix>/task-<id>-<slug>`.
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
@@ -47,6 +47,8 @@ pub struct Config {
 
     #[serde(default = "default_github_api")]
     pub github_api: String,
+    #[serde(default = "default_github_web")]
+    pub github_web: String,
     /// Delete the agent branch after a successful merge.
     #[serde(default = "default_true")]
     pub delete_branch_on_merge: bool,
@@ -78,9 +80,6 @@ fn default_session_days() -> i64 {
 fn default_listen() -> String {
     "0.0.0.0:8080".into()
 }
-fn default_base_branch() -> String {
-    "main".into()
-}
 fn default_branch_prefix() -> String {
     "agent".into()
 }
@@ -105,6 +104,9 @@ fn default_max_wait_sec() -> u64 {
 fn default_github_api() -> String {
     "https://api.github.com".into()
 }
+fn default_github_web() -> String {
+    "https://github.com".into()
+}
 fn default_true() -> bool {
     true
 }
@@ -115,14 +117,6 @@ impl Config {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let cfg: Config =
             toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        if cfg.repos.is_empty() {
-            bail!("`repos` must list at least one owner/name repository");
-        }
-        if let Some(d) = &cfg.default_repo
-            && !cfg.repos.contains(d)
-        {
-            bail!("default_repo {d} is not in `repos`");
-        }
         if let Some(tg) = &cfg.telegram
             && tg.allowed_ids.is_empty()
         {
@@ -147,8 +141,6 @@ pub struct Secrets {
     pub mcp_token: String,
     /// Bearer token workers send to `/api/worker/*`.
     pub worker_token: String,
-    /// Token used to open, comment on and merge PRs. Workers never see it.
-    pub github_token: String,
     pub admin: AdminAuth,
 }
 
@@ -187,7 +179,6 @@ impl Secrets {
         Ok(Self {
             mcp_token: need("CLUSTER_MCP_TOKEN", 16)?,
             worker_token: need("CLUSTER_WORKER_TOKEN", 16)?,
-            github_token: need("GITHUB_TOKEN", 1)?,
             admin,
         })
     }

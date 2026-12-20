@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::db;
+use crate::github_setup;
 use crate::service::AppState;
 
 const PAGE: &str = include_str!("../static/index.html");
@@ -22,6 +23,9 @@ pub fn router(st: AppState) -> Router<AppState> {
     let guarded = Router::new()
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/overview", get(overview))
+        .route("/github/connect", get(github_setup::connect))
+        .route("/github/callback", get(github_setup::callback))
+        .route("/github/setup", get(github_setup::setup))
         .route_layer(middleware::from_fn_with_state(st, auth::require_admin));
     Router::new()
         .route("/login", get(auth::login_page))
@@ -98,6 +102,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         .collect();
     Ok(
         json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
-               "telegram_login": auth::telegram_enabled(st) }),
+               "telegram_login": auth::telegram_enabled(st),
+               "github": github_setup::overview(st).await }),
     )
 }

@@ -26,6 +26,7 @@ use crate::service::{AppState, report_markdown, tail_lines};
 const INSTRUCTIONS: &str = "\
 AI cluster: delegate coding tasks to agents running on worker servers.
 You are the orchestrator. Agents never merge: each finished task is a PR that you review.
+Start with list_repos to see the repositories you can use.
 Loop: submit_task (one focused change, with acceptance criteria and a verify_cmd) → wait_tasks →
 get_task (agent report, files, verification) → get_diff for the files you need →
 merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.";
@@ -55,9 +56,9 @@ pub struct SubmitTask {
     /// Shell command run in the repository after the agent finishes, e.g. `cargo test`.
     /// Its result is part of the report.
     pub verify_cmd: Option<String>,
-    /// Repository as owner/name. Defaults to the cluster's default repository.
+    /// Repository as owner/name (see list_repos). May be omitted when only one is available.
     pub repo: Option<String>,
-    /// Branch to start from and to open the PR against. Default: the configured base branch.
+    /// Branch to start from and to open the PR against. Default: the repository's default branch.
     pub base_branch: Option<String>,
     /// Model override for the agent, e.g. "deepseek/deepseek-chat".
     pub model: Option<String>,
@@ -185,26 +186,48 @@ impl ClusterMcp {
     }
 
     #[tool(
+        description = "Repositories agents can work on: those the GitHub App installation has access to."
+    )]
+    async fn list_repos(&self) -> ToolResult {
+        let repos = self.st.gh.repos().await.map_err(err)?;
+        if repos.is_empty() {
+            return Ok(
+                "Нет доступных репозиториев: выбери их в админке (GitHub → «Выбрать репозитории»)."
+                    .into(),
+            );
+        }
+        Ok(repos
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} (ветка по умолчанию {}{})\n",
+                    r.full_name,
+                    r.default_branch,
+                    if r.private { ", private" } else { "" }
+                )
+            })
+            .collect())
+    }
+
+    #[tool(
         description = "Queue a coding task for an agent. Returns the task id immediately; the agent works \
         on its own branch and the result comes back as a PR for you to review. One focused change per task."
     )]
     async fn submit_task(&self, Parameters(p): Parameters<SubmitTask>) -> ToolResult {
         let cfg = &self.st.cfg;
         let repo = match p.repo.or_else(|| cfg.default_repo.clone()) {
-            Some(r) => r,
+            Some(r) => self.st.gh.repo(&r).await.map_err(err)?,
             None => {
-                return Err(err(format!(
-                    "укажи repo, доступны: {}",
-                    cfg.repos.join(", ")
-                )));
+                let repos = self.st.gh.repos().await.map_err(err)?;
+                match repos.as_slice() {
+                    [only] => only.clone(),
+                    _ => {
+                        let names: Vec<&str> = repos.iter().map(|r| r.full_name.as_str()).collect();
+                        return Err(err(format!("укажи repo, доступны: {}", names.join(", "))));
+                    }
+                }
             }
         };
-        if !cfg.repos.contains(&repo) {
-            return Err(err(format!(
-                "репозиторий {repo} не разрешён, доступны: {}",
-                cfg.repos.join(", ")
-            )));
-        }
         if p.title.trim().is_empty() || p.spec.trim().is_empty() {
             return Err(err("title и spec обязательны"));
         }
@@ -216,10 +239,8 @@ impl ClusterMcp {
             &self.st.db,
             NewTask {
                 title: p.title.trim().to_string(),
-                repo,
-                base_branch: p
-                    .base_branch
-                    .unwrap_or_else(|| cfg.default_base_branch.clone()),
+                base_branch: p.base_branch.unwrap_or_else(|| repo.default_branch.clone()),
+                repo: repo.full_name,
                 branch_prefix: cfg.branch_prefix.clone(),
                 spec: p.spec,
                 acceptance: p.acceptance,

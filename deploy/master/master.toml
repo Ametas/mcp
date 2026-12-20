@@ -2,9 +2,10 @@ listen = "0.0.0.0:8080"
 # database_url comes from DATABASE_URL (set in docker-compose.yml)
 
 # Repositories agents may touch. Anything else is refused.
-repos = ["owner/repo"]
-default_repo = "owner/repo"
-default_base_branch = "main"
+# Public address (Caddy). GitHub returns the browser here when you connect the App.
+public_url = "https://cluster.example.com"
+# Repositories are whatever you select for the GitHub App (admin → GitHub).
+# default_repo = "owner/repo"   # used when a task names none and several are available
 branch_prefix = "agent"
 
 default_timeout_min = 30

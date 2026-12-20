@@ -218,6 +218,7 @@ async fn execute(w: &Worker, a: Assignment) {
     let runner = Runner {
         cfg: &w.cfg,
         secrets: &w.secrets,
+        http: &w.http,
         a: &a,
         cancel,
         shutdown: w.shutdown.clone(),

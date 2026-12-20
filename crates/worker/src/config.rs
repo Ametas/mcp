@@ -38,6 +38,10 @@ pub struct GitConfig {
     /// Host the push token is sent to. Never sent anywhere else.
     #[serde(default = "default_git_host")]
     pub auth_host: String,
+    /// Ask the master for a short-lived GitHub App token before clone and push.
+    /// Off only for local test repositories that need no auth.
+    #[serde(default = "default_true")]
+    pub token_from_master: bool,
     #[serde(default = "default_author_name")]
     pub author_name: String,
     #[serde(default = "default_author_email")]
@@ -49,6 +53,7 @@ impl Default for GitConfig {
         Self {
             url: default_git_url(),
             auth_host: default_git_host(),
+            token_from_master: true,
             author_name: default_author_name(),
             author_email: default_author_email(),
         }
@@ -108,6 +113,9 @@ fn default_git_url() -> String {
 fn default_git_host() -> String {
     "github.com".into()
 }
+fn default_true() -> bool {
+    true
+}
 fn default_author_name() -> String {
     "ai-cluster agent".into()
 }
@@ -162,8 +170,6 @@ impl Config {
 #[derive(Clone)]
 pub struct Secrets {
     pub worker_token: String,
-    /// Token that can push branches. Empty: no auth header (e.g. local test repos).
-    pub git_token: String,
 }
 
 impl Secrets {
@@ -171,7 +177,6 @@ impl Secrets {
         Ok(Self {
             worker_token: std::env::var("CLUSTER_WORKER_TOKEN")
                 .context("CLUSTER_WORKER_TOKEN is not set")?,
-            git_token: std::env::var("GITHUB_TOKEN").unwrap_or_default(),
         })
     }
 }

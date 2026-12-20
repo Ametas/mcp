@@ -3,16 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
 <title>AI Cluster</title>
 <style>
+  /* AMOLED: pure black, separation by thin borders only. */
   :root {
-    color-scheme: light dark;
-    --bg: #f6f7f9; --card: #fff; --fg: #1d2330; --muted: #6b7385; --line: #e3e6ec;
-    --ok: #1f8a4c; --warn: #b7791f; --bad: #c53030; --info: #2b6cb0; --idle: #8a91a3;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg: #111418; --card: #1a1e24; --fg: #e4e7ec; --muted: #8c94a5; --line: #2a3039;
-            --ok: #48bb78; --warn: #ecc94b; --bad: #fc8181; --info: #63b3ed; --idle: #6b7385; }
+    color-scheme: dark;
+    --bg: #000; --card: #000; --fg: #e8e8ea; --muted: #8b8b90; --line: #1f1f23; --hover: #0c0c0e;
+    --ok: #30d158; --warn: #ffd60a; --bad: #ff453a; --info: #0a84ff; --idle: #6e6e73;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
@@ -21,7 +19,7 @@
   header .upd { color: var(--muted); font-size: 12px; margin-left: auto; }
   header button { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 1px solid var(--line);
                   border-radius: 6px; padding: 3px 10px; cursor: pointer; }
-  header button:hover { color: var(--fg); }
+  header button:hover { color: var(--fg); border-color: var(--muted); }
   main { padding: 20px 24px; display: grid; gap: 20px; max-width: 1400px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -40,6 +38,7 @@
   th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 12px; color: var(--muted); font-weight: 500; }
   tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--hover); }
   td.num { font-variant-numeric: tabular-nums; color: var(--muted); }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
   .s-queued { color: var(--idle); } .s-running { color: var(--info); } .s-review { color: var(--warn); }
@@ -50,6 +49,14 @@
   .events div { padding: 3px 0; border-bottom: 1px dashed var(--line); }
   .events div:last-child { border-bottom: 0; }
   .err { color: var(--bad); }
+  .gh form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-top: 10px; }
+  .gh label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+  .gh input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 220px; }
+  .btn { font: inherit; display: inline-block; background: var(--info); color: #fff; border: 0; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+  .btn:hover { text-decoration: none; filter: brightness(1.08); }
+  .gh .line { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; font-size: 13px; }
   .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1.2fr); gap: 20px; }
   @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
 </style>
@@ -69,6 +76,10 @@
   <section>
     <h2>Воркеры</h2>
     <div class="row" id="workers"></div>
+  </section>
+  <section>
+    <h2>GitHub</h2>
+    <div class="card gh" id="github"></div>
   </section>
   <div class="cols">
     <section>
@@ -102,6 +113,7 @@ const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", 
 
 function render(d) {
   document.getElementById("logout").hidden = !d.telegram_login;
+  renderGithub(d.github);
   const c = d.counts || {};
   document.getElementById("counts").innerHTML = STATUSES.map(([k, l]) =>
     `<div class="card stat"><div class="n s-${k}">${c[k] || 0}</div><div class="l">${l}</div></div>`).join("");
@@ -140,6 +152,37 @@ function render(d) {
   document.getElementById("events").innerHTML = d.events.length ? d.events.map(e =>
     `<div><span class="muted">${time(e.at)}</span> <b>#${e.task_id}</b> ${esc(e.message)}</div>`).join("")
     : `<span class="muted">Пусто</span>`;
+}
+
+let lastGithub = "";
+function renderGithub(g) {
+  const key = JSON.stringify(g);
+  if (key === lastGithub) return;          // keep the form intact while typing
+  lastGithub = key;
+  const el = document.getElementById("github");
+  if (!g || !g.connected) {
+    el.innerHTML = `
+      <div>GitHub не подключён. Создай GitHub App, и GitHub сразу предложит выбрать репозитории для агентов.</div>
+      ${g && !g.public_url_set ? '<div class="err">Сначала впиши public_url в master.toml и перезапусти мастер.</div>' : ""}
+      <form action="github/connect" method="get">
+        <label>Название приложения (уникальное на GitHub)<input name="name" placeholder="ai-cluster-…"></label>
+        <label>Организация<input name="org" placeholder="пусто: личный аккаунт"></label>
+        <button class="btn" type="submit">Подключить GitHub</button>
+      </form>`;
+    return;
+  }
+  const insts = (g.installations || []).map(i =>
+    `<span>${esc(i.account)} · ${i.repository_selection === "all" ? "все репозитории" : "выбранные"}
+     · <a href="${esc(i.settings_url)}" target="_blank" rel="noopener">настроить</a></span>`).join("");
+  const repos = (g.repos || []).map(r => `<span class="chip">${esc(r.full_name)}</span>`).join("");
+  el.innerHTML = `
+    <div class="line">
+      <span>Приложение <a href="${esc(g.app.html_url)}" target="_blank" rel="noopener"><b>${esc(g.app.name)}</b></a></span>
+      ${insts || '<span class="muted">ещё не установлено</span>'}
+      <a class="btn" href="${esc(g.install_url)}">Выбрать репозитории</a>
+    </div>
+    ${g.error ? `<div class="err">${esc(g.error)}</div>` : ""}
+    <div class="chips">${repos || '<span class="muted">Нет доступных репозиториев</span>'}</div>`;
 }
 
 async function tick() {

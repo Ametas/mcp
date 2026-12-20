@@ -28,7 +28,6 @@ services:
       CLUSTER_ADMIN_PASSWORD: ${CLUSTER_ADMIN_PASSWORD:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       CLUSTER_SESSION_SECRET: ${CLUSTER_SESSION_SECRET:-}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:?}
       RUST_LOG: info,sqlx=warn
     volumes:
       - ./master.toml:/etc/ai-cluster/master.toml:ro

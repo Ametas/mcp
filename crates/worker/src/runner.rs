@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use cluster_protocol::{Assignment, FileStat, Outcome, Report, VerifyResult};
+use cluster_protocol::{
+    Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report, VerifyResult,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +38,7 @@ pub enum Stop {
 pub struct Runner<'a> {
     pub cfg: &'a Config,
     pub secrets: &'a Secrets,
+    pub http: &'a reqwest::Client,
     pub a: &'a Assignment,
     pub cancel: CancellationToken,
     pub shutdown: CancellationToken,
@@ -100,18 +103,21 @@ impl Runner<'_> {
             .await
             .with_context(|| format!("creating {}", ws.display()))?;
         let repo = ws.join("repo");
+        // Local git needs no credentials; clone and push get a fresh token each.
         let git = Git {
-            secrets: self.secrets,
+            token: None,
             cfg: self.cfg,
         };
 
         // 1. Checkout.
         let url = self.cfg.git.url.replace("{repo}", &a.repo);
-        git.run(
-            ws,
-            &["clone", "--no-tags", "--filter=blob:none", &url, "repo"],
-        )
-        .await?;
+        self.authed_git()
+            .await?
+            .run(
+                ws,
+                &["clone", "--no-tags", "--filter=blob:none", &url, "repo"],
+            )
+            .await?;
         if a.branch_exists {
             git.run(
                 &repo,
@@ -264,16 +270,18 @@ impl Runner<'_> {
         }
 
         // 5. Push and describe the change.
-        git.run(
-            &repo,
-            &[
-                "push",
-                "-q",
-                "origin",
-                &format!("HEAD:refs/heads/{}", a.branch),
-            ],
-        )
-        .await?;
+        self.authed_git()
+            .await?
+            .run(
+                &repo,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("HEAD:refs/heads/{}", a.branch),
+                ],
+            )
+            .await?;
         report.head_sha = Some(head);
         let base = git
             .run(
@@ -289,6 +297,46 @@ impl Runner<'_> {
         report.diff = truncate(&diff, max).to_string();
         report.outcome = Outcome::Pushed;
         Ok(())
+    }
+
+    /// Git with a short-lived token from the master (GitHub App, this repository only).
+    async fn authed_git(&self) -> Result<Git<'_>> {
+        if !self.cfg.git.token_from_master {
+            return Ok(Git {
+                token: None,
+                cfg: self.cfg,
+            });
+        }
+        let url = format!(
+            "{}/api/worker/git-token",
+            self.cfg.master_url.trim_end_matches('/')
+        );
+        let req = GitTokenRequest {
+            worker: self.cfg.name.clone(),
+            task_id: self.a.task_id,
+            attempt: self.a.attempt,
+        };
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.secrets.worker_token)
+            .timeout(Duration::from_secs(30))
+            .json(&req)
+            .send()
+            .await
+            .context("asking the master for a git token")?;
+        if !resp.status().is_success() {
+            bail!(
+                "git token: HTTP {}: {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            );
+        }
+        let t: GitTokenResponse = resp.json().await?;
+        Ok(Git {
+            token: Some(t.token),
+            cfg: self.cfg,
+        })
     }
 
     /// Runs a command in the agent's sandbox, with a time limit, stopping early
@@ -407,7 +455,7 @@ impl std::error::Error for StopErr {}
 /// Host-side git. The token goes in through environment-provided config, so it
 /// is never written to `.git/config` and never visible on a command line.
 struct Git<'a> {
-    secrets: &'a Secrets,
+    token: Option<String>,
     cfg: &'a Config,
 }
 
@@ -424,9 +472,9 @@ impl Git<'_> {
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null());
-        if !self.secrets.git_token.is_empty() {
-            let basic = base64::engine::general_purpose::STANDARD
-                .encode(format!("x-access-token:{}", self.secrets.git_token));
+        if let Some(token) = &self.token {
+            let basic =
+                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
             c.env("GIT_CONFIG_COUNT", "1")
                 .env(
                     "GIT_CONFIG_KEY_0",

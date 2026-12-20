@@ -21,6 +21,8 @@ pub struct AppState {
     /// Woken whenever a task becomes queued, so long-polling workers claim it at once.
     pub queued: Arc<Notify>,
     pub template: Arc<String>,
+    /// `state` values of GitHub App manifest flows in progress, with their start time.
+    pub oauth_states: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
 }
 
 impl AppState {

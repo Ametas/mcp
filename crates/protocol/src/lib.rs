@@ -159,3 +159,18 @@ pub struct Report {
     pub error: Option<String>,
     pub duration_sec: u64,
 }
+
+/// A worker asks for a git token right before it clones or pushes, so a long
+/// run never ends up holding an expired one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitTokenRequest {
+    pub worker: String,
+    pub task_id: i64,
+    pub attempt: i32,
+}
+
+/// Valid for about an hour, for the task's repository only, `contents: write` only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitTokenResponse {
+    pub token: String,
+}
