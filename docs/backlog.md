@@ -157,7 +157,12 @@ short live view of each run to the master.
   per running task keep a small activity record, updated from the agent's event stream:
   the last rendered log line (tool call or text), the time of the last event, the number of
   `step_finish` events so far and the tokens so far (sum, as in `Usage`), plus the last ~30
-  rendered lines. Also record the phase: `building image`, `cloning`, `agent`, `verify`,
+  rendered lines. Rendered lines are what a person watching the agent wants to see:
+  `▸ <tool> <title or command or file>` for tool calls (with `✗ <error>` when a tool fails),
+  `💬 <text>` for the model's messages, and `💭 <reasoning>` for its reasoning — OpenCode emits
+  `{"type":"reasoning","part":{"text":...}}` events, which `agent_output::opencode_line` currently
+  drops; render them, cut to the first ~200 characters of each block. The same rendering is
+  used for the final `agent_log_tail`. Also record the phase: `building image`, `cloning`, `agent`, `verify`,
   `pushing`.
 - Protocol (`crates/protocol/src/lib.rs`): `RunningTask` gets
   `#[serde(default)] activity: Option<Activity>` with `phase`, `last_line`,
