@@ -21,6 +21,8 @@ image = "ai-cluster-agent:latest"
 command = ["opencode", "run", "--format", "json", "--auto", "--title", "task-{task_id}", "--model", "{model}", "{prompt}"]
 output = "opencode-json"               # "text" for agents without JSON events
 default_model = "deepseek/deepseek-flash"   # list: opencode models deepseek
+# Model, image and key come from the task's sandbox and the master's keys.
+# These three apply only to tasks without a sandbox:
 env = ["DEEPSEEK_API_KEY"]             # passed from the worker's environment into the container
 cpus = 1.5
 memory_mb = 2048

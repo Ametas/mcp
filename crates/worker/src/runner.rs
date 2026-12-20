@@ -164,10 +164,23 @@ impl Runner<'_> {
         let git_config = tokio::fs::read(repo.join(".git/config")).await?;
 
         // 2. Agent.
-        let model = a
-            .model
-            .clone()
-            .unwrap_or_else(|| self.cfg.agent.default_model.clone());
+        // With an endpoint from the master the agent gets a generated OpenCode
+        // config for it; otherwise the worker's own agent config applies.
+        let model = match &a.llm {
+            Some(llm) => {
+                let cfg = agent_output::opencode_config(llm);
+                tokio::fs::write(
+                    scratch.join("opencode.json"),
+                    serde_json::to_vec_pretty(&cfg)?,
+                )
+                .await?;
+                format!("{}/{}", agent_output::PROVIDER, llm.model)
+            }
+            None => a
+                .model
+                .clone()
+                .unwrap_or_else(|| self.cfg.agent.default_model.clone()),
+        };
         let argv: Vec<String> = self
             .cfg
             .agent
@@ -363,6 +376,9 @@ impl Runner<'_> {
         agent_events: bool,
     ) -> Result<ExecResult> {
         let ag = &self.cfg.agent;
+        // The sandbox's image (verify needs its toolchain too); the key only for the agent run.
+        let image = self.a.image.as_deref().unwrap_or(&ag.image);
+        let llm = self.a.llm.as_ref().filter(|_| agent_events);
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
         let mut cmd = match ag.isolation {
             Isolation::Docker => {
@@ -385,7 +401,12 @@ impl Runner<'_> {
                     // `-e NAME` makes docker read the value from our environment.
                     c.args(["-e", var]);
                 }
-                c.arg(&ag.image).args(argv);
+                if let Some(llm) = llm {
+                    c.args(["-e", "OPENCODE_CONFIG=/workspace/.cluster/opencode.json"])
+                        .args(["-e", agent_output::KEY_ENV])
+                        .env(agent_output::KEY_ENV, &llm.api_key);
+                }
+                c.arg(image).args(argv);
                 c
             }
             Isolation::None => {
@@ -393,6 +414,10 @@ impl Runner<'_> {
                 // Own process group, so a stop kills the agent's children too.
                 // OpenCode takes its working directory from $PWD, not from the
                 // process cwd, so both have to point at the checkout.
+                if let Some(llm) = llm {
+                    c.env("OPENCODE_CONFIG", repo.join(".cluster/opencode.json"))
+                        .env(agent_output::KEY_ENV, &llm.api_key);
+                }
                 c.args(&argv[1..])
                     .current_dir(repo)
                     .env("PWD", repo)

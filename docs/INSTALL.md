@@ -152,23 +152,28 @@ cargo build --release -p cluster-worker
 sudo install -m755 target/release/cluster-worker /usr/local/bin/
 ```
 
-Образ агента. Если проекту нужен свой тулчейн (Rust, Go, пакеты Python и т.п.), сначала допиши его в `docker/agent/Dockerfile`: `verify_cmd` выполняется в этом же образе.
+Образы агентов. Базовый образ содержит OpenCode, git и общие утилиты:
 
 ```bash
 docker build -t ai-cluster-agent:latest docker/agent
 ```
 
-Проверь, что агент ходит в модель:
+Под каждый стек делается свой образ на его основе, это и есть **песочница** (шаг 7). `verify_cmd` выполняется в том же образе, так что тулчейн должен быть внутри. Пример для Rust:
 
-```bash
-docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode run --model deepseek/deepseek-flash "say hi"
+```dockerfile
+FROM ai-cluster-agent:latest
+# Тулчейн ставится вне /root: агент работает не от root. Кэш cargo живёт в его HOME.
+ENV RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile minimal -c clippy,rustfmt \
+    && chmod -R a+rX /opt/rustup /opt/cargo
 ```
 
-По умолчанию воркер использует `deepseek/deepseek-flash`. Для сложных задач можно передать в задаче `model: "deepseek/deepseek-v4-pro"`. Список моделей:
-
 ```bash
-docker run --rm -e DEEPSEEK_API_KEY=<ключ> ai-cluster-agent:latest opencode models
+docker build -t ai-cluster-agent-rust:latest -f Dockerfile.rust .
 ```
+
+Образы песочниц должны быть собраны **на каждом воркере** под одинаковыми именами: воркер берёт образ по имени из песочницы задачи.
 
 Конфиги:
 
@@ -190,10 +195,9 @@ slots = 2                              # сколько агентов пара�
 
 ```ini
 CLUSTER_WORKER_TOKEN=<секрет 3 с мастера>
-DEEPSEEK_API_KEY=<ключ>
 ```
 
-Токен GitHub воркеру не нужен: он получает его у мастера на каждую задачу.
+Ни токен GitHub, ни ключи моделей воркеру не нужны: на каждую задачу мастер выдаёт их сам.
 
 Запуск:
 
@@ -205,7 +209,31 @@ sudo journalctl -u cluster-worker -f
 
 Через 10–20 секунд воркер появится в админке со статусом online.
 
-## 7. Подключение Claude Code
+## 7. Ключи моделей и песочницы
+
+Всё в админке.
+
+**Ключи моделей → «+ ключ».** Для A-hub:
+
+| Поле | Значение |
+|---|---|
+| Имя | `ahub-1` (любое) |
+| Base URL | `https://aethel-store.com/v1` |
+| Ключ | `sk-ahub-…` |
+| Модели | `deepseek-v4.1-flash-1214-uncensored` (ключ A-hub работает только со своей моделью) |
+| Одновременных запросов | `4` (лимит A-hub для DeepSeek) |
+| Цена входа / выхода за 1M | стоимость пакета ÷ объём, например 303 ₽ / 100M = `3.03` |
+| Контекст / макс. ответ | `128000` / `65536` |
+
+Ключей на одну модель можно добавить несколько: слоты складываются, задачи распределяются по свободным ключам. Валюта цен задаётся в `master.toml`: `currency = "₽"` (по умолчанию `$`).
+
+**Песочницы → «+ песочница».** Имя (например `rust`), образ (`ai-cluster-agent-rust:latest`), модели, которые в ней разрешены, и модель по умолчанию.
+
+Как работает очередь. Задача ставится в песочницу с одной из её моделей. Когда воркер свободен, мастер отдаёт ему первую по порядку (приоритет, потом время постановки) задачу, для модели которой есть ключ со свободным слотом. Пока все ключи модели заняты, её задачи ждут, а задачи на другие модели идут дальше. Внутри одной модели порядок не нарушается. Ключ выдаётся воркеру только на время прогона и передаётся агенту через переменную окружения, в файлы не пишется.
+
+Если песочниц нет совсем, задачи идут на агента из `worker.toml` (модель и ключ из конфига воркера), как раньше.
+
+## 8. Подключение Claude Code
 
 На своём компьютере:
 
@@ -214,7 +242,7 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
   --header "Authorization: Bearer <CLUSTER_MCP_TOKEN>"
 ```
 
-В Claude Code выполни `/mcp`: сервер `ai-cluster` должен быть connected, с 10 инструментами.
+В Claude Code выполни `/mcp`: сервер `ai-cluster` должен быть connected, с 11 инструментами.
 
 **Облачные сессии** Claude Code (claude.ai/code) не видят `claude mcp add` с твоего компьютера. Для них:
 
@@ -228,9 +256,9 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
 3. Если сеть окружения ограничена, добавь `cluster.example.com` в разрешённые хосты.
 4. Начни новую сессию.
 
-## 8. Первая задача
+## 9. Первая задача
 
-Попроси Claude: «через ai-cluster добавь в <репозиторий> эндпоинт /health». Он вызовет `list_repos`, поставит задачу с критериями и `verify_cmd`, дождётся агента, посмотрит отчёт и дифф и либо смержит, либо вернёт на доработку. Ход работы виден в админке.
+Попроси Claude: «через ai-cluster добавь в <репозиторий> эндпоинт /health». Он вызовет `list_repos` и `list_sandboxes`, поставит задачу с критериями и `verify_cmd`, дождётся агента, посмотрит отчёт и дифф и либо смержит, либо вернёт на доработку. Ход работы виден в админке.
 
 ## Если что-то не так
 
@@ -242,6 +270,9 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
 | «Не задан public_url» при подключении GitHub | впиши `public_url` в `master.toml`, перезапусти мастер |
 | GitHub при создании приложения: name already taken | имя приложения уникально на всём GitHub, выбери другое |
 | `submit_task`: «нет доступа к owner/repo» | репозиторий не отмечен в установке: «Выбрать репозитории» в админке |
+| `submit_task`: «для модели … нет ни одного включённого ключа» | добавь или включи ключ с этой моделью в админке |
+| Задача висит в очереди, воркеры свободны | все ключи её модели заняты (видно в `list_sandboxes` и в блоке «Песочницы») или выключены |
+| Задача `failed`, в логе `Unable to find image` | образ песочницы не собран на этом воркере |
 | Задача `failed` с `git token: HTTP 403` | задачу успели отменить или переназначить; если нет — смотри логи мастера |
 | `wait_tasks` обрывается через ~100 с | Cloudflare-прокси перед доменом, см. шаг 3 |
 | `/mcp` отвечает 403 «Host header is not allowed» | добавь домен (или Tailscale-имя, по которому подключаешься) в `mcp_allowed_hosts` |

@@ -101,6 +101,38 @@ pub struct Assignment {
     /// Model override; `None` means the worker's configured default.
     pub model: Option<String>,
     pub timeout_sec: u64,
+    /// Docker image of the task's sandbox; `None`: the worker's own image.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Model endpoint and key for this run; `None`: the worker's own agent config.
+    #[serde(default)]
+    pub llm: Option<LlmEndpoint>,
+}
+
+/// An OpenAI-compatible endpoint the agent uses for one run. The key is only
+/// valid while the task runs on this worker: the master tracks its slots.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LlmEndpoint {
+    pub key_name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub context_limit: Option<u32>,
+    pub output_limit: Option<u32>,
+    /// Price per 1M tokens, in the cluster's currency (0 = unknown).
+    pub price_input: f64,
+    pub price_output: f64,
+}
+
+impl std::fmt::Debug for LlmEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmEndpoint")
+            .field("key_name", &self.key_name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

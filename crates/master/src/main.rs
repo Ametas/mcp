@@ -1,5 +1,6 @@
 mod admin;
 mod auth;
+mod catalog;
 mod config;
 mod db;
 mod github;

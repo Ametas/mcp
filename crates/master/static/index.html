@@ -58,6 +58,31 @@
   .gh .line { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
   .chip { border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; font-size: 13px; }
+  .chip.def { border-color: var(--info); }
+  .chip.nokey { border-color: var(--bad); color: var(--bad); }
+  .head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+  .head h2 { margin: 0; }
+  .ghost { font: inherit; font-size: 12px; color: var(--fg); background: none; border: 1px solid var(--line);
+           border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .ghost:hover { border-color: var(--muted); }
+  .ghost.danger:hover { border-color: var(--bad); color: var(--bad); }
+  td .actions { display: flex; gap: 6px; justify-content: flex-end; }
+  .bar { display: flex; gap: 3px; margin-top: 4px; }
+  .bar i { width: 10px; height: 6px; border-radius: 2px; background: var(--line); }
+  .bar i.on { background: var(--info); }
+  dialog { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px;
+           width: min(560px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0, 0, 0, .7); }
+  dialog h3 { margin: 0 0 14px; font-size: 16px; }
+  dialog form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  dialog label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  dialog label.wide { grid-column: 1 / -1; }
+  dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--fg); font-size: 14px; }
+  dialog input, dialog textarea { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line);
+           border-radius: 6px; padding: 6px 8px; }
+  dialog textarea { min-height: 60px; resize: vertical; }
+  dialog .buttons { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
+  dialog .buttons .err { margin-right: auto; }
   .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1.2fr); gap: 20px; }
   @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
 </style>
@@ -86,6 +111,14 @@
     <h2>GitHub</h2>
     <div class="card gh" id="github"></div>
   </section>
+  <section>
+    <div class="head"><h2>Ключи моделей</h2><button class="ghost" type="button" onclick="editKey()">+ ключ</button></div>
+    <div id="keys"></div>
+  </section>
+  <section>
+    <div class="head"><h2>Песочницы</h2><button class="ghost" type="button" onclick="editSandbox()">+ песочница</button></div>
+    <div id="sandboxes"></div>
+  </section>
   <div class="cols">
     <section>
       <h2>Последние задачи</h2>
@@ -100,6 +133,36 @@
     </section>
   </div>
 </main>
+<dialog id="keyDialog">
+  <h3 id="keyTitle">Ключ</h3>
+  <form id="keyForm">
+    <label>Имя<input name="name" required placeholder="ahub-1"></label>
+    <label>Одновременных запросов<input name="max_concurrent" type="number" min="1" max="64" value="4" required></label>
+    <label class="wide">Base URL<input name="base_url" required placeholder="https://aethel-store.com/v1"></label>
+    <label class="wide">Ключ<input name="api_key" type="password" autocomplete="off" placeholder="sk-…"></label>
+    <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required placeholder="deepseek-v4.1-flash-1214-uncensored"></textarea></label>
+    <label><span>Цена входа за 1M, <span class="cur"></span></span><input name="price_input" type="number" step="any" min="0" value="0"></label>
+    <label><span>Цена выхода за 1M, <span class="cur"></span></span><input name="price_output" type="number" step="any" min="0" value="0"></label>
+    <label>Контекст, токенов<input name="context_limit" type="number" min="1" placeholder="128000"></label>
+    <label>Макс. ответ, токенов<input name="output_limit" type="number" min="1" placeholder="65536"></label>
+    <label class="check wide"><input name="enabled" type="checkbox" checked> Включён</label>
+    <div class="buttons"><span class="err" id="keyErr"></span>
+      <button class="ghost" type="button" onclick="keyDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+  </form>
+</dialog>
+<dialog id="sbDialog">
+  <h3 id="sbTitle">Песочница</h3>
+  <form id="sbForm">
+    <label>Имя<input name="name" required placeholder="rust"></label>
+    <label>Docker-образ<input name="image" required placeholder="ai-cluster-agent-rust:latest"></label>
+    <label class="wide">Описание<input name="description" placeholder="Rust 1.9x, cargo, clippy"></label>
+    <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
+    <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>
+    <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
+    <div class="buttons"><span class="err" id="sbErr"></span>
+      <button class="ghost" type="button" onclick="sbDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+  </form>
+</dialog>
 <script>
 const STATUSES = [
   ["queued", "в очереди"], ["running", "в работе"], ["review", "на ревью"],
@@ -114,28 +177,148 @@ const secs = s => {
   if (s < 86400) return Math.round(s / 3600) + " ч";
   return Math.round(s / 86400) + " д";
 };
-const usd = v => "$" + (v !== 0 && Math.abs(v) < 0.01 ? v.toFixed(4) : v.toFixed(2));
 const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k"
   : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
 const time = iso => new Date(iso).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
 
+let state = { keys: [], sandboxes: [], currency: "$" };
+const money = (v, cur) => {
+  const n = v !== 0 && Math.abs(v) < 0.01 ? v.toFixed(4) : v.toFixed(2);
+  return cur === "$" ? "$" + n : n + " " + cur;
+};
+const listOf = text => text.split(/[,\n]/).map(x => x.trim()).filter(Boolean);
+const numOrNull = v => v === "" ? null : Number(v);
+
+let lastCatalog = "";
+function renderCatalog(d) {
+  const key = JSON.stringify([d.keys, d.sandboxes, d.models, d.currency]);
+  if (key === lastCatalog) return;
+  lastCatalog = key;
+  state = { keys: d.keys, sandboxes: d.sandboxes, currency: d.currency };
+  const cur = d.currency;
+  document.querySelectorAll(".cur").forEach(e => e.textContent = cur);
+
+  document.getElementById("keys").innerHTML = d.keys.length ? `<table>
+    <thead><tr><th>Ключ</th><th>Модели</th><th>Занято</th><th>Цена за 1M</th><th>Потрачено</th><th></th></tr></thead>
+    <tbody>${d.keys.map(k => `<tr>
+      <td><b>${esc(k.name)}</b>${k.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
+        <div class="muted">${esc(k.base_url)} · ${esc(k.api_key_masked)}</div></td>
+      <td>${k.models.map(m => `<div>${esc(m)}</div>`).join("")}</td>
+      <td>${k.busy}/${k.max_concurrent}<div class="bar">${Array.from({length: Math.min(k.max_concurrent, 16)}, (_, i) =>
+        `<i class="${i < k.busy ? "on" : ""}"></i>`).join("")}</div></td>
+      <td>${k.price_input || k.price_output ? `${money(k.price_input, cur)} / ${money(k.price_output, cur)}` : '<span class="muted">—</span>'}</td>
+      <td>${tok(k.tokens_used)} ток.<div class="muted">${money(k.cost_used, cur)}</div></td>
+      <td><div class="actions"><button class="ghost" onclick="editKey(${k.id})">Изменить</button>
+        <button class="ghost danger" onclick="removeKey(${k.id}, '${esc(k.name)}')">Удалить</button></div></td>
+    </tr>`).join("")}</tbody></table>`
+    : `<div class="card muted">Ключей нет. Без них задачи идут на агента из конфига воркера.</div>`;
+
+  document.getElementById("sandboxes").innerHTML = d.sandboxes.length ? `<table>
+    <thead><tr><th>Песочница</th><th>Образ</th><th>Модели</th><th></th></tr></thead>
+    <tbody>${d.sandboxes.map(s => `<tr>
+      <td><b>${esc(s.name)}</b>${s.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
+        ${s.description ? `<div class="muted">${esc(s.description)}</div>` : ""}</td>
+      <td><code>${esc(s.image)}</code></td>
+      <td><div class="chips" style="margin:0">${s.models.map(m => {
+        const c = d.models[m] || {keys: 0, slots: 0, busy: 0, queued: 0};
+        const cls = c.keys === 0 ? "nokey" : m === s.default_model ? "def" : "";
+        const info = c.keys === 0 ? "нет ключа" : `${c.busy}/${c.slots}${c.queued ? " · ждут " + c.queued : ""}`;
+        return `<span class="chip ${cls}" title="${m === s.default_model ? "по умолчанию" : ""}">${esc(m)} · ${info}</span>`;
+      }).join("")}</div></td>
+      <td><div class="actions"><button class="ghost" onclick="editSandbox('${esc(s.name)}')">Изменить</button>
+        <button class="ghost danger" onclick="removeSandbox('${esc(s.name)}')">Удалить</button></div></td>
+    </tr>`).join("")}</tbody></table>`
+    : `<div class="card muted">Песочниц нет. Добавь хотя бы одну: образ агента и модели, которые в нём доступны.</div>`;
+}
+
+async function send(method, url, body, errEl) {
+  errEl.textContent = "";
+  const r = await fetch(url, { method, headers: {"Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined });
+  if (r.ok) { lastCatalog = ""; tick(); return true; }
+  let msg = r.status + " " + r.statusText;
+  try { msg = (await r.json()).error || msg; } catch (_) {}
+  if (errEl) errEl.textContent = msg; else alert(msg);
+  return false;
+}
+
+let editingKey = null;
+function editKey(id) {
+  const k = state.keys.find(x => x.id === id);
+  editingKey = k ? k.id : null;
+  const f = document.getElementById("keyForm");
+  f.reset();
+  document.getElementById("keyErr").textContent = "";
+  document.getElementById("keyTitle").textContent = k ? "Ключ " + k.name : "Новый ключ";
+  f.api_key.placeholder = k ? "пусто: оставить " + k.api_key_masked : "sk-…";
+  if (k) {
+    f.name.value = k.name; f.base_url.value = k.base_url; f.models.value = k.models.join("\n");
+    f.max_concurrent.value = k.max_concurrent; f.price_input.value = k.price_input; f.price_output.value = k.price_output;
+    f.context_limit.value = k.context_limit ?? ""; f.output_limit.value = k.output_limit ?? ""; f.enabled.checked = k.enabled;
+  }
+  keyDialog.showModal();
+}
+document.getElementById("keyForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target;
+  const body = {
+    name: f.name.value, base_url: f.base_url.value, api_key: f.api_key.value, models: listOf(f.models.value),
+    max_concurrent: Number(f.max_concurrent.value), price_input: Number(f.price_input.value || 0),
+    price_output: Number(f.price_output.value || 0), context_limit: numOrNull(f.context_limit.value),
+    output_limit: numOrNull(f.output_limit.value), enabled: f.enabled.checked,
+  };
+  const ok = editingKey === null ? await send("POST", "api/keys", body, keyErr)
+                                 : await send("PUT", "api/keys/" + editingKey, body, keyErr);
+  if (ok) keyDialog.close();
+});
+async function removeKey(id, name) {
+  if (confirm(`Удалить ключ ${name}?`)) await send("DELETE", "api/keys/" + id, null, null);
+}
+
+let editingSandbox = null;
+function editSandbox(name) {
+  const s = state.sandboxes.find(x => x.name === name);
+  editingSandbox = s ? s.name : null;
+  const f = document.getElementById("sbForm");
+  f.reset();
+  document.getElementById("sbErr").textContent = "";
+  document.getElementById("sbTitle").textContent = s ? "Песочница " + s.name : "Новая песочница";
+  if (s) {
+    f.name.value = s.name; f.image.value = s.image; f.description.value = s.description;
+    f.models.value = s.models.join("\n"); f.default_model.value = s.default_model; f.enabled.checked = s.enabled;
+  }
+  sbDialog.showModal();
+}
+document.getElementById("sbForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target;
+  const body = { name: f.name.value, image: f.image.value, description: f.description.value,
+    models: listOf(f.models.value), default_model: f.default_model.value || null, enabled: f.enabled.checked };
+  const ok = editingSandbox === null ? await send("POST", "api/sandboxes", body, sbErr)
+                                     : await send("PUT", "api/sandboxes/" + encodeURIComponent(editingSandbox), body, sbErr);
+  if (ok) sbDialog.close();
+});
+async function removeSandbox(name) {
+  if (confirm(`Удалить песочницу ${name}?`)) await send("DELETE", "api/sandboxes/" + encodeURIComponent(name), null, null);
+}
+
 function render(d) {
   document.getElementById("logout").hidden = !d.telegram_login;
   renderGithub(d.github);
+  renderCatalog(d);
   const c = d.counts || {};
   document.getElementById("counts").innerHTML = STATUSES.map(([k, l]) =>
     `<div class="card stat"><div class="n s-${k}">${c[k] || 0}</div><div class="l">${l}</div></div>`).join("");
 
   const u = d.usage;
   document.getElementById("usage").innerHTML = [["today", "сегодня (UTC)"], ["week", "за 7 дней"], ["total", "всего"]]
-    .map(([k, l]) => `<div class="card stat"><div class="n">${usd(u[k].cost_usd)}</div>
+    .map(([k, l]) => `<div class="card stat"><div class="n">${money(u[k].cost_usd, d.currency)}</div>
       <div class="l">${l} · ${tok(u[k].tokens)} ток. · прогонов ${u[k].runs}</div></div>`).join("");
 
   const online = d.workers.filter(w => w.online);
   const busy = online.reduce((a, w) => a + w.slots_busy, 0);
   const total = online.reduce((a, w) => a + w.slots_total, 0);
   document.getElementById("summary").textContent =
-    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total} · сегодня ${usd(u.today.cost_usd)}`;
+    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total} · сегодня ${money(u.today.cost_usd, d.currency)}`;
 
   document.getElementById("workers").innerHTML = d.workers.length ? d.workers.map(w => `
     <div class="card worker">
@@ -149,7 +332,7 @@ function render(d) {
     const v = t.verify_passed === null ? '<span class="muted">—</span>'
       : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
     const cost = t.cost_usd == null ? '<span class="muted">—</span>'
-      : `${usd(t.cost_usd)}<div class="muted">${tok(t.tokens)} ток.</div>`;
+      : `${money(t.cost_usd, d.currency)}<div class="muted">${tok(t.tokens)} ток.</div>`;
     const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">#${t.pr_number}</a>` : '<span class="muted">—</span>';
     const it = t.iteration > 1 ? ` <span class="muted">· итерация ${t.iteration}</span>` : "";
     const reason = t.failure_reason ? `<div class="err">${esc(t.failure_reason)}</div>` : "";

@@ -36,6 +36,10 @@ pub struct TaskRow {
     pub updated_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// `None`: legacy task, the worker's own agent config decides the model.
+    pub sandbox: Option<String>,
+    /// The key whose slot the task holds while running.
+    pub key_id: Option<i32>,
 }
 
 impl TaskRow {
@@ -47,7 +51,8 @@ impl TaskRow {
 /// Every column except the (potentially large) `diff`.
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
-    pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at";
+    pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
+    sandbox, key_id";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -82,6 +87,7 @@ pub struct NewTask {
     pub acceptance: Vec<String>,
     pub verify_cmd: Option<String>,
     pub model: Option<String>,
+    pub sandbox: Option<String>,
     pub timeout_sec: i32,
     pub priority: i32,
     pub idempotency_key: Option<String>,
@@ -108,8 +114,8 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     let branch = format!("{}/task-{}-{}", t.branch_prefix, id, slug(&t.title));
     let row: TaskRow = sqlx::query_as(&format!(
         "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
-         timeout_sec, priority, idempotency_key) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING {TASK_COLS}"
+         timeout_sec, priority, idempotency_key, sandbox) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING {TASK_COLS}"
     ))
     .bind(id)
     .bind(&t.title)
@@ -123,6 +129,7 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     .bind(t.timeout_sec)
     .bind(t.priority)
     .bind(&t.idempotency_key)
+    .bind(&t.sandbox)
     .fetch_one(&mut *tx)
     .await?;
     add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
@@ -179,18 +186,53 @@ pub async fn statuses(db: &Db, ids: &[i64]) -> sqlx::Result<Vec<(i64, String)>> 
 }
 
 /// Atomically hands the oldest queued task to `worker`.
+/// Atomically hands the next runnable task to `worker`.
+///
+/// A sandboxed task needs a free slot on an enabled key that serves its model;
+/// while all such keys are busy it waits, and tasks for other models go ahead.
+/// Within one model the order is strict: priority, then FIFO, because the
+/// first queued task of a model is always the first one to find its key free.
 pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option<TaskRow>> {
     let mut tx = db.begin().await?;
+    // Key slots are counted, not locked: serialize claims so two workers never
+    // take the last slot of the same key.
+    sqlx::query("SELECT pg_advisory_xact_lock(724301)")
+        .execute(&mut *tx)
+        .await?;
+    let pick: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "WITH busy AS ( \
+             SELECT key_id, count(*)::int AS n FROM tasks \
+             WHERE status = 'running' AND key_id IS NOT NULL GROUP BY key_id), \
+         free AS ( \
+             SELECT k.id, k.models, k.max_concurrent - COALESCE(b.n, 0) AS free \
+             FROM provider_keys k LEFT JOIN busy b ON b.key_id = k.id \
+             WHERE k.enabled AND k.max_concurrent - COALESCE(b.n, 0) > 0) \
+         SELECT t.id, \
+             CASE WHEN t.sandbox IS NULL THEN NULL ELSE \
+                 (SELECT f.id FROM free f WHERE t.model = ANY(f.models) ORDER BY f.free DESC, f.id LIMIT 1) \
+             END \
+         FROM tasks t \
+         WHERE t.status = 'queued' \
+           AND (t.sandbox IS NULL OR EXISTS (SELECT 1 FROM free f WHERE t.model = ANY(f.models))) \
+         ORDER BY t.priority DESC, t.id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((task_id, key_id)) = pick else {
+        tx.commit().await?;
+        return Ok(None);
+    };
     let row: Option<TaskRow> = sqlx::query_as(&format!(
-        "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, \
+        "UPDATE tasks SET status = 'running', worker = $1, attempt = attempt + 1, key_id = $4, \
              started_at = now(), updated_at = now(), failure_reason = NULL, \
              lease_until = now() + make_interval(secs => $2) \
-         WHERE id = (SELECT id FROM tasks WHERE status = 'queued' \
-                     ORDER BY priority DESC, id FOR UPDATE SKIP LOCKED LIMIT 1) \
+         WHERE id = $3 AND status = 'queued' \
          RETURNING {TASK_COLS}"
     ))
     .bind(worker)
     .bind(lease_sec as f64)
+    .bind(task_id)
+    .bind(key_id)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(t) = &row {
@@ -518,6 +560,7 @@ pub async fn record_usage(
     db: &Db,
     task_id: i64,
     iteration: i32,
+    key_id: Option<i32>,
     report: &cluster_protocol::Report,
 ) -> sqlx::Result<()> {
     let Some(u) = &report.usage else {
@@ -525,8 +568,8 @@ pub async fn record_usage(
     };
     sqlx::query(
         "INSERT INTO usage (task_id, attempt, iteration, worker, model, cost_micro_usd, input_tokens, \
-             output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (task_id, attempt, iteration) DO NOTHING",
+             output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, key_id) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (task_id, attempt, iteration) DO NOTHING",
     )
     .bind(task_id)
     .bind(report.attempt)
@@ -539,6 +582,7 @@ pub async fn record_usage(
     .bind(u.reasoning_tokens as i64)
     .bind(u.cache_read_tokens as i64)
     .bind(u.cache_write_tokens as i64)
+    .bind(key_id)
     .execute(db)
     .await?;
     Ok(())

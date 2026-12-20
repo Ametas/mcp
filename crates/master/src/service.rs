@@ -4,9 +4,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use cluster_protocol::{Assignment, Outcome, Report, TaskStatus};
+use cluster_protocol::{Assignment, LlmEndpoint, Outcome, Report, TaskStatus};
 use tokio::sync::Notify;
 
+use crate::catalog;
 use crate::config::{Config, Secrets};
 use crate::db::{self, Db, TaskRow};
 use crate::github::GitHub;
@@ -28,6 +29,23 @@ pub struct AppState {
 impl AppState {
     pub async fn assignment(&self, task: &TaskRow) -> Result<Assignment> {
         let feedback = db::feedback(&self.db, task.id).await?;
+        let image = match &task.sandbox {
+            Some(name) => catalog::sandbox(&self.db, name).await?.map(|s| s.image),
+            None => None,
+        };
+        let llm = match (task.key_id, &task.model) {
+            (Some(id), Some(model)) => catalog::key(&self.db, id).await?.map(|k| LlmEndpoint {
+                key_name: k.name,
+                base_url: k.base_url,
+                api_key: k.api_key,
+                model: model.clone(),
+                context_limit: k.context_limit.map(|v| v as u32),
+                output_limit: k.output_limit.map(|v| v as u32),
+                price_input: k.price_input,
+                price_output: k.price_output,
+            }),
+            _ => None,
+        };
         Ok(Assignment {
             task_id: task.id,
             attempt: task.attempt,
@@ -41,6 +59,8 @@ impl AppState {
             verify_cmd: task.verify_cmd.clone(),
             model: task.model.clone(),
             timeout_sec: task.timeout_sec as u64,
+            image,
+            llm,
         })
     }
 
@@ -56,7 +76,9 @@ impl AppState {
         } else {
             task.iteration
         };
-        db::record_usage(&self.db, task.id, iteration, &report).await?;
+        // The key is known for the current attempt; a stale report's key may have changed.
+        let key_id = task.key_id.filter(|_| task.attempt == report.attempt);
+        db::record_usage(&self.db, task.id, iteration, key_id, &report).await?;
         let diff = std::mem::take(&mut report.diff);
         let diff = (!diff.is_empty()).then_some(diff);
 
@@ -110,7 +132,7 @@ impl AppState {
         let Some(task) = db::get_task(&self.db, report.task_id).await? else {
             return Ok(());
         };
-        let body = report_markdown(&task, &report);
+        let body = report_markdown(&task, &report, &self.cfg.currency);
         let gh_result = match task.pr_number {
             None => match self
                 .gh
@@ -201,7 +223,7 @@ impl AppState {
 }
 
 /// The report as markdown: used for the PR body/comment and for `get_task`.
-pub fn report_markdown(task: &TaskRow, r: &Report) -> String {
+pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -212,7 +234,7 @@ pub fn report_markdown(task: &TaskRow, r: &Report) -> String {
         let _ = writeln!(
             s,
             "Прогон: {} · {} токенов (вход {}, из них из кэша {}; выход {}){}",
-            fmt_usd(u.cost_usd),
+            fmt_cost(u.cost_usd, currency),
             fmt_tokens(
                 (u.input_tokens
                     + u.cache_read_tokens
@@ -289,12 +311,17 @@ pub fn start_of_today() -> chrono::DateTime<chrono::Utc> {
         .and_utc()
 }
 
-/// `$0.0042` for small amounts, `$1.23` otherwise.
-pub fn fmt_usd(v: f64) -> String {
-    if v != 0.0 && v.abs() < 0.01 {
-        format!("${v:.4}")
+/// `$0.0042` for small amounts, `$1.23` otherwise; `₽` goes after the number.
+pub fn fmt_cost(v: f64, currency: &str) -> String {
+    let n = if v != 0.0 && v.abs() < 0.01 {
+        format!("{v:.4}")
     } else {
-        format!("${v:.2}")
+        format!("{v:.2}")
+    };
+    if currency == "$" {
+        format!("${n}")
+    } else {
+        format!("{n} {currency}")
     }
 }
 

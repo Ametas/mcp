@@ -45,6 +45,10 @@ pub struct Config {
     #[serde(default)]
     pub mcp_allowed_hosts: Vec<String>,
 
+    /// Currency of key prices and spend, as shown in the admin and reports.
+    #[serde(default = "default_currency")]
+    pub currency: String,
+
     #[serde(default = "default_github_api")]
     pub github_api: String,
     #[serde(default = "default_github_web")]
@@ -103,6 +107,9 @@ fn default_max_wait_sec() -> u64 {
 }
 fn default_github_api() -> String {
     "https://api.github.com".into()
+}
+fn default_currency() -> String {
+    "$".into()
 }
 fn default_github_web() -> String {
     "https://github.com".into()

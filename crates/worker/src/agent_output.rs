@@ -5,8 +5,45 @@
 //! cost and tokens of `step_finish` events and turn the rest into a short,
 //! readable log (the raw stream is mostly noise for a reviewer).
 
-use cluster_protocol::Usage;
-use serde_json::Value;
+use cluster_protocol::{LlmEndpoint, Usage};
+use serde_json::{Value, json};
+
+/// Provider id the generated config registers; the model is `cluster/<model>`.
+pub const PROVIDER: &str = "cluster";
+/// Environment variable the key is passed in (never written to a file).
+pub const KEY_ENV: &str = "CLUSTER_LLM_API_KEY";
+
+/// OpenCode config for one run against the endpoint the master assigned.
+/// The key itself is referenced as `{env:CLUSTER_LLM_API_KEY}`.
+pub fn opencode_config(llm: &LlmEndpoint) -> Value {
+    let mut model = json!({
+        "name": llm.model,
+        // Resellers bill cached prompt tokens like any other input.
+        "cost": {
+            "input": llm.price_input,
+            "output": llm.price_output,
+            "cache_read": llm.price_input,
+            "cache_write": llm.price_input
+        }
+    });
+    if let (Some(c), Some(o)) = (llm.context_limit, llm.output_limit) {
+        model["limit"] = json!({ "context": c, "output": o });
+    }
+    json!({
+        "$schema": "https://opencode.ai/config.json",
+        "autoupdate": false,
+        "share": "disabled",
+        "permission": { "edit": "allow", "bash": "allow", "webfetch": "deny" },
+        "provider": {
+            PROVIDER: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": llm.key_name,
+                "options": { "baseURL": llm.base_url, "apiKey": format!("{{env:{KEY_ENV}}}") },
+                "models": { llm.model.clone(): model }
+            }
+        }
+    })
+}
 
 /// Handles one line of agent output. Updates `usage` and returns the text to
 /// keep in the log, if any.
@@ -63,6 +100,29 @@ pub fn opencode_line(line: &str, usage: &mut Usage) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_keeps_key_out() {
+        let llm = LlmEndpoint {
+            key_name: "ahub-1".into(),
+            base_url: "https://aethel-store.com/v1".into(),
+            api_key: "sk-ahub-secret".into(),
+            model: "deepseek-v4.1-flash-1214-uncensored".into(),
+            context_limit: Some(128000),
+            output_limit: Some(65536),
+            price_input: 3.03,
+            price_output: 3.03,
+        };
+        let c = opencode_config(&llm);
+        let text = c.to_string();
+        assert!(!text.contains("sk-ahub-secret"));
+        let p = &c["provider"]["cluster"];
+        assert_eq!(p["options"]["apiKey"], "{env:CLUSTER_LLM_API_KEY}");
+        assert_eq!(p["options"]["baseURL"], "https://aethel-store.com/v1");
+        let m = &p["models"]["deepseek-v4.1-flash-1214-uncensored"];
+        assert_eq!(m["limit"]["context"], 128000);
+        assert_eq!(m["cost"]["cache_read"], 3.03);
+    }
 
     #[test]
     fn sums_steps_and_renders_log() {

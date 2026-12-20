@@ -1,0 +1,493 @@
+//! Model API keys and sandboxes: what agents run with.
+//!
+//! A *key* is an account at an OpenAI-compatible provider: base URL, secret,
+//! the models it may call, how many agents may use it at once and its price.
+//! A *sandbox* is an environment for a stack: the agent's Docker image and the
+//! models allowed in it. A task runs in one sandbox with one model; it gets a
+//! slot on a key serving that model when it starts (see `db::claim`).
+
+use std::collections::HashMap;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+
+use crate::db::Db;
+
+#[derive(Debug, Clone, FromRow)]
+pub struct KeyRow {
+    pub id: i32,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub models: Vec<String>,
+    pub max_concurrent: i32,
+    pub price_input: f64,
+    pub price_output: f64,
+    pub context_limit: Option<i32>,
+    pub output_limit: Option<i32>,
+    pub enabled: bool,
+}
+
+/// A key as shown in the admin: the secret is masked.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyView {
+    pub id: i32,
+    pub name: String,
+    pub base_url: String,
+    pub api_key_masked: String,
+    pub models: Vec<String>,
+    pub max_concurrent: i32,
+    pub busy: i64,
+    pub price_input: f64,
+    pub price_output: f64,
+    pub context_limit: Option<i32>,
+    pub output_limit: Option<i32>,
+    pub enabled: bool,
+    /// All tokens spent through this key.
+    pub tokens_used: i64,
+    pub cost_used: f64,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Sandbox {
+    pub name: String,
+    pub image: String,
+    pub description: String,
+    pub models: Vec<String>,
+    pub default_model: String,
+    pub enabled: bool,
+}
+
+/// Input for creating or updating a key. On update an empty `api_key` keeps the old one.
+#[derive(Debug, Deserialize)]
+pub struct KeyInput {
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    pub models: Vec<String>,
+    pub max_concurrent: i32,
+    #[serde(default)]
+    pub price_input: f64,
+    #[serde(default)]
+    pub price_output: f64,
+    pub context_limit: Option<i32>,
+    pub output_limit: Option<i32>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SandboxInput {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub description: String,
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub fn mask(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 12 {
+        return "••••".into();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn clean_models(models: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for m in models {
+        let m = m.trim();
+        if m.is_empty() {
+            continue;
+        }
+        if m.len() > 120 || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("неверное имя модели: {m}");
+        }
+        if !out.iter().any(|o| o == m) {
+            out.push(m.to_string());
+        }
+    }
+    if out.is_empty() {
+        bail!("нужна хотя бы одна модель");
+    }
+    Ok(out)
+}
+
+impl KeyInput {
+    fn validate(mut self, creating: bool) -> Result<Self> {
+        self.name = self.name.trim().to_string();
+        self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        self.api_key = self.api_key.trim().to_string();
+        if !valid_name(&self.name) {
+            bail!("имя ключа: латиница, цифры, - _ . (до 40 символов)");
+        }
+        if !(self.base_url.starts_with("https://") || self.base_url.starts_with("http://")) {
+            bail!("base URL должен начинаться с https://");
+        }
+        if creating && self.api_key.is_empty() {
+            bail!("укажи сам ключ");
+        }
+        if self
+            .api_key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            bail!("в ключе не должно быть пробелов");
+        }
+        self.models = clean_models(&self.models)?;
+        if !(1..=64).contains(&self.max_concurrent) {
+            bail!("одновременных запросов: от 1 до 64");
+        }
+        if self.price_input < 0.0 || self.price_output < 0.0 {
+            bail!("цена не может быть отрицательной");
+        }
+        for l in [self.context_limit, self.output_limit]
+            .into_iter()
+            .flatten()
+        {
+            if l <= 0 {
+                bail!("лимиты токенов должны быть положительными");
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl SandboxInput {
+    fn validate(mut self) -> Result<Self> {
+        self.name = self.name.trim().to_string();
+        self.image = self.image.trim().to_string();
+        self.description = self.description.trim().to_string();
+        if !valid_name(&self.name) {
+            bail!("имя песочницы: латиница, цифры, - _ . (до 40 символов)");
+        }
+        if self.image.is_empty()
+            || self.image.chars().any(|c| c.is_whitespace())
+            || self.image.starts_with('-')
+        {
+            bail!("неверное имя образа");
+        }
+        self.models = clean_models(&self.models)?;
+        let default = self
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or(&self.models[0])
+            .to_string();
+        if !self.models.contains(&default) {
+            bail!("модель по умолчанию должна быть в списке моделей");
+        }
+        self.default_model = Some(default);
+        Ok(self)
+    }
+}
+
+// ---- keys ----
+
+pub async fn keys(db: &Db) -> sqlx::Result<Vec<KeyRow>> {
+    sqlx::query_as("SELECT * FROM provider_keys ORDER BY name")
+        .fetch_all(db)
+        .await
+}
+
+pub async fn key(db: &Db, id: i32) -> sqlx::Result<Option<KeyRow>> {
+    sqlx::query_as("SELECT * FROM provider_keys WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn key_views(db: &Db) -> sqlx::Result<Vec<KeyView>> {
+    let busy: HashMap<i32, i64> = sqlx::query_as::<_, (i32, i64)>(
+        "SELECT key_id, count(*) FROM tasks WHERE status = 'running' AND key_id IS NOT NULL GROUP BY key_id",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    let spent: HashMap<i32, (i64, i64)> = sqlx::query_as::<_, (i32, i64, i64)>(
+        "SELECT key_id, \
+             COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens + cache_read_tokens + cache_write_tokens), 0)::bigint, \
+             COALESCE(SUM(cost_micro_usd), 0)::bigint \
+         FROM usage WHERE key_id IS NOT NULL GROUP BY key_id",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|(k, t, c)| (k, (t, c)))
+    .collect();
+    Ok(keys(db)
+        .await?
+        .into_iter()
+        .map(|k| {
+            let (tokens_used, cost_micro) = spent.get(&k.id).copied().unwrap_or((0, 0));
+            KeyView {
+                id: k.id,
+                api_key_masked: mask(&k.api_key),
+                busy: busy.get(&k.id).copied().unwrap_or(0),
+                name: k.name,
+                base_url: k.base_url,
+                models: k.models,
+                max_concurrent: k.max_concurrent,
+                price_input: k.price_input,
+                price_output: k.price_output,
+                context_limit: k.context_limit,
+                output_limit: k.output_limit,
+                enabled: k.enabled,
+                tokens_used,
+                cost_used: cost_micro as f64 / 1e6,
+            }
+        })
+        .collect())
+}
+
+pub async fn create_key(db: &Db, input: KeyInput) -> Result<i32> {
+    let k = input.validate(true)?;
+    let id: i32 = sqlx::query_scalar(
+        "INSERT INTO provider_keys (name, base_url, api_key, models, max_concurrent, price_input, \
+             price_output, context_limit, output_limit, enabled) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id",
+    )
+    .bind(&k.name)
+    .bind(&k.base_url)
+    .bind(&k.api_key)
+    .bind(&k.models)
+    .bind(k.max_concurrent)
+    .bind(k.price_input)
+    .bind(k.price_output)
+    .bind(k.context_limit)
+    .bind(k.output_limit)
+    .bind(k.enabled)
+    .fetch_one(db)
+    .await
+    .map_err(unique_violation("ключ с таким именем уже есть"))?;
+    Ok(id)
+}
+
+pub async fn update_key(db: &Db, id: i32, input: KeyInput) -> Result<()> {
+    let k = input.validate(false)?;
+    let res = sqlx::query(
+        "UPDATE provider_keys SET name=$2, base_url=$3, \
+             api_key = CASE WHEN $4 = '' THEN api_key ELSE $4 END, \
+             models=$5, max_concurrent=$6, price_input=$7, price_output=$8, \
+             context_limit=$9, output_limit=$10, enabled=$11 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&k.name)
+    .bind(&k.base_url)
+    .bind(&k.api_key)
+    .bind(&k.models)
+    .bind(k.max_concurrent)
+    .bind(k.price_input)
+    .bind(k.price_output)
+    .bind(k.context_limit)
+    .bind(k.output_limit)
+    .bind(k.enabled)
+    .execute(db)
+    .await
+    .map_err(unique_violation("ключ с таким именем уже есть"))?;
+    if res.rows_affected() == 0 {
+        bail!("ключ не найден");
+    }
+    Ok(())
+}
+
+pub async fn delete_key(db: &Db, id: i32) -> Result<()> {
+    let running: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE status = 'running' AND key_id = $1")
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+    if running > 0 {
+        bail!(
+            "ключ сейчас используют {running} агент(а): сначала выключи его и дождись конца задач"
+        );
+    }
+    sqlx::query("DELETE FROM provider_keys WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---- sandboxes ----
+
+pub async fn sandboxes(db: &Db) -> sqlx::Result<Vec<Sandbox>> {
+    sqlx::query_as("SELECT name, image, description, models, default_model, enabled FROM sandboxes ORDER BY name")
+        .fetch_all(db)
+        .await
+}
+
+pub async fn sandbox(db: &Db, name: &str) -> sqlx::Result<Option<Sandbox>> {
+    sqlx::query_as(
+        "SELECT name, image, description, models, default_model, enabled FROM sandboxes WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput) -> Result<()> {
+    let s = input.validate()?;
+    let default = s.default_model.clone().unwrap_or_default();
+    match original {
+        None => {
+            sqlx::query(
+                "INSERT INTO sandboxes (name, image, description, models, default_model, enabled) \
+                 VALUES ($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(&s.name)
+            .bind(&s.image)
+            .bind(&s.description)
+            .bind(&s.models)
+            .bind(&default)
+            .bind(s.enabled)
+            .execute(db)
+            .await
+            .map_err(unique_violation("песочница с таким именем уже есть"))?;
+        }
+        Some(orig) => {
+            let res = sqlx::query(
+                "UPDATE sandboxes SET name=$2, image=$3, description=$4, models=$5, default_model=$6, enabled=$7 \
+                 WHERE name = $1",
+            )
+            .bind(orig)
+            .bind(&s.name)
+            .bind(&s.image)
+            .bind(&s.description)
+            .bind(&s.models)
+            .bind(&default)
+            .bind(s.enabled)
+            .execute(db)
+            .await
+            .map_err(unique_violation("песочница с таким именем уже есть"))?;
+            if res.rows_affected() == 0 {
+                bail!("песочница не найдена");
+            }
+            // Queued tasks follow a rename.
+            if orig != s.name {
+                sqlx::query(
+                    "UPDATE tasks SET sandbox = $2 WHERE sandbox = $1 AND status = 'queued'",
+                )
+                .bind(orig)
+                .bind(&s.name)
+                .execute(db)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn delete_sandbox(db: &Db, name: &str) -> Result<()> {
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE sandbox = $1 AND status IN ('queued', 'running')",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await?;
+    if active > 0 {
+        bail!("в песочнице {active} задач(и) в очереди или в работе: сначала выключи её");
+    }
+    sqlx::query("DELETE FROM sandboxes WHERE name = $1")
+        .bind(name)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+fn unique_violation(msg: &'static str) -> impl Fn(sqlx::Error) -> anyhow::Error {
+    move |e| match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => anyhow::anyhow!(msg),
+        _ => e.into(),
+    }
+}
+
+/// Per model: total and free key slots, and queued tasks. For `list_sandboxes`
+/// and the admin.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ModelCapacity {
+    pub keys: i64,
+    pub slots: i64,
+    pub busy: i64,
+    pub queued: i64,
+}
+
+pub async fn model_capacity(db: &Db) -> sqlx::Result<HashMap<String, ModelCapacity>> {
+    let mut out: HashMap<String, ModelCapacity> = HashMap::new();
+    let views = key_views(db).await?;
+    for k in views.iter().filter(|k| k.enabled) {
+        for m in &k.models {
+            let c = out.entry(m.clone()).or_default();
+            c.keys += 1;
+            c.slots += k.max_concurrent as i64;
+            c.busy += k.busy;
+        }
+    }
+    let queued: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT model, count(*) FROM tasks WHERE status = 'queued' AND sandbox IS NOT NULL GROUP BY model",
+    )
+    .fetch_all(db)
+    .await?;
+    for (m, n) in queued {
+        out.entry(m).or_default().queued = n;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_keys() {
+        assert_eq!(mask("sk-ahub-1234567890abcdef"), "sk-ahub-…cdef");
+        assert_eq!(mask("short"), "••••");
+    }
+
+    #[test]
+    fn validates_sandbox() {
+        let s = SandboxInput {
+            name: " rust ".into(),
+            image: "ai-cluster-agent-rust".into(),
+            description: String::new(),
+            models: vec!["a".into(), " b ".into(), "a".into(), "".into()],
+            default_model: None,
+            enabled: true,
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(s.name, "rust");
+        assert_eq!(s.models, vec!["a", "b"]);
+        assert_eq!(s.default_model.as_deref(), Some("a"));
+        let bad = SandboxInput {
+            name: "x".into(),
+            image: "img".into(),
+            description: String::new(),
+            models: vec!["a".into()],
+            default_model: Some("z".into()),
+            enabled: true,
+        };
+        assert!(bad.validate().is_err());
+    }
+}

@@ -82,6 +82,8 @@ async fn claim(
 async fn report(State(st): State<AppState>, Json(r): Json<Report>) -> Result<StatusCode, ApiError> {
     tracing::info!(task = r.task_id, worker = %r.worker, outcome = ?r.outcome, "report");
     st.handle_report(r).await?;
+    // The run freed a worker slot and maybe a key slot: let waiting claims look again.
+    st.queued.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 

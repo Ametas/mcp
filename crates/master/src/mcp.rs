@@ -20,13 +20,15 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
-use crate::service::{AppState, fmt_tokens, fmt_usd, report_markdown, start_of_today, tail_lines};
+use crate::service::{AppState, fmt_cost, fmt_tokens, report_markdown, start_of_today, tail_lines};
 
 const INSTRUCTIONS: &str = "\
 AI cluster: delegate coding tasks to agents running on worker servers.
 You are the orchestrator. Agents never merge: each finished task is a PR that you review.
-Start with list_repos to see the repositories you can use.
+Start with list_repos and list_sandboxes: a task runs in a sandbox (stack image) with one of its models;
+it waits while all keys of that model are busy, tasks for other models go ahead.
 Loop: submit_task (one focused change, with acceptance criteria and a verify_cmd) → wait_tasks →
 get_task (agent report, files, verification) → get_diff for the files you need →
 merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.";
@@ -60,6 +62,8 @@ pub struct SubmitTask {
     pub repo: Option<String>,
     /// Branch to start from and to open the PR against. Default: the repository's default branch.
     pub base_branch: Option<String>,
+    /// Sandbox (stack environment) to run in, see list_sandboxes. May be omitted when only one exists.
+    pub sandbox: Option<String>,
     /// Model override for the agent, e.g. "deepseek/deepseek-v4-pro" for harder tasks.
     pub model: Option<String>,
     /// Time limit for one agent run, in minutes.
@@ -137,6 +141,57 @@ impl ClusterMcp {
         }
     }
 
+    /// Resolves the task's sandbox and model; `(None, model)` without sandboxes
+    /// (the worker's own agent config is used then).
+    async fn pick_sandbox(
+        &self,
+        sandbox: Option<String>,
+        model: Option<String>,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let all = catalog::sandboxes(&self.st.db).await.map_err(err)?;
+        let enabled: Vec<&catalog::Sandbox> = all.iter().filter(|s| s.enabled).collect();
+        let sb = match sandbox.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => match all.iter().find(|s| s.name == name) {
+                Some(s) if s.enabled => s,
+                Some(_) => return Err(err(format!("песочница {name} выключена"))),
+                None => {
+                    let names: Vec<&str> = enabled.iter().map(|s| s.name.as_str()).collect();
+                    return Err(err(format!(
+                        "нет песочницы {name}, есть: {}",
+                        names.join(", ")
+                    )));
+                }
+            },
+            None if all.is_empty() => return Ok((None, model)),
+            None => match enabled.as_slice() {
+                [only] => *only,
+                [] => return Err(err("все песочницы выключены")),
+                many => {
+                    let names: Vec<&str> = many.iter().map(|s| s.name.as_str()).collect();
+                    return Err(err(format!("укажи sandbox, есть: {}", names.join(", "))));
+                }
+            },
+        };
+        let model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| sb.default_model.clone());
+        if !sb.models.contains(&model) {
+            return Err(err(format!(
+                "модели {model} нет в песочнице {}, есть: {}",
+                sb.name,
+                sb.models.join(", ")
+            )));
+        }
+        let cap = catalog::model_capacity(&self.st.db).await.map_err(err)?;
+        if cap.get(&model).is_none_or(|c| c.keys == 0) {
+            return Err(err(format!(
+                "для модели {model} нет ни одного включённого ключа: добавь его в админке"
+            )));
+        }
+        Ok((Some(sb.name.clone()), Some(model)))
+    }
+
     #[tool(
         description = "Cluster overview: workers (online, busy slots), task counts by status, active tasks."
     )]
@@ -167,9 +222,28 @@ impl ClusterMcp {
         let _ = writeln!(
             s,
             "Затраты сегодня (UTC): {} · {} токенов",
-            fmt_usd(today.cost_usd()),
+            fmt_cost(today.cost_usd(), &self.st.cfg.currency),
             fmt_tokens(today.tokens())
         );
+        let keys = catalog::key_views(&self.st.db).await.map_err(err)?;
+        if !keys.is_empty() {
+            s.push_str("Ключи моделей:\n");
+            for k in &keys {
+                let _ = writeln!(
+                    s,
+                    "  {} — {}занято {}/{} · {}",
+                    k.name,
+                    if k.enabled {
+                        ""
+                    } else {
+                        "ВЫКЛЮЧЕН · "
+                    },
+                    k.busy,
+                    k.max_concurrent,
+                    k.models.join(", ")
+                );
+            }
+        }
         s.push_str("Задачи: ");
         let c: Vec<String> = counts.iter().map(|(st, n)| format!("{st} {n}")).collect();
         s.push_str(if c.is_empty() { "нет" } else { "" });
@@ -219,6 +293,58 @@ impl ClusterMcp {
     }
 
     #[tool(
+        description = "Sandboxes (stack environments) agents run in: image, allowed models with the default \
+        marked, and per model the key slots in use and tasks waiting. A task waits while all keys of its model are busy."
+    )]
+    async fn list_sandboxes(&self) -> ToolResult {
+        let sandboxes = catalog::sandboxes(&self.st.db).await.map_err(err)?;
+        if sandboxes.is_empty() {
+            return Ok("Песочниц нет: задачи идут на агента из конфига воркера. Песочницы и ключи добавляются в админке.".into());
+        }
+        let cap = catalog::model_capacity(&self.st.db).await.map_err(err)?;
+        let mut s = String::new();
+        for sb in sandboxes {
+            let _ = writeln!(
+                s,
+                "{}{} — образ {}{}",
+                sb.name,
+                if sb.enabled {
+                    ""
+                } else {
+                    " (выключена)"
+                },
+                sb.image,
+                if sb.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", sb.description)
+                }
+            );
+            for m in &sb.models {
+                let c = cap.get(m).cloned().unwrap_or_default();
+                let mark = if *m == sb.default_model {
+                    " (по умолчанию)"
+                } else {
+                    ""
+                };
+                if c.keys == 0 {
+                    let _ = writeln!(
+                        s,
+                        "  {m}{mark}: нет включённых ключей, задачи не запустятся"
+                    );
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "  {m}{mark}: занято {}/{} слотов ключей, в очереди {}",
+                        c.busy, c.slots, c.queued
+                    );
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    #[tool(
         description = "Queue a coding task for an agent. Returns the task id immediately; the agent works \
         on its own branch and the result comes back as a PR for you to review. One focused change per task."
     )]
@@ -240,6 +366,7 @@ impl ClusterMcp {
         if p.title.trim().is_empty() || p.spec.trim().is_empty() {
             return Err(err("title и spec обязательны"));
         }
+        let (sandbox, model) = self.pick_sandbox(p.sandbox, p.model).await?;
         let timeout_min = p
             .timeout_min
             .unwrap_or(cfg.default_timeout_min)
@@ -254,7 +381,8 @@ impl ClusterMcp {
                 spec: p.spec,
                 acceptance: p.acceptance,
                 verify_cmd: p.verify_cmd.filter(|c| !c.trim().is_empty()),
-                model: p.model,
+                model,
+                sandbox,
                 timeout_sec: (timeout_min * 60) as i32,
                 priority: p.priority.unwrap_or(0),
                 idempotency_key: p.idempotency_key,
@@ -377,14 +505,14 @@ impl ClusterMcp {
             let _ = writeln!(
                 s,
                 "Затраты по задаче: {} · {} токенов · прогонов {}",
-                fmt_usd(usage.cost_usd()),
+                fmt_cost(usage.cost_usd(), &self.st.cfg.currency),
                 fmt_tokens(usage.tokens()),
                 usage.runs
             );
         }
         if let Some(r) = &t.report {
             s.push('\n');
-            s.push_str(&report_markdown(&t, &r.0));
+            s.push_str(&report_markdown(&t, &r.0, &self.st.cfg.currency));
             if let Some(e) = &r.0.error {
                 let _ = writeln!(s, "\nОшибка: {e}");
             }
