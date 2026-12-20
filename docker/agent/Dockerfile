@@ -7,6 +7,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Pinned: the worker parses `opencode run --format json` events (cost, tokens).
 ARG OPENCODE_VERSION=1.19.6
 RUN npm install -g opencode-ai@${OPENCODE_VERSION} && npm cache clean --force
+# OpenCode runs `npm install @opencode-ai/plugin` into its config dir on startup,
+# which writes node_modules into every fresh agent HOME. Pre-install it once in
+# a read-only dir; runner.rs sets XDG_CONFIG_HOME there for agent runs.
+RUN mkdir -p /opt/opencode-xdg/opencode \
+    && cd /opt/opencode-xdg/opencode \
+    && printf '{"private":true,"dependencies":{"@opencode-ai/plugin":"%s"}}\n' "${OPENCODE_VERSION}" > package.json \
+    && npm install --no-audit --no-fund --ignore-scripts --omit=dev \
+    && npm cache clean --force \
+    && printf 'node_modules\n' > .gitignore \
+    && chmod -R a-w /opt/opencode-xdg
 # The worker runs the container as its own uid with HOME on the workspace.
 COPY opencode.json /etc/opencode/opencode.json
 ENV OPENCODE_CONFIG=/etc/opencode/opencode.json
