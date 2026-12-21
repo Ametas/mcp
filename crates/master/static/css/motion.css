@@ -20,7 +20,7 @@
 html[data-motion="on"] .is-enter {
   animation:
     enter-in var(--d-2, 220ms) var(--ease, cubic-bezier(.2, .8, .2, 1)) both,
-    enter-bg 1.2s var(--ease, cubic-bezier(.2, .8, .2, 1)) both;
+    enter-bg 1.2s var(--ease, cubic-bezier(.2, .8, .2, 1));
 }
 html[data-motion="on"] .is-leave { animation: leave-out var(--d-1, 120ms) var(--ease, cubic-bezier(.2, .8, .2, 1)) both; }
 html[data-motion="on"] .is-pop { animation: pop var(--d-3, 380ms) var(--ease, cubic-bezier(.2, .8, .2, 1)); }
@@ -42,7 +42,6 @@ html[data-motion="on"] .key-spin { animation: spin .8s linear infinite; }
 }
 @keyframes enter-bg {
   from { background-color: rgba(76, 141, 255, .14); }
-  to { background-color: transparent; }
 }
 @keyframes leave-out {
   from { opacity: 1; transform: none; }
@@ -54,8 +53,8 @@ html[data-motion="on"] .key-spin { animation: spin .8s linear infinite; }
   100% { transform: scale(1); }
 }
 @keyframes pulse-dot {
-  0% { box-shadow: 0 0 0 0 rgba(48, 209, 88, .45); }
-  100% { box-shadow: 0 0 0 8px rgba(48, 209, 88, 0); }
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); }
+  100% { box-shadow: 0 0 0 8px transparent; }
 }
 @keyframes skeleton-shimmer {
   from { background-position: 200% 0; }

@@ -159,6 +159,8 @@ export function withTransition(update) {
   if (typeof document !== "undefined" && typeof document.startViewTransition === "function" && motionOn()) {
     try {
       const tr = document.startViewTransition(() => run());
+      // A newer transition skips this one; its promises then reject and nobody waits for them.
+      for (const p of [tr.ready, tr.finished]) p?.catch?.(() => {});
       if (tr && typeof tr.updateCallbackDone?.then === "function") return tr.updateCallbackDone;
       if (tr && typeof tr.finished?.then === "function") return tr.finished.then(() => undefined, e => { throw e; });
       return Promise.resolve();
