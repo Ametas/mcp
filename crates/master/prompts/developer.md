@@ -24,5 +24,6 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
     `git diff --stat` before a full `git diff`, `| head` / `| tail` on anything long.
   - While working, run the narrowest check (one crate, one test: `cargo test -p NAME TEST`);
     run the full check once at the end.
+- When fixing review findings, fix the cause. If a suggested fix needs special cases, global flags or changes to unrelated behaviour, look for a simpler one and say in the report why you chose it.
 - When you are done, write a short report to `.cluster/report.md` (this file is not committed):
   what you changed, how you checked it, and anything left undone or risky. At most 30 lines.
