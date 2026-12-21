@@ -524,6 +524,37 @@ impl ClusterMcp {
                     })
                     .collect();
                 let _ = writeln!(s, "  образ: {}", states.join(", "));
+                // While building: the latest build line, so a stuck build is visible.
+                for b in mine.iter().filter(|b| b.state == "building") {
+                    if let Some(line) = b.last_line.as_deref().filter(|l| !l.trim().is_empty()) {
+                        let _ = writeln!(s, "  {} собирает: {}", b.worker, line_cut(line, 200));
+                    }
+                }
+                // Failed builds: the tail of the build output, once per distinct error.
+                let mut shown: Vec<&str> = Vec::new();
+                for b in mine.iter().filter(|b| b.state == "failed") {
+                    let Some(e) = b.error.as_deref().map(str::trim).filter(|e| !e.is_empty())
+                    else {
+                        continue;
+                    };
+                    if shown.contains(&e) {
+                        continue;
+                    }
+                    shown.push(e);
+                    let workers: Vec<&str> = mine
+                        .iter()
+                        .filter(|o| {
+                            o.state == "failed" && o.error.as_deref().map(str::trim) == Some(e)
+                        })
+                        .map(|o| o.worker.as_str())
+                        .collect();
+                    let _ = writeln!(
+                        s,
+                        "  ошибка сборки ({}):\n```\n{}\n```",
+                        workers.join(", "),
+                        tail_chars(&crate::service::tail_lines(e, 40), 4000)
+                    );
+                }
                 if let Some(tools) = mine.iter().find_map(|b| b.tools.as_deref()) {
                     let names: Vec<&str> =
                         tools.lines().filter_map(|l| l.split(':').next()).collect();
@@ -1382,6 +1413,28 @@ fn task_line(
 }
 
 /// Keeps the `diff --git` sections whose path starts with `prefix`.
+/// One line cut to `max` characters, with `…` when cut.
+fn line_cut(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// The last `max` characters of `s`, with `…` in front when cut.
+fn tail_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(s.chars().skip(n - max));
+    out
+}
+
 fn filter_diff(diff: &str, prefix: &str) -> String {
     let mut out = String::new();
     let mut keep = false;
