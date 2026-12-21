@@ -83,12 +83,11 @@ async fn main() -> Result<()> {
     }
 
     let shutdown = CancellationToken::new();
-    tokio::spawn(reaper(st.clone(), shutdown.clone()));
-
     let app = app(st.clone(), shutdown.clone());
     let listener = tokio::net::TcpListener::bind(&st.cfg.listen)
         .await
         .with_context(|| format!("binding {}", st.cfg.listen))?;
+    tokio::spawn(reaper(st.clone(), shutdown.clone()));
     tracing::info!("cluster-master listening on {}", st.cfg.listen);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -143,6 +142,7 @@ fn app(st: AppState, shutdown: CancellationToken) -> Router {
 
 /// Every 15 s: re-queue running tasks whose worker stopped heartbeating.
 async fn reaper(st: AppState, shutdown: CancellationToken) {
+    let started = tokio::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
@@ -157,7 +157,7 @@ async fn reaper(st: AppState, shutdown: CancellationToken) {
             }
             Err(e) => tracing::error!("reaper: {e:#}"),
         }
-        match review::reap(&st.db, st.cfg.worker_offline_sec).await {
+        match review::reap(&st.db, st.cfg.worker_offline_sec, started.elapsed()).await {
             Ok(n) if n > 0 => st.queued.notify_waiters(),
             Ok(_) => {}
             Err(e) => tracing::error!("review reaper: {e:#}"),

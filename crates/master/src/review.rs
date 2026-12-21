@@ -128,9 +128,9 @@ pub async fn after_pr(
                 .await?;
         }
         AfterPush::Queue => {
-            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, model, deadline, memory_mb, cpus) VALUES ($1,$2,$3,$4,now() + make_interval(secs => $5),$6,$7)")
+            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,$4,$5,now() + make_interval(secs => $5::int),$6,$7)")
                 .bind(task.id).bind(task.iteration).bind(&report.head_sha).bind(&cfg.model)
-                .bind(cfg.timeout_min.clamp(1, 1440) as f64 * 60.0).bind(cfg.memory_mb.clamp(64, 1_048_576) as i64)
+                .bind(cfg.timeout_min.clamp(1, 1440) as i32 * 60).bind(cfg.memory_mb.clamp(64, 1_048_576) as i64)
                 .bind(cfg.cpus.clamp(0.01, 1024.0)).execute(&mut *tx).await?;
             db::add_event_tx(
                 &mut tx,
@@ -204,16 +204,17 @@ pub async fn claim(
            JOIN workers w ON w.name = $1 AND w.role = 'reviewer' AND w.instance IS NOT DISTINCT FROM NULLIF($2, '')
            CROSS JOIN LATERAL (SELECT id FROM free WHERE slots > 0 AND r.model = ANY(models) ORDER BY slots DESC, id LIMIT 1) f
            WHERE t.status = 'pre_review' AND t.iteration = r.iteration AND t.head_sha = r.head_sha
-             AND r.status = 'queued' AND r.deadline > now()
-             AND w.last_seen > now() - make_interval(secs => $4)
+              AND r.status = 'queued' AND r.queue_deadline > statement_timestamp()
+              AND w.last_seen > statement_timestamp() - make_interval(secs => $4)
              AND (SELECT count(*) FROM reviews b WHERE b.worker = w.name AND b.status = 'running') < w.slots_total
              AND (w.memory_capacity_mb IS NULL OR r.memory_mb <= w.memory_capacity_mb -
                  (SELECT COALESCE(sum(b.memory_mb), 0) FROM reviews b WHERE b.worker = w.name AND b.status = 'running'))
            ORDER BY r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED)
-         UPDATE reviews r SET status = 'running', worker = $1, instance = $2, lease_until = now() + make_interval(secs => $3),
-            attempt = attempt + 1, key_id = pick.key_id, started_at = now()
+          UPDATE reviews r SET status = 'running', worker = $1, instance = $2, lease_until = statement_timestamp() + make_interval(secs => $3),
+             attempt = attempt + 1, key_id = pick.key_id, started_at = statement_timestamp(),
+             deadline = statement_timestamp() + make_interval(secs => r.timeout_sec)
          FROM pick WHERE r.id = pick.id RETURNING r.id, r.task_id, r.iteration, r.head_sha, r.attempt, r.key_id, r.model,
-         ceil(extract(epoch FROM r.deadline - now()))::bigint AS timeout_sec, r.memory_mb, r.cpus")
+          r.timeout_sec::bigint AS timeout_sec, r.memory_mb, r.cpus")
         .bind(&req.worker).bind(&req.instance).bind(lease as f64).bind(offline as f64).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(job)
@@ -261,10 +262,10 @@ enum ReapAction {
     Skip(&'static str),
 }
 
-fn reap_action(online: bool, timed_out: bool, lost: bool, attempt: i32) -> ReapAction {
+fn reap_action(offline: bool, timed_out: bool, lost: bool, attempt: i32) -> ReapAction {
     if timed_out {
         ReapAction::Skip("истёк тайм-аут")
-    } else if !online {
+    } else if offline {
         ReapAction::Skip(NO_REVIEWER)
     } else if lost && attempt >= 2 {
         ReapAction::Skip("воркер потерян, попытки исчерпаны")
@@ -328,7 +329,9 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
                     .map(|v| v.summary.as_str())
                     .or(r.error.as_deref());
                 sqlx::query("UPDATE reviews SET status = $2, verdict = $3, summary = $4, findings = $5, usage = $6, token_stats = $7,
-                    finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL WHERE id = $1")
+                    finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL,
+                    queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
+                    deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
                     .bind(r.review_id).bind(if retry { "queued" } else if verdict.is_some() { "done" } else { "failed" })
                     .bind(verdict).bind(summary).bind(Json(r.result.as_ref().map_or(&[][..], |v| v.findings.as_slice())))
                     .bind(r.usage.as_ref().map(Json)).bind(r.token_stats.as_ref().map(Json)).execute(&mut *tx).await?;
@@ -372,25 +375,35 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
     tx.commit().await
 }
 
-pub async fn reap(db: &Db, offline: i64) -> sqlx::Result<u64> {
+fn reviewers_offline(online: bool, uptime: std::time::Duration, offline_sec: i64) -> bool {
+    // Allow one extra default heartbeat (10 s) for workers to reconnect after startup.
+    !online && uptime >= std::time::Duration::from_secs(offline_sec.max(0) as u64 + 10)
+}
+
+pub async fn reap(db: &Db, offline: i64, uptime: std::time::Duration) -> sqlx::Result<u64> {
     let mut tx = db.begin().await?;
     let (online,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM workers WHERE role = 'reviewer' AND slots_total > 0 AND last_seen > now() - make_interval(secs => $1))")
         .bind(offline as f64).fetch_one(&mut *tx).await?;
+    let offline = reviewers_offline(online, uptime, offline);
     let tasks: Vec<i64> = sqlx::query_scalar("SELECT t.id FROM tasks t WHERE t.status = 'pre_review' AND (
         EXISTS (SELECT 1 FROM reviews r WHERE r.task_id = t.id AND r.iteration = t.iteration AND r.status IN ('queued','running')
-           AND (NOT $1 OR r.deadline <= now() OR (r.status = 'running' AND r.lease_until <= now())))
+           AND ($1 OR (CASE WHEN r.status = 'queued' THEN r.queue_deadline ELSE r.deadline END) <= now()
+                   OR (r.status = 'running' AND r.lease_until <= now())))
         OR (t.updated_at < now() - interval '2 minutes' AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.task_id = t.id AND r.iteration = t.iteration)))
-        ORDER BY t.id FOR UPDATE SKIP LOCKED").bind(online).fetch_all(&mut *tx).await?;
+         ORDER BY t.id FOR UPDATE SKIP LOCKED").bind(offline).fetch_all(&mut *tx).await?;
     for &task in &tasks {
-        let found: Option<(i64, bool, bool, i32)> = sqlx::query_as("SELECT r.id, r.deadline <= now(), COALESCE(r.lease_until <= now(), false), r.attempt
+        let found: Option<(i64, bool, bool, i32)> = sqlx::query_as("SELECT r.id,
+            (CASE WHEN r.status = 'queued' THEN r.queue_deadline ELSE r.deadline END) <= now(),
+            COALESCE(r.lease_until <= now(), false), r.attempt
             FROM reviews r JOIN tasks t ON t.id = r.task_id AND t.iteration = r.iteration WHERE r.task_id = $1 AND r.status IN ('queued','running') FOR UPDATE OF r")
             .bind(task).fetch_optional(&mut *tx).await?;
         if let Some((id, timed_out, lost, attempt)) = found {
-            match reap_action(online, timed_out, lost, attempt) {
+            match reap_action(offline, timed_out, lost, attempt) {
                 ReapAction::Keep => {}
                 ReapAction::Retry => {
                     sqlx::query(
-                        "UPDATE reviews SET status = 'queued', lease_until = NULL WHERE id = $1",
+                        "UPDATE reviews SET status = 'queued', lease_until = NULL, deadline = NULL,
+                         queue_deadline = now() + make_interval(secs => timeout_sec) WHERE id = $1",
                     )
                     .bind(id)
                     .execute(&mut *tx)
@@ -464,16 +477,35 @@ mod tests {
 
     #[test]
     fn timeout_overrides_retry_and_offline_skips() {
-        assert_eq!(reap_action(true, false, true, 1), ReapAction::Retry);
+        assert_eq!(reap_action(false, false, true, 1), ReapAction::Retry);
         assert_eq!(
-            reap_action(true, true, true, 1),
+            reap_action(false, true, true, 1),
             ReapAction::Skip("истёк тайм-аут")
         );
         assert_eq!(
-            reap_action(false, false, false, 0),
+            reap_action(true, false, false, 0),
             ReapAction::Skip(NO_REVIEWER)
         );
-        assert_eq!(reap_action(true, false, false, 0), ReapAction::Keep);
+        assert_eq!(reap_action(false, false, false, 0), ReapAction::Keep);
+    }
+
+    #[test]
+    fn startup_grace_allows_reviewers_to_reconnect() {
+        use std::time::Duration;
+
+        let action = |uptime, online, timed_out| {
+            reap_action(
+                reviewers_offline(online, Duration::from_secs(uptime), 45),
+                timed_out,
+                false,
+                1,
+            )
+        };
+        assert_eq!(action(0, false, false), ReapAction::Keep);
+        assert_eq!(action(54, false, false), ReapAction::Keep);
+        assert_eq!(action(55, false, false), ReapAction::Skip(NO_REVIEWER));
+        assert_eq!(action(55, true, false), ReapAction::Keep);
+        assert_eq!(action(0, false, true), ReapAction::Skip("истёк тайм-аут"));
     }
 
     /// Run with `DATABASE_URL=... cargo test -p cluster-master review_queue -- --ignored`.
@@ -511,7 +543,34 @@ mod tests {
             after_pr(&db, &task, &r, &cfg, 45).await?;
             assert!(claim(&db, &coder, 90, 45).await?.is_none());
             assert!(db::claim(&db, "coder", 90).await?.is_none());
+            // Simulate a job queued for most of its wait window without sleeping.
+            sqlx::query("UPDATE reviews SET queue_deadline = now() + interval '30 seconds',
+                        created_at = now() + interval '30 seconds' - make_interval(secs => timeout_sec)
+                        WHERE task_id = $1 AND iteration = $2")
+                .bind(id).bind(iteration).execute(&db).await?;
             let job = claim(&db, &reviewer, 90, 45).await?.unwrap();
+            assert_eq!(job.timeout_sec(), cfg.timeout_min * 60);
+            let full_run_window: bool = sqlx::query_scalar(
+                "SELECT deadline = started_at + make_interval(secs => timeout_sec)
+                        AND deadline > queue_deadline FROM reviews WHERE id = $1",
+            )
+            .bind(job.id)
+            .fetch_one(&db)
+            .await?;
+            assert!(full_run_window);
+            sqlx::query(
+                "UPDATE reviews SET queue_deadline = now() - interval '1 second' WHERE id = $1",
+            )
+            .bind(job.id)
+            .execute(&db)
+            .await?;
+            sqlx::query("UPDATE workers SET last_seen = now() - interval '1 minute' WHERE role = 'reviewer'")
+                .execute(&db).await?;
+            // A newly restarted master must not skip a live run after its queue window.
+            assert_eq!(reap(&db, 45, std::time::Duration::ZERO).await?, 0);
+            sqlx::query("UPDATE workers SET last_seen = now() WHERE role = 'reviewer'")
+                .execute(&db)
+                .await?;
             finish(
                 &db,
                 &ReviewReport {
