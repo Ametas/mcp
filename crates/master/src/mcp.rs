@@ -53,7 +53,7 @@ pub struct ClusterMcp {
 type ToolResult = Result<String, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
-    format!("Ошибка: {e}")
+    format!("Ошибка: {e:#}")
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
