@@ -194,6 +194,8 @@ async function send(method, url, body, errEl, okMsg) {
 
 /* ---------- keys ---------- */
 let editingKey = null;
+const keyChecks = new Map();
+const keyChecking = new Set();
 function editKey(id) {
   const k = state.keys.find(x => x.id === id);
   editingKey = k ? k.id : null;
@@ -221,10 +223,54 @@ $("keyForm").addEventListener("submit", async e => {
   };
   const ok = editingKey === null ? await send("POST", "api/keys", body, $("keyErr"), "Ключ создан")
                                  : await send("PUT", "api/keys/" + editingKey, body, $("keyErr"), "Ключ сохранён");
-  if (ok) $("keyDialog").close();
+  if (ok) {
+    $("keyDialog").close();
+    if (editingKey !== null) {
+      keyChecks.delete(editingKey);
+      if (lastOverview) renderKeys(lastOverview);
+    }
+  }
 });
 async function removeKey(id, name) {
-  if (confirm(`Удалить ключ ${name}?`)) await send("DELETE", "api/keys/" + id, null, null, "Ключ удалён");
+  if (confirm(`Удалить ключ ${name}?`)) {
+    const ok = await send("DELETE", "api/keys/" + id, null, null, "Ключ удалён");
+    if (ok) {
+      keyChecks.delete(id);
+      if (lastOverview) renderKeys(lastOverview);
+    }
+  }
+}
+async function checkKey(id) {
+  if (keyChecking.has(id)) return;
+  keyChecking.add(id);
+  if (lastOverview) renderKeys(lastOverview);
+  let data;
+  try {
+    const r = await fetch("api/keys/" + id + "/check", { method: "POST" });
+    if (r.status === 401) { location.href = "login"; return; }
+    if (!r.ok) {
+      let msg = r.status + " " + r.statusText;
+      try { msg = (await r.json()).error || msg; } catch (_) {}
+      data = { ok: false, status: r.status, latency_ms: 0, message: msg, models_missing: [] };
+    } else {
+      data = await r.json();
+    }
+  } catch (e) {
+    data = { ok: false, status: 0, latency_ms: 0, message: "нет связи: " + e.message, models_missing: [] };
+  } finally {
+    keyChecking.delete(id);
+  }
+  keyChecks.set(id, data);
+  const text = data.ok ? `работает · ${Math.round(data.latency_ms)} мс` : (data.message || "ошибка");
+  toast(`Ключ: ${text}`, data.ok ? "ok" : "bad");
+  if (lastOverview) renderKeys(lastOverview);
+}
+function keyCheckHtml(id) {
+  const c = keyChecks.get(id);
+  if (!c) return "";
+  if (c.ok) return `<div class="key-check ok">работает · ${esc(Math.round(c.latency_ms))} мс</div>`;
+  const missing = (c.models_missing || []).length ? ` · нет моделей: ${c.models_missing.join(", ")}` : "";
+  return `<div class="key-check bad">${esc(c.message || "ошибка")}${esc(missing)}</div>`;
 }
 
 /* ---------- sandboxes ---------- */
@@ -425,13 +471,15 @@ function renderKeys(d) {
     <tbody>${d.keys.map(k => `<tr>
       <td><b>${esc(k.name)}</b>${k.enabled ? "" : ' <span class="badge s-cancelled">выкл</span>'}
         <div class="cell-sub mono">${esc(k.base_url)}</div>
-        <div class="cell-sub">${esc(k.api_format)} · <span class="mono">${esc(k.api_key_masked)}</span></div></td>
+        <div class="cell-sub">${esc(k.api_format)} · <span class="mono">${esc(k.api_key_masked)}</span></div>
+        ${keyCheckHtml(k.id)}</td>
       <td>${k.models.map(m => `<div>${esc(m)}</div>`).join("")}</td>
       <td>${k.busy}/${k.max_concurrent}<div class="bar">${Array.from({ length: Math.min(k.max_concurrent, 16) }, (_, i) =>
         `<i class="${i < k.busy ? "on" : ""}"></i>`).join("")}</div></td>
       <td class="hide-sm">${k.price_input || k.price_output ? `${money(k.price_input, cur)} / ${money(k.price_output, cur)}` : '<span class="muted">—</span>'}</td>
       <td class="hide-sm">${tok(k.tokens_used)} ток.<div class="cell-sub">${money(k.cost_used, cur)}</div></td>
-      <td><div class="actions"><button class="btn-ghost sm" data-key-edit="${k.id}">Изменить</button>
+      <td><div class="actions"><button class="btn-ghost sm" data-key-check="${k.id}"${keyChecking.has(k.id) ? " disabled" : ""}>${keyChecking.has(k.id) ? '<span class="key-spin"></span> Проверка…' : "Проверить"}</button>
+        <button class="btn-ghost sm" data-key-edit="${k.id}">Изменить</button>
         <button class="btn-ghost sm danger" data-key-del="${k.id}" data-key-name="${esc(k.name)}">Удалить</button></div></td>
     </tr>`).join("")}</tbody></table></div></div>`;
 }
@@ -880,6 +928,8 @@ document.addEventListener("click", e => {
     if (filter.dataset.filter !== "all") document.getElementById("recent").scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
+  const keyCheck = e.target.closest("[data-key-check]");
+  if (keyCheck) { checkKey(Number(keyCheck.dataset.keyCheck)); return; }
   const keyEdit = e.target.closest("[data-key-edit]");
   if (keyEdit) { editKey(Number(keyEdit.dataset.keyEdit)); return; }
   const keyDel = e.target.closest("[data-key-del]");
