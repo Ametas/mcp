@@ -1420,9 +1420,40 @@ async fn enforce_slot_cache_cap(dir: &Path, max_bytes: u64) {
 
 async fn remove_dir(p: &Path) -> Result<()> {
     match tokio::fs::remove_dir_all(p).await {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Some tools leave read-only directories behind (Go's module cache is 0555):
+        // make the tree writable and try once more.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let dir = p.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || make_dirs_writable(&dir)).await;
+        }
+        Err(e) => return Err(e).with_context(|| format!("removing {}", p.display())),
+    }
+    match tokio::fs::remove_dir_all(p).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("removing {}", p.display())),
+    }
+}
+
+/// Adds owner rwx to every directory under `p`. Never follows symlinks.
+fn make_dirs_writable(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = std::fs::read_dir(p) {
+        for entry in entries.flatten() {
+            make_dirs_writable(&entry.path());
+        }
     }
 }
 
@@ -1465,6 +1496,20 @@ fn parse_numstat(out: &str) -> Vec<FileStat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remove_dir_handles_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rm-ro-{}", std::process::id()));
+        let inner = root.join("go/pkg/mod/example.com/m@v1");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("go.mod"), "module m").unwrap();
+        for d in [&inner, &root.join("go/pkg/mod/example.com")] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_dir(&root).await.unwrap();
+        assert!(!root.exists());
+    }
 
     #[test]
     fn tail_keeps_last_bytes() {

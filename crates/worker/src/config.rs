@@ -142,7 +142,7 @@ pub struct AgentConfig {
     pub prebuild: bool,
     /// Per-repository caches on this worker: cache name to the environment
     /// variable that points the tool at its cache directory. Defaults to
-    /// cargo, npm and pip; `caches = {}` disables caching.
+    /// cargo, go (GOCACHE, GOMODCACHE), npm and pip; `caches = {}` disables caching.
     #[serde(default = "default_caches")]
     pub caches: BTreeMap<String, String>,
     /// Per-slot persistent build directories for coder tasks: cache name to the
@@ -236,6 +236,8 @@ fn default_build_timeout_min() -> u64 {
 fn default_caches() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("cargo".to_string(), "CARGO_HOME".to_string()),
+        ("go".to_string(), "GOCACHE".to_string()),
+        ("gomod".to_string(), "GOMODCACHE".to_string()),
         ("npm".to_string(), "npm_config_cache".to_string()),
         ("pip".to_string(), "PIP_CACHE_DIR".to_string()),
     ])
@@ -435,7 +437,7 @@ mod tests {
     fn default_caches() {
         let ag = agent("");
         let names: Vec<&str> = ag.caches.keys().map(|k| k.as_str()).collect();
-        assert_eq!(names, ["cargo", "npm", "pip"]);
+        assert_eq!(names, ["cargo", "go", "gomod", "npm", "pip"]);
     }
 
     #[test]
