@@ -65,7 +65,8 @@ function syncAttributes(oldEl, newEl) {
   const skipField = focused && (tag === "input" || tag === "textarea" || tag === "select");
   const skipOpen = tag === "details" || tag === "dialog", skipSelected = inFocusedSelect(oldEl);
   const skip = (name) => name === "class" || (skipField && (name === "value" || name === "checked")) ||
-    (skipOpen && name === "open") || (skipSelected && name === "selected");
+    (skipOpen && name === "open") || (name === "style" && oldEl.hasAttribute("popover")) || // placed by a script
+    (skipSelected && name === "selected");
   for (const a of Array.from(oldEl.attributes)) {
     if (!skip(a.name) && !newEl.hasAttribute(a.name)) { oldEl.removeAttribute(a.name); changed = true; }
   }

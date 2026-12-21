@@ -45,7 +45,7 @@ export function chipInput(el, { value = [], suggestions = [], placeholder = "", 
   const syncSuggestions = () => {
     const chosen = new Set(effective());
     dataList.replaceChildren();
-    for (const s of suggestions || []) {
+    for (const s of (typeof suggestions === "function" ? suggestions() : suggestions) || []) {
       if (chosen.has(s)) continue;
       const opt = doc.createElement("option");
       opt.value = s;

@@ -215,3 +215,14 @@ export function initCore() {
     if (b) { e.stopPropagation(); copyText(b.dataset.copy, b); }
   });
 }
+
+/* Keys for event rows: they do not depend on the position, so a new event does not re-create the old rows. */
+export function eventKeys(events = []) {
+  const seen = new Map();
+  return events.map(e => {
+    const base = `ev-${e.task_id ?? ""}-${e.at ?? ""}-${e.kind ?? ""}-${e.message ?? ""}`;
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    return n === 1 ? base : `${base}~${n}`;
+  });
+}

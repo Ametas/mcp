@@ -1,12 +1,106 @@
-/* ---- usage ---- */
-.currency-form { display: flex; align-items: center; gap: 6px; }
-.currency-form input { width: 76px; padding: 3px 7px; font-size: 12px; }
-.currency-form .err { font-size: 12px; }
-.stat-grid.usage { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-#usage-details h3 { margin: 16px 0 8px; font-size: 14px; }
-.usage-breakdown { margin-top: 8px; }
-.usage-total { font-weight: 650; background: var(--surface-2); }
+/* Usage view: see docs/design/admin-ui.md, section 12. */
+
+/* The currency form in Settings still uses this class, which used to live here. */
+.currency-form { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.currency-form input { width: 76px; height: 28px; padding: 0 var(--s-2); font-size: var(--t-xs); }
+.currency-form .err { font-size: var(--t-xs); }
+
+/* ---- period tiles as a segmented radio group ---- */
+.usage-period {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-2);
+  padding: var(--s-2); border-radius: var(--r-l); width: 100%;
+  background: var(--surface-2); border: 1px solid var(--line); overflow: visible;
+}
+.usage-period > label {
+  flex-direction: column; align-items: flex-start; justify-content: flex-start;
+  gap: 2px; min-height: 84px; padding: var(--s-3) var(--s-4);
+  border-radius: var(--r-m); text-align: left;
+}
+.usage-period > label:has(input:checked) {
+  background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-2), 0 0 0 1px var(--accent);
+}
+.usage-period .tile-label {
+  font-size: var(--t-xs); text-transform: uppercase; letter-spacing: .07em;
+  color: var(--muted); font-weight: 560;
+}
+.usage-period .tile-cost {
+  font-size: var(--t-xl); font-weight: 650; letter-spacing: -.02em; line-height: 1.15;
+  color: var(--fg); font-variant-numeric: tabular-nums;
+}
+.usage-period .tile-sub { font-size: var(--t-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ---- day chart ---- */
+.usage-chart { display: flex; flex-direction: column; gap: var(--s-3); padding: var(--s-4); min-width: 0; }
+.chart-metric { flex: none; }
+.chart-wrap { position: relative; min-width: 0; }
+.chart-svg { display: block; max-width: 100%; overflow: visible; }
+.chart-grid line { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3; }
+.chart-base { stroke: var(--line-2); stroke-width: 1; }
+.chart-tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart-label { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart-hit { fill: transparent; }
+.chart-col { outline: none; cursor: default; }
+.chart-col .chart-bar {
+  fill: var(--accent); opacity: .55;
+  transform-box: fill-box; transform-origin: center bottom;
+  transition: opacity var(--d-1) var(--ease);
+}
+.chart-col.today .chart-bar { opacity: 1; }
+.chart-col:hover .chart-bar, .chart-col:focus .chart-bar { opacity: .85; }
+.chart-col.today:hover .chart-bar, .chart-col.today:focus .chart-bar { opacity: 1; }
+.chart-col:focus-visible .chart-hit { fill: var(--accent-soft); }
+html[data-motion="on"] .chart-col .chart-bar { animation: chart-grow var(--d-3) var(--ease) both; }
+@keyframes chart-grow { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+.chart-tip {
+  position: absolute; z-index: 5; transform: translateX(-50%);
+  max-width: min(320px, 90%); padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--line-2); border-radius: var(--r-s);
+  background: var(--surface-3); color: var(--fg); box-shadow: var(--shadow);
+  font-size: var(--t-xs); line-height: 1.4; white-space: nowrap;
+  pointer-events: none; font-variant-numeric: tabular-nums;
+}
+.usage-chart .empty-state { padding: var(--s-5) var(--s-4); }
+
+/* ---- model table ---- */
+.usage-models { margin-top: 0; }
+.model-table td { vertical-align: middle; }
+.model-row { cursor: pointer; }
+.model-row .model-name { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-1) var(--s-2); min-width: 0; font-weight: 560; }
+.model-row .model-text { overflow-wrap: anywhere; }
+.model-row.open { background: var(--surface-2); }
+.model-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.model-detail td { padding-top: var(--s-2); padding-bottom: var(--s-2); background: var(--surface-2); }
+.model-detail-grid {
+  display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-5);
+  font-size: var(--t-xs); color: var(--fg-2); font-variant-numeric: tabular-nums;
+}
+.model-detail-grid b { color: var(--muted); font-weight: 560; }
+.share { display: flex; align-items: center; gap: var(--s-2); min-width: 96px; }
+.share-track {
+  flex: 1 1 auto; height: 6px; min-width: 48px; border-radius: var(--r-full);
+  background: var(--line); overflow: hidden;
+}
+.share-track > i {
+  display: block; width: 100%; height: 100%; border-radius: var(--r-full);
+  background: var(--accent); transform-origin: left center;
+  transition: transform var(--d-3) var(--ease);
+}
+.share-num { flex: none; width: 5ch; text-align: right; font-size: var(--t-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+.usage-total td { font-weight: 620; background: var(--surface-2); color: var(--fg); }
+.usage-total .cell-sub { font-weight: 400; }
 
 @media (max-width: 900px) {
-  .stat-grid.usage { grid-template-columns: 1fr; }
+  .usage-period .tile-cost { font-size: var(--t-l); }
+  .usage-period > label { min-height: 72px; padding: var(--s-2) var(--s-3); }
+}
+@media (max-width: 700px) {
+  .usage-period { grid-template-columns: 1fr; }
+  .usage-period > label { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); min-height: 44px; }
+  .usage-period .tile-cost { font-size: var(--t-l); }
+  .usage-period .tile-sub { margin-left: auto; }
+  .chart-tip { white-space: normal; width: max-content; text-align: center; }
+  .model-row .share { flex: 1; max-width: 220px; }
+  .model-row .model-name { justify-content: flex-end; }
+  .model-detail td { padding: var(--s-2) 0; }
+  .usage-total td { background: none; }
 }

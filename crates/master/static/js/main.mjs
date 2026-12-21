@@ -1,26 +1,48 @@
 import {
-  $, state, STATUSES, initCore, onRefresh, onRender, scanTimes, toast,
+  $, state, initCore, onRefresh, onRender, scanTimes,
 } from "./core.mjs";
-import { mount as mountOverview, renderCounts, renderSummary } from "./overview.mjs";
+import { mount as mountOverview, render as renderOverview, renderSummary } from "./overview.mjs";
 import { mount as mountTasks, renderTasks, renderEvents } from "./tasks.mjs";
 import { mount as mountTask, openDrawer, closeDrawer, loadDrawer } from "./task.mjs";
 import { mount as mountUsage, render as renderUsage } from "./usage.mjs";
 import { mount as mountWorkers, render as renderWorkers } from "./workers.mjs";
 import { mount as mountSandboxes, render as renderSandboxes } from "./sandboxes.mjs";
 import { mount as mountKeys, render as renderKeys } from "./keys.mjs";
-import { mount as mountSettings, renderGithub, renderChecks, renderCurrency } from "./settings.mjs";
-import { VIEWS, parseHash, formatHash } from "./route.mjs";
-import { initMotion } from "./motion.mjs";
+import { mount as mountSettings, render as renderSettings } from "./settings.mjs";
+import { VIEWS, parseHash, formatHash, shortcut } from "./route.mjs";
+import { initMotion, withTransition } from "./motion.mjs";
+import { openDialog, initMenus } from "./ui.mjs";
+
+const SHEET_VIEWS = new Set(["workers", "sandboxes", "keys", "settings"]);
+const ACTIVE_STATUSES = ["queued", "running", "pre_review", "review", "needs_input"];
 
 /* ---------- mobile nav ---------- */
-function toggleSide(open) {
-  $("side").classList.toggle("open", open);
-  $("side-backdrop").classList.toggle("open", open);
+function syncKeyboard() {
+  const vv = window.visualViewport;
+  const open = !!vv && window.innerHeight - vv.height > 120;
+  document.body.classList.toggle("keyboard-open", open);
 }
+
 function initMobileNav() {
-  $("menu-btn").addEventListener("click", () => toggleSide(!$("side").classList.contains("open")));
-  $("side-backdrop").addEventListener("click", () => toggleSide(false));
-  document.querySelectorAll(".nav a").forEach(a => a.addEventListener("click", () => toggleSide(false)));
+  const sheet = $("more-sheet");
+  const more = $("more-btn");
+  if (more && sheet) {
+    more.addEventListener("click", () => openDialog(sheet));
+    $("more-close")?.addEventListener("click", () => sheet.close());
+    sheet.querySelectorAll("a[href]").forEach(a => a.addEventListener("click", () => sheet.close()));
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncKeyboard);
+    window.visualViewport.addEventListener("scroll", syncKeyboard);
+  }
+  window.addEventListener("resize", syncKeyboard);
+  syncKeyboard();
+  const skip = document.querySelector(".skip-link");
+  if (skip) skip.addEventListener("click", e => {
+    e.preventDefault();
+    const main = $("main-content");
+    if (main) { main.focus({ preventScroll: true }); main.scrollIntoView(); }
+  });
 }
 
 /* ---------- views ---------- */
@@ -48,6 +70,25 @@ function mountView(view) {
   mounted.add(view);
 }
 
+function updateNav(view) {
+  document.querySelectorAll("[data-nav]").forEach(a => {
+    const active = a.dataset.nav === view;
+    a.classList.toggle("active", active);
+    if (active) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  const pill = $("nav-pill");
+  const activeLink = document.querySelector('.nav a[data-nav="' + view + '"]');
+  if (pill && activeLink && pill.parentElement !== activeLink) activeLink.prepend(pill);
+  const more = $("more-btn");
+  if (more) {
+    const active = SHEET_VIEWS.has(view);
+    more.classList.toggle("active", active);
+    if (active) more.setAttribute("aria-current", "page");
+    else more.removeAttribute("aria-current");
+  }
+}
+
 function setView(view, focus) {
   const prev = currentView;
   if (prev === view) return;
@@ -63,12 +104,9 @@ function setView(view, focus) {
   const h1 = document.querySelector(".top h1");
   h1.textContent = meta.title;
   document.title = meta.title + " · AI Cluster";
-  document.querySelectorAll(".nav a").forEach(a => {
-    const active = a.dataset.nav === view;
-    a.classList.toggle("active", active);
-    if (active) a.setAttribute("aria-current", "page");
-    else a.removeAttribute("aria-current");
-  });
+  const actions = $("view-actions");
+  if (actions) actions.replaceChildren();
+  updateNav(view);
   if (state.lastOverview) render(state.lastOverview);
   if (focus) h1.focus({ preventScroll: true });
   window.scrollTo(0, scrollPositions[view] || 0);
@@ -103,18 +141,25 @@ function updateState(d) {
 
 function renderShell(d) {
   renderPart("summary", [d.workers, d.usage, d.currency], () => renderSummary(d));
-  renderPart("nav-tasks", [d.tasks.length], () => { $("nav-tasks").textContent = String(d.tasks.length); });
+  renderPart("nav-tasks", [d.counts, d.tasks.length], () => {
+    const counts = d.counts || {};
+    const hasCounts = ACTIVE_STATUSES.some(s => s in counts);
+    const n = hasCounts
+      ? ACTIVE_STATUSES.reduce((sum, s) => sum + (Number(counts[s]) || 0), 0)
+      : d.tasks.filter(t => ACTIVE_STATUSES.includes(t.status)).length;
+    $("nav-tasks").textContent = String(n);
+  });
   renderPart("nav-keys", [d.keys.length], () => { $("nav-keys").textContent = String(d.keys.length); });
   renderPart("nav-sandboxes", [d.sandboxes.length], () => { $("nav-sandboxes").textContent = String(d.sandboxes.length); });
-  $("logout").hidden = !d.telegram_login;
+  document.querySelectorAll(".logout-form").forEach(f => { f.hidden = !d.telegram_login; });
 }
 
 function renderView(view, d) {
   const cur = d.currency;
   if (view === "overview") {
-    renderPart("counts", [d.counts, d.tasks.length, state.taskFilter, cur], () => renderCounts(d));
+    renderPart("overview", [d], () => renderOverview(d));
   } else if (view === "tasks") {
-    renderPart("tasks", [d.tasks, cur, state.taskFilter, state.taskSearch, state.showActivity, state.selectedTaskId], () => renderTasks(d));
+    renderPart("tasks", [d.tasks, d.counts, cur, state.taskFilter, state.taskSearch, state.showActivity, state.selectedTaskId], () => renderTasks(d));
     renderPart("events", [d.events, state.eventsLimit], () => renderEvents(d));
   } else if (view === "usage") {
     renderPart("usage", [d.usage, cur], () => renderUsage(d));
@@ -125,9 +170,7 @@ function renderView(view, d) {
   } else if (view === "keys") {
     renderPart("keys", [d.keys, cur], () => renderKeys(d));
   } else if (view === "settings") {
-    renderPart("github", [d.github], () => renderGithub(d.github));
-    renderPart("checks", [d.review, d.spec_check, d.models], () => renderChecks(d));
-    renderPart("currency", [cur], () => renderCurrency(d));
+    renderSettings(d);
   }
 }
 
@@ -139,36 +182,65 @@ function render(d) {
   scanTimes();
 }
 
+/* ---------- connection ---------- */
+let lastGoodAt = null;
+
+function clock(date) {
+  return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+function setOnline() {
+  const now = new Date();
+  lastGoodAt = now;
+  const pulse = $("pulse");
+  if (pulse) { pulse.classList.remove("bad"); pulse.classList.add("ok"); }
+  const text = $("pulse-text");
+  if (text) text.textContent = "на связи";
+  const timeEl = $("pulse-time");
+  if (timeEl) timeEl.textContent = clock(now);
+  const strip = $("conn-strip");
+  if (strip) { strip.hidden = true; strip.textContent = ""; }
+  const liveDot = $("live-dot");
+  const liveText = $("live-text");
+  if (liveDot) liveDot.classList.remove("off");
+  if (liveText) liveText.textContent = "онлайн";
+}
+
+function setOffline() {
+  const pulse = $("pulse");
+  if (pulse) { pulse.classList.remove("ok"); pulse.classList.add("bad"); }
+  const text = $("pulse-text");
+  if (text) text.textContent = "нет связи";
+  const timeEl = $("pulse-time");
+  if (timeEl) timeEl.textContent = lastGoodAt ? clock(lastGoodAt) : "";
+  const strip = $("conn-strip");
+  if (strip) {
+    strip.textContent = "Нет связи с мастером, показаны данные на " + clock(lastGoodAt || new Date());
+    strip.hidden = false;
+  }
+  const liveDot = $("live-dot");
+  const liveText = $("live-text");
+  if (liveDot) liveDot.classList.add("off");
+  if (liveText) liveText.textContent = "нет связи";
+}
+
 async function tick() {
-  const upd = $("upd");
   try {
     const r = await fetch("api/overview", { cache: "no-store" });
     if (r.status === 401) { location.href = "login"; return; }
     if (!r.ok) throw new Error(r.status + " " + r.statusText);
     const d = await r.json();
     render(d);
-    upd.textContent = "обновлено " + new Date().toLocaleTimeString("ru-RU");
-    upd.className = "upd";
-    const liveDot = $("live-dot");
-    const liveText = $("live-text");
-    if (liveDot) liveDot.classList.remove("off");
-    if (liveText) liveText.textContent = "онлайн";
-    $("pulse").classList.remove("bad");
-    $("pulse-dot").style.background = "var(--ok)";
-    $("pulse-text").textContent = "связь есть · " + new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    // live refresh of the open drawer
+    setOnline();
     if (state.selectedTaskId != null) loadDrawer(state.selectedTaskId, true);
   } catch (e) {
-    upd.textContent = "нет связи: " + e.message;
-    upd.className = "upd err";
-    const liveDot = $("live-dot");
-    const liveText = $("live-text");
-    if (liveDot) liveDot.classList.add("off");
-    if (liveText) liveText.textContent = "нет связи";
-    $("pulse").classList.add("bad");
-    $("pulse-dot").style.background = "var(--bad)";
-    $("pulse-text").textContent = "нет связи с мастером";
+    setOffline();
   }
+}
+
+async function refreshAll() {
+  await tick();
+  if (state.selectedTaskId != null) loadDrawer(state.selectedTaskId, true);
 }
 
 /* ---------- interactions ---------- */
@@ -182,23 +254,65 @@ function goTaskSearch() {
   location.hash = formatHash({ view: "tasks" });
 }
 
-function initShortcuts() {
-  $("refresh-btn").addEventListener("click", () => { $("refresh-btn").querySelector("svg").classList.add("spin"); tick().finally(() => setTimeout(() => $("refresh-btn").querySelector("svg").classList.remove("spin"), 500)); });
+function spinRefresh() {
+  const svg = $("refresh-btn")?.querySelector("svg");
+  if (!svg || typeof svg.animate !== "function") return;
+  if (document.documentElement.dataset.motion !== "on") return;
+  if (svg._refreshSpin) svg._refreshSpin.cancel();
+  svg._refreshSpin = svg.animate(
+    [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
+    { duration: 600, easing: "linear" },
+  );
+}
 
+function manualRefresh() {
+  spinRefresh();
+  refreshAll();
+}
+
+function openShortcuts() {
+  const dlg = $("shortcuts-dialog");
+  if (dlg) openDialog(dlg);
+}
+
+function overlayOpen() {
+  return !!document.querySelector("dialog[open]") || !!$("drawer")?.classList.contains("open");
+}
+
+function initShortcuts() {
+  $("refresh-btn").addEventListener("click", manualRefresh);
+  $("shortcuts-close")?.addEventListener("click", () => $("shortcuts-dialog")?.close());
+
+  let pendingG = null;
   document.addEventListener("keydown", e => {
-    const tag = (e.target.tagName || "").toLowerCase();
-    const typing = tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable;
     if (e.key === "Escape") {
-      if ($("drawer").classList.contains("open")) closeDrawer();
-      if ($("side").classList.contains("open")) toggleSide(false);
+      pendingG = null;
+      if (document.querySelector("dialog[open]")) return;
+      if ($("drawer")?.classList.contains("open")) {
+        e.preventDefault();
+        closeDrawer();
+      }
       return;
     }
-    if (e.key === "/" && !typing) { e.preventDefault(); goTaskSearch(); return; }
-    if (e.key === "r" && !typing && !e.metaKey && !e.ctrlKey) { e.preventDefault(); $("refresh-btn").click(); return; }
-    if (e.key === "?" && !typing) { e.preventDefault(); toast("Горячие клавиши: / — поиск · r — обновить · Esc — закрыть · 1–6 — фильтр статуса"); return; }
-    if (!typing && /^[1-6]$/.test(e.key) && !e.metaKey && !e.ctrlKey) {
-      const s = STATUSES[Number(e.key) - 1];
-      if (s) { state.taskFilter = state.taskFilter === s[0] ? "all" : s[0]; localStorage.setItem("ac-filter", state.taskFilter); if (state.lastOverview) render(state.lastOverview); }
+    if (overlayOpen()) { pendingG = null; return; }
+    const action = shortcut(pendingG, e);
+    if (action === "pending") { pendingG = e.timeStamp; return; }
+    pendingG = null;
+    if (!action) return;
+    if (action === "search") {
+      e.preventDefault();
+      goTaskSearch();
+    } else if (action === "refresh") {
+      e.preventDefault();
+      manualRefresh();
+    } else if (action === "help") {
+      e.preventDefault();
+      openShortcuts();
+    } else if (action.startsWith("view:")) {
+      e.preventDefault();
+      const view = action.slice(5);
+      const hash = formatHash({ view });
+      if (location.hash !== hash) location.hash = hash;
     }
   });
 }
@@ -213,14 +327,20 @@ function openFromHash(route) {
 }
 function applyRoute() {
   const route = parseHash(location.hash);
+  const initial = firstRoute;
   const focus = !firstRoute;
   firstRoute = false;
-  if (currentView !== route.view) setView(route.view, focus);
-  openFromHash(route);
-  if (pendingSearchFocus && route.view === "tasks") {
-    pendingSearchFocus = false;
-    focusTaskSearch();
-  }
+  const viewChanged = currentView !== route.view;
+  const update = () => {
+    if (viewChanged) setView(route.view, focus);
+    openFromHash(route);
+    if (pendingSearchFocus && route.view === "tasks") {
+      pendingSearchFocus = false;
+      focusTaskSearch();
+    }
+  };
+  if (viewChanged && !initial) withTransition(update);
+  else update();
 }
 function initHash() {
   window.addEventListener("hashchange", applyRoute);
@@ -228,10 +348,7 @@ function initHash() {
 
 /* boot */
 initCore();
-onRefresh(async () => {
-  await tick();
-  if (state.selectedTaskId != null) loadDrawer(state.selectedTaskId, true);
-});
+onRefresh(refreshAll);
 onRender(render);
 initMobileNav();
 initShortcuts();
@@ -239,5 +356,6 @@ mountTask();
 initHash();
 applyRoute();
 initMotion();
+initMenus();
 tick();
 setInterval(tick, 5000);

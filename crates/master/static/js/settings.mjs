@@ -1,7 +1,47 @@
-import { $, esc, gb, state, send } from "./core.mjs";
-import { openDialog } from "./ui.mjs";
+import { $, esc, gb, state, send, ICON } from "./core.mjs";
+import { morph } from "./morph.mjs";
+import { motionMode, setMotionMode } from "./motion.mjs";
+import { checkDraft } from "./keys.mjs";
 
-export function renderGithub(g) {
+/* ---------- pure logic ---------- */
+export function filterRepos(repos, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return repos || [];
+  return (repos || []).filter(r => String(r.full_name || "").toLowerCase().includes(q));
+}
+
+export const REPO_SEARCH_MIN = 10;
+
+function modelOptions(models) {
+  return [...new Set(models)].sort();
+}
+
+function checkTitle(kind) {
+  return kind === "review" ? "Пред-ревью" : "Проверка постановки";
+}
+
+/* ---------- github ---------- */
+const GH_CONNECT_FORM = `
+  <div>GitHub не подключён. Создай GitHub App, и GitHub сразу предложит выбрать репозитории для агентов.</div>
+  <div class="err gh-public-warn">Сначала впиши public_url в master.toml и перезапусти мастер.</div>
+  <form action="github/connect" method="get">
+    <label class="field">Название приложения (уникальное на GitHub)<input name="name" placeholder="ai-cluster-…"></label>
+    <label class="field">Организация<input name="org" placeholder="пусто: личный аккаунт"></label>
+    <button class="btn" type="submit">Подключить GitHub</button>
+  </form>`;
+
+const rendered = {};
+const ghConnectDraft = { name: "", org: "" };
+
+function captureConnectForm(el) {
+  const form = el.querySelector("form");
+  if (!form) return;
+  const name = form.elements?.name, org = form.elements?.org;
+  if (name) ghConnectDraft.name = name.value;
+  if (org) ghConnectDraft.org = org.value;
+}
+
+function renderGithub(g) {
   const el = $("github-box");
   if (!g || !g.connected) {
     // Keep the connect form (and anything typed into it) across refreshes.
@@ -10,59 +50,208 @@ export function renderGithub(g) {
       if (warn) warn.hidden = !!g.public_url_set;
       return;
     }
-    el.innerHTML = `
-      <div>GitHub не подключён. Создай GitHub App, и GitHub сразу предложит выбрать репозитории для агентов.</div>
-      <div class="err gh-public-warn" ${g && g.public_url_set ? "hidden" : ""}>Сначала впиши public_url в master.toml и перезапусти мастер.</div>
-      <form action="github/connect" method="get">
-        <label class="field">Название приложения (уникальное на GitHub)<input name="name" placeholder="ai-cluster-…"></label>
-        <label class="field">Организация<input name="org" placeholder="пусто: личный аккаунт"></label>
-        <button class="btn" type="submit">Подключить GitHub</button>
-      </form>`;
+    captureConnectForm(el);
+    morph(el, GH_CONNECT_FORM);
+    const form = el.querySelector("form");
+    const name = form?.elements?.name, org = form?.elements?.org;
+    if (name) name.value = ghConnectDraft.name;
+    if (org) org.value = ghConnectDraft.org;
+    const warn = el.querySelector(".gh-public-warn");
+    if (warn) warn.hidden = !!(g && g.public_url_set);
     return;
   }
   const insts = (g.installations || []).map(i =>
     `<span class="inst"><b>${esc(i.account)}</b><span class="muted">${i.repository_selection === "all" ? "все репозитории" : "выбранные"}</span>
      <a href="${esc(i.settings_url)}" target="_blank" rel="noopener">настроить</a></span>`).join("");
-  const repos = (g.repos || []).map(r => `<span class="chip">${esc(r.full_name)}</span>`).join("");
-  el.innerHTML = `
+  const repos = g.repos || [];
+  const query = el.querySelector("[data-gh-repos-search]")?.value || "";
+  const visible = filterRepos(repos, query);
+  const repoChips = visible.length
+    ? visible.map(r => `<span class="chip" data-key="repo-${esc(r.full_name)}">${esc(r.full_name)}</span>`).join("")
+    : `<span class="muted">${repos.length ? "ничего не найдено" : "Нет доступных репозиториев"}</span>`;
+  const search = repos.length > REPO_SEARCH_MIN
+    ? `<label class="gh-search"><span class="sr-only">Поиск по репозиториям</span>
+        <input type="search" data-gh-repos-search placeholder="Найти репозиторий" aria-label="Найти репозиторий" value="${esc(query)}"></label>`
+    : "";
+  morph(el, `
     <div class="line">
       <span>Приложение <a href="${esc(g.app.html_url)}" target="_blank" rel="noopener"><b>${esc(g.app.name)}</b></a></span>
       <div class="gh-inst">${insts || '<span class="muted">ещё не установлено</span>'}</div>
       <a class="btn sm" href="${esc(g.install_url)}">Выбрать репозитории</a>
     </div>
     ${g.error ? `<div class="err">${esc(g.error)}</div>` : ""}
-    <div class="chips">${repos || '<span class="muted">Нет доступных репозиториев</span>'}</div>`;
+    ${repos.length ? `<div class="gh-repos-head">${search}<span class="muted" data-gh-repos-count>${visible.length} из ${repos.length}</span></div>
+      <div class="chips" data-gh-repos>${repoChips}</div>` : `<div class="chips"><span class="muted">Нет доступных репозиториев</span></div>`}`);
 }
 
-// One control for "off" and "which model", so a chosen model is never saved as off.
-function fillCheckModels(select, cfg) {
-  const models = new Set(state.keys.filter(k => k.enabled).flatMap(k => k.models));
-  if (cfg.enabled && cfg.model) models.add(cfg.model);
-  select.replaceChildren(new Option("Выключено", ""), ...[...models].sort().map(m => new Option(m, m)));
-  select.value = cfg.enabled && cfg.model ? cfg.model : "";
+function filterGithubRepos() {
+  const el = $("github-box");
+  const g = state.github;
+  if (!el || !g || !g.connected) return;
+  const input = el.querySelector("[data-gh-repos-search]");
+  const box = el.querySelector("[data-gh-repos]");
+  const count = el.querySelector("[data-gh-repos-count]");
+  if (!input || !box) return;
+  const repos = g.repos || [];
+  const visible = filterRepos(repos, input.value);
+  morph(box, visible.length
+    ? visible.map(r => `<span class="chip" data-key="repo-${esc(r.full_name)}">${esc(r.full_name)}</span>`).join("")
+    : '<span class="muted">ничего не найдено</span>');
+  if (count) count.textContent = `${visible.length} из ${repos.length}`;
 }
 
-function checkState(cfg, models, details) {
-  if (!cfg?.enabled || !cfg.model) return `<span class="badge s-cancelled">выключено</span>`;
-  const noKey = !(models?.[cfg.model]?.keys > 0);
-  return `<span class="badge s-merged">включено</span>
-    <span class="chip ${noKey ? "nokey" : ""}">${esc(cfg.model)}${noKey ? '<span class="c-meta">· нет ключа</span>' : ""}</span>
-    ${details ? `<span class="cell-sub">${esc(details)}</span>` : ""}`;
+/* ---------- task checks ---------- */
+const checkEdits = { review: null, spec_check: null };
+const checkError = { review: "", spec_check: "" };
+
+function currentCheck(kind) {
+  const saved = kind === "review" ? state.review : state.spec_check;
+  const edits = checkEdits[kind];
+  const draft = checkDraft(saved, edits || {}, kind === "review" ? "review" : "spec");
+  const pick = (key, fallback) => edits && Object.prototype.hasOwnProperty.call(edits, key) ? edits[key] : fallback;
+  const enabled = edits && Object.prototype.hasOwnProperty.call(edits, "enabled")
+    ? !!edits.enabled
+    : !!saved?.enabled || !!(edits && edits.model);
+  const model = pick("model", saved?.model || null) || null;
+  return { saved, edits, draft, enabled, model };
 }
 
-export function renderChecks(d) {
-  const r = d.review;
-  $("spec-check-state").innerHTML = checkState(d.spec_check, d.models, "");
-  $("review-state").innerHTML = checkState(r, d.models,
-    r ? `доработок: до ${r.max_rounds} · ${r.timeout_min} мин · ${gb(r.memory_mb)}` : "");
+function checkCardHtml(kind, capacity, names) {
+  const { saved, edits, draft, enabled, model } = currentCheck(kind);
+  const title = checkTitle(kind);
+  const editing = edits != null;
+  const limits = kind === "review"
+    ? `<div class="check-limits">
+        <label class="field"><span class="label">Максимум раундов</span><input name="max_rounds" type="number" min="0" max="20" required value="${esc(draft.body.max_rounds ?? "")}"></label>
+        <label class="field"><span class="label">Тайм-аут, мин</span><input name="timeout_min" type="number" min="1" max="1440" required value="${esc(draft.body.timeout_min ?? "")}"></label>
+        <label class="field"><span class="label">Память, МБ</span><input name="memory_mb" type="number" min="64" required value="${esc(draft.body.memory_mb ?? "")}"></label>
+        <label class="field"><span class="label">CPU, ядер</span><input name="cpus" type="number" min="0.01" step="any" required value="${esc(draft.body.cpus ?? "")}"></label>
+      </div>`
+    : "";
+  const list = modelOptions([...names, ...(saved?.model ? [saved.model] : []), ...(model ? [model] : [])]);
+  const options = ['<option value="">Выбери модель</option>',
+    ...list.map(m => `<option value="${esc(m)}"${m === model ? " selected" : ""}>${esc(m)}</option>`)].join("");
+  const noModel = enabled && !model;
+  const err = checkError[kind];
+  const savedBadge = saved?.enabled && saved?.model
+    ? '<span class="badge s-merged" data-saved-state>включено</span>'
+    : '<span class="badge s-cancelled" data-saved-state>выключено</span>';
+  const dirtyBadge = draft.dirty && editing ? '<span class="badge s-review" data-dirty-state>не сохранено</span>' : "";
+  const noKey = model && !(capacity[model]?.keys > 0);
+  const message = noModel
+    ? `<span class="error" data-check-error>${esc(err || "Выбери модель, чтобы включить проверку")}</span>`
+    : (noKey ? '<span class="hint">у модели нет ключа</span>' : "");
+  const desc = kind === "review"
+    ? "После работы агента вторая модель проверяет изменения и сама возвращает их на доработку."
+    : "До создания задачи дешёвая модель читает ТЗ и возвращает оркестратору замечания, если оно плохое.";
+  return `<article class="card check-card" data-key="check-${kind}" data-check-card="${kind}">
+    <div class="check-head">
+      <h3>${esc(title)}</h3>
+      <span class="badges" data-check-badges>${savedBadge}${dirtyBadge}</span>
+      <span class="grow"></span>
+      <label class="check-switch"><span class="sr-only">Включено: ${esc(title)}</span>
+        <input class="switch" type="checkbox" role="switch" data-check-enabled="${kind}"${enabled ? " checked" : ""}></label>
+    </div>
+    <p class="check-desc">${esc(desc)}</p>
+    <div class="check-controls">
+      <label class="field check-model"><span class="label">Модель</span>
+        <select data-check-model="${kind}"${noModel ? ' aria-invalid="true" class="invalid"' : ""}>${options}</select>
+        ${message}
+      </label>
+      ${limits}
+    </div>
+    <div class="check-foot">
+      <span class="err" data-check-save-err>${esc(err && !noModel ? err : "")}</span>
+      <button class="btn-ghost sm" type="button" data-check-reset="${kind}"${draft.dirty ? "" : " hidden"}>Отменить</button>
+      <button class="btn sm" type="button" data-check-save="${kind}"${draft.dirty ? "" : " hidden"}>Сохранить</button>
+    </div>
+  </article>`;
 }
 
-export function renderCurrency(d) {
+function renderChecks(d) {
+  const el = $("checks-box");
+  if (!el) return;
+  const names = (state.keys || []).filter(k => k.enabled).flatMap(k => k.models || []);
+  morph(el, `<div class="check-grid">${checkCardHtml("spec_check", d.models || {}, names)}${checkCardHtml("review", d.models || {}, names)}</div>`);
+}
+
+function refreshChecks() {
+  renderChecks({ spec_check: state.spec_check, review: state.review, models: state.models });
+}
+
+function applyCheckEdit(kind, patch) {
+  const saved = kind === "review" ? state.review : state.spec_check;
+  if (!saved) return;
+  const next = { ...(checkEdits[kind] || {}), ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, "model") && patch.model && !Object.prototype.hasOwnProperty.call(patch, "enabled")) {
+    // Choosing a model while the switch is off turns the switch on.
+    next.enabled = true;
+  }
+  const draft = checkDraft(saved, next, kind === "review" ? "review" : "spec");
+  checkEdits[kind] = draft.dirty ? next : null;
+  if (checkError[kind] === "Выбери модель, чтобы включить проверку") checkError[kind] = "";
+  refreshChecks();
+}
+
+async function saveCheck(kind) {
+  const { saved, draft } = currentCheck(kind);
+  if (!saved) return;
+  if (!draft.valid) {
+    checkError[kind] = "Выбери модель, чтобы включить проверку";
+    refreshChecks();
+    $("checks-box")?.querySelector(`[data-check-model="${kind}"]`)?.focus();
+    return;
+  }
+  // The limits are not in a <form>, so check them here.
+  const inputs = $("checks-box")?.querySelectorAll(`[data-check-card="${kind}"] input[name]`) || [];
+  if (![...inputs].every(input => input.reportValidity())) return;
+  const errEl = $("checks-box")?.querySelector(`[data-check-card="${kind}"] [data-check-save-err]`);
+  const ok = kind === "review"
+    ? await send("PUT", "api/review-settings", draft.body, errEl, "Настройки сохранены")
+    : await send("POST", "api/spec-check", draft.body, errEl, "Настройки сохранены");
+  if (ok) {
+    checkEdits[kind] = null;
+    checkError[kind] = "";
+  }
+}
+
+/* ---------- display ---------- */
+function renderCurrency(d) {
   const cur = d.currency;
   const curInput = $("currency-input");
   // Keep an unsaved edit: refresh the field only while it holds the saved value.
   if (curInput && document.activeElement !== curInput && curInput.value === curInput.defaultValue) curInput.value = cur;
   if (curInput) curInput.defaultValue = cur;
+}
+
+function syncMotionControl() {
+  const mode = motionMode();
+  document.querySelectorAll("#motion-seg input[name=motion]").forEach(input => {
+    input.checked = input.value === mode;
+  });
+}
+
+function renderDisplay(d) {
+  renderCurrency(d);
+  syncMotionControl();
+}
+
+export function render(d) {
+  const githubKey = JSON.stringify([d.github]);
+  if (rendered.github !== githubKey) {
+    rendered.github = githubKey;
+    renderGithub(d.github);
+  }
+  const checksKey = JSON.stringify([d.review, d.spec_check, d.models, checkEdits, checkError]);
+  if (rendered.checks !== checksKey) {
+    rendered.checks = checksKey;
+    renderChecks(d);
+  }
+  const displayKey = JSON.stringify([d.currency, motionMode()]);
+  if (rendered.display !== displayKey) {
+    rendered.display = displayKey;
+    renderDisplay(d);
+  }
 }
 
 export function mount(root) {
@@ -82,67 +271,34 @@ export function mount(root) {
         <span class="hint">для всех репозиториев</span>
       </div>
       <div class="sec-body">
-        <div class="card checks">
-          <div class="check-row">
-            <div class="check-text"><b>Проверка постановки</b>
-              <div class="cell-sub">До создания задачи дешёвая модель читает ТЗ и возвращает оркестратору замечания, если оно плохое.</div></div>
-            <div class="check-state" id="spec-check-state"></div>
-            <button class="btn-ghost sm" type="button" id="spec-check-settings-btn">Настроить</button>
-          </div>
-          <div class="check-row">
-            <div class="check-text"><b>Пред-ревью</b>
-              <div class="cell-sub">После работы агента вторая модель проверяет изменения и сама возвращает их на доработку.</div></div>
-            <div class="check-state" id="review-state"></div>
-            <button class="btn-ghost sm" type="button" id="review-settings-btn">Настроить</button>
-          </div>
-        </div>
+        <div id="checks-box"></div>
       </div>
     </section>
 
     <section class="sec" id="display">
       <div class="sec-head">
         <h2>Отображение</h2>
-        <span class="grow"></span>
-        <form id="currencyForm" class="currency-form">
-          <label class="hint" for="currency-input">Валюта</label>
-          <input id="currency-input" name="currency" type="text" maxlength="16" required autocomplete="off">
-          <button class="btn-ghost sm" type="submit">Сохранить</button>
-          <span class="err" id="currencyErr"></span>
-        </form>
       </div>
-    </section>
-
-    <dialog id="reviewDialog">
-      <div class="dlg-head"><h3>Пред-ревью</h3></div>
-      <form id="reviewForm">
-        <label class="wide">Кто проверяет<select name="model"></select></label>
-        <label>Максимум раундов<input name="max_rounds" type="number" min="0" max="20" required></label>
-        <label>Тайм-аут, мин<input name="timeout_min" type="number" min="1" max="1440" required></label>
-        <label>Память, МБ<input name="memory_mb" type="number" min="64" required></label>
-        <label>CPU, ядер<input name="cpus" type="number" min="0.01" step="any" required></label>
-        <div class="buttons"><span class="err" id="reviewErr"></span>
-          <button class="btn-ghost" type="button" id="review-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
-      </form>
-    </dialog>
-
-    <dialog id="specCheckDialog">
-      <div class="dlg-head"><h3>Проверка постановки</h3></div>
-      <form id="specCheckForm">
-        <label class="wide">Кто проверяет<select name="model"></select></label>
-        <div class="buttons"><span class="err" id="specCheckErr"></span>
-          <button class="btn-ghost" type="button" id="spec-check-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
-      </form>
-    </dialog>`;
-  $("review-settings-btn").addEventListener("click", () => {
-    const r = state.review;
-    if (!r) return;
-    const f = $("reviewForm").elements;
-    fillCheckModels(f.model, r);
-    for (const key of ["max_rounds", "timeout_min", "memory_mb", "cpus"]) f[key].value = r[key];
-    $("reviewErr").textContent = "";
-    openDialog($("reviewDialog"));
-  });
-  $("review-close").addEventListener("click", () => $("reviewDialog").close());
+      <div class="sec-body">
+        <div class="card display-card">
+          <form id="currencyForm" class="display-row">
+            <label class="field"><span class="label">Валюта</span>
+              <input id="currency-input" name="currency" type="text" maxlength="16" required autocomplete="off"></label>
+            <button class="btn-ghost sm" type="submit">Сохранить</button>
+            <span class="err" id="currencyErr"></span>
+          </form>
+          <div class="display-row">
+            <div class="field"><span class="label" id="motion-label">Анимации</span>
+              <span class="hint">Применяется сразу</span></div>
+            <div class="segmented" id="motion-seg" role="radiogroup" aria-labelledby="motion-label">
+              <label><input type="radio" name="motion" value="auto"> Как в системе</label>
+              <label><input type="radio" name="motion" value="on"> Включены</label>
+              <label><input type="radio" name="motion" value="off"> Выключены</label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>`;
   $("currencyForm").addEventListener("submit", async e => {
     e.preventDefault();
     const f = e.target.elements;
@@ -150,32 +306,60 @@ export function mount(root) {
     // Saved: let the next refresh show the server's (trimmed) value.
     if (await send("POST", "api/currency", { currency: value }, $("currencyErr"), "Валюта сохранена")) f.currency.defaultValue = value;
   });
-  $("reviewForm").addEventListener("submit", async e => {
-    e.preventDefault();
-    const f = e.target.elements;
-    const body = { enabled: !!f.model.value, model: f.model.value || null };
-    for (const key of ["max_rounds", "timeout_min", "memory_mb", "cpus"]) body[key] = Number(f[key].value);
-    if (await send("PUT", "api/review-settings", body, $("reviewErr"), "Настройки сохранены")) $("reviewDialog").close();
+  $("motion-seg").addEventListener("change", e => {
+    const input = e.target && typeof e.target.closest === "function" ? e.target.closest("input[name=motion]") : null;
+    if (!input) return;
+    setMotionMode(input.value);
+    rendered.display = null;
   });
-
-  $("spec-check-settings-btn").addEventListener("click", () => {
-    const s = state.spec_check;
-    if (!s) return;
-    fillCheckModels($("specCheckForm").elements.model, s);
-    $("specCheckErr").textContent = "";
-    openDialog($("specCheckDialog"));
+  const box = $("checks-box");
+  box.addEventListener("change", e => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    const enabled = e.target.closest("[data-check-enabled]");
+    if (enabled) {
+      const kind = enabled.dataset.checkEnabled;
+      const modelSel = box.querySelector(`[data-check-model="${kind}"]`);
+      if (enabled.checked && !modelSel?.value) {
+        enabled.checked = false;
+        if (modelSel) {
+          modelSel.classList.add("invalid");
+          modelSel.setAttribute("aria-invalid", "true");
+          modelSel.focus();
+        }
+        return;
+      }
+      applyCheckEdit(kind, { enabled: enabled.checked });
+      return;
+    }
+    const model = e.target.closest("[data-check-model]");
+    if (model) {
+      const kind = model.dataset.checkModel;
+      applyCheckEdit(kind, model.value ? { model: model.value, enabled: true } : { model: null, enabled: false });
+    }
   });
-  $("spec-check-close").addEventListener("click", () => $("specCheckDialog").close());
-  $("specCheckForm").addEventListener("submit", async e => {
-    e.preventDefault();
-    const f = e.target.elements;
-    const body = { enabled: !!f.model.value, model: f.model.value || null };
-    if (await send("POST", "api/spec-check", body, $("specCheckErr"), "Настройки сохранены")) $("specCheckDialog").close();
+  box.addEventListener("input", e => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    const input = e.target.closest("[data-check-card] input[name]");
+    if (!input) return;
+    const card = input.closest("[data-check-card]");
+    const kind = card.dataset.checkCard;
+    if (["max_rounds", "timeout_min", "memory_mb", "cpus"].includes(input.name)) {
+      applyCheckEdit(kind, { [input.name]: input.value });
+    }
   });
-}
-
-export function render(d) {
-  renderGithub(d.github);
-  renderChecks(d);
-  renderCurrency(d);
+  box.addEventListener("click", e => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    const save = e.target.closest("[data-check-save]");
+    if (save) { saveCheck(save.dataset.checkSave); return; }
+    const reset = e.target.closest("[data-check-reset]");
+    if (reset) {
+      checkEdits[reset.dataset.checkReset] = null;
+      checkError[reset.dataset.checkReset] = "";
+      refreshChecks();
+    }
+  });
+  $("github-box").addEventListener("input", e => {
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("[data-gh-repos-search]")) filterGithubRepos();
+  });
+  syncMotionControl();
 }
