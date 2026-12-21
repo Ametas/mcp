@@ -85,6 +85,22 @@ fn sha(parts: &[&str]) -> String {
     hex::encode(h.finalize())[..12].to_string()
 }
 
+/// The sandbox Dockerfile. A non-zero rebuild is part of the setup RUN
+/// instruction, not only of the tag, so Docker does not reuse the cached
+/// setup layer of an earlier build.
+fn setup_dockerfile(base: &str, rebuild: u32) -> String {
+    let rerun = if rebuild > 0 {
+        format!("echo \"rebuild {rebuild}\" && ")
+    } else {
+        String::new()
+    };
+    format!(
+        "FROM {base}\nUSER root\nCOPY setup.sh /tmp/ai-cluster-setup.sh\n\
+         RUN {rerun}bash -euo pipefail /tmp/ai-cluster-setup.sh && rm -f /tmp/ai-cluster-setup.sh\n\
+         WORKDIR /workspace\n"
+    )
+}
+
 fn tail(s: &str, lines: usize) -> String {
     let v: Vec<&str> = s.lines().collect();
     v[v.len().saturating_sub(lines)..].join("\n")
@@ -489,11 +505,7 @@ impl Images {
             return Ok(());
         }
         tracing::info!(sandbox = %spec.name, image = %tag, "building sandbox image");
-        let dockerfile = format!(
-            "FROM {base}\nUSER root\nCOPY setup.sh /tmp/ai-cluster-setup.sh\n\
-             RUN bash -euo pipefail /tmp/ai-cluster-setup.sh && rm -f /tmp/ai-cluster-setup.sh\n\
-             WORKDIR /workspace\n"
-        );
+        let dockerfile = setup_dockerfile(&base, spec.rebuild);
         let dir = self.context(
             hash,
             &[
@@ -628,17 +640,33 @@ mod tests {
     #[test]
     fn rebuild_changes_the_hash_only_when_positive() {
         let im = Images::new("docker", Duration::from_secs(60), Path::new("/tmp"));
-        let mut s = spec("rust", None, "apt-get install -y cargo");
-        let (_, h0) = im.target(&s);
-        assert_eq!(im.target(&s).1, h0);
+        let script = "apt-get install -y cargo";
+        let mut s = spec("rust", None, script);
+        let (tag0, h0) = im.target(&s);
+        let legacy_hash = sha(&[&im.base_hash, script]);
+        assert_eq!(h0, legacy_hash);
+        assert_eq!(tag0, format!("ai-cluster-sandbox-rust:{legacy_hash}"));
+        assert_eq!(im.target(&s), (tag0.clone(), h0.clone()));
         s.rebuild = 1;
-        let (_, h1) = im.target(&s);
+        let (tag1, h1) = im.target(&s);
         assert_ne!(h1, h0);
+        assert_ne!(tag1, tag0);
         s.rebuild = 2;
         assert_ne!(im.target(&s).1, h1);
         let mut changed = spec("rust", None, "apt-get install -y cargo clippy");
         changed.rebuild = 2;
         assert_ne!(im.target(&changed).1, im.target(&s).1);
+    }
+
+    #[test]
+    fn rebuild_changes_the_setup_run_instruction() {
+        let legacy = setup_dockerfile("base:1", 0);
+        assert!(legacy.contains("RUN bash -euo pipefail"));
+        let one = setup_dockerfile("base:1", 1);
+        let two = setup_dockerfile("base:1", 2);
+        assert!(one.contains("rebuild 1"));
+        assert_ne!(one, legacy);
+        assert_ne!(one, two);
     }
 
     #[test]

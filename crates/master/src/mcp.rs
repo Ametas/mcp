@@ -575,9 +575,9 @@ impl ClusterMcp {
                         .collect();
                     let _ = writeln!(
                         s,
-                        "  ошибка сборки ({}):\n```\n{}\n```",
+                        "  ошибка сборки ({}):\n{}",
                         workers.join(", "),
-                        tail_chars(&crate::service::tail_lines(e, 40), 4000)
+                        fenced_block(&tail_chars(&crate::service::tail_lines(e, 40), 4000))
                     );
                 }
                 if let Some(tools) = mine.iter().find_map(|b| b.tools.as_deref()) {
@@ -614,15 +614,18 @@ impl ClusterMcp {
     }
 
     #[tool(
-        description = "Request a rebuild of a sandbox image. Workers rebuild it within ~30 seconds even \
-        if the setup script has not changed."
+        description = "Request a rebuild of a sandbox image. Workers rebuild an enabled sandbox within \
+        ~30 seconds even if the setup script has not changed; a disabled one rebuilds once enabled."
     )]
     async fn rebuild_sandbox(&self, Parameters(p): Parameters<RebuildSandbox>) -> ToolResult {
         catalog::bump_rebuild(&self.st.db, p.name.trim())
             .await
             .map_err(err)?;
-        Ok("пересборка запрошена: воркеры начнут сборку в течение ~30 с; смотри list_sandboxes / get_sandbox"
-            .into())
+        Ok(
+            "пересборка запрошена: воркеры включённых песочниц начнут сборку в течение ~30 с \
+            (выключенная — после включения); смотри list_sandboxes / get_sandbox"
+                .into(),
+        )
     }
 
     #[tool(
@@ -1531,12 +1534,12 @@ fn render_sandbox(
         let _ = writeln!(s, "{}", model_capacity_line(sb, m, cap));
     }
     if !sb.instructions.trim().is_empty() {
-        let _ = writeln!(s, "инструкции:\n```\n{}\n```", sb.instructions);
+        let _ = writeln!(s, "инструкции:\n{}", fenced_block(&sb.instructions));
     }
     if !sb.review_checklist.trim().is_empty() {
-        let _ = writeln!(s, "чек-лист ревью:\n```\n{}\n```", sb.review_checklist);
+        let _ = writeln!(s, "чек-лист ревью:\n{}", fenced_block(&sb.review_checklist));
     }
-    let _ = writeln!(s, "скрипт установки:\n```\n{}\n```", sb.setup_script);
+    let _ = writeln!(s, "скрипт установки:\n{}", fenced_block(&sb.setup_script));
 
     let mine: Vec<&catalog::BuildRow> = builds.iter().filter(|b| b.sandbox == sb.name).collect();
     if mine.is_empty() {
@@ -1563,7 +1566,7 @@ fn render_sandbox(
             if b.state == "failed"
                 && let Some(e) = b.error.as_deref().map(str::trim).filter(|e| !e.is_empty())
             {
-                let _ = writeln!(s, "    ошибка:\n```\n{}\n```", tail_chars(e, 12000));
+                let _ = writeln!(s, "    ошибка:\n{}", fenced_block(&tail_chars(e, 12000)));
             }
             if b.state == "ready"
                 && let Some(tools) = b.tools.as_deref().filter(|t| !t.trim().is_empty())
@@ -1588,6 +1591,23 @@ fn line_cut(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     out.push('…');
     out
+}
+
+/// A Markdown fenced block whose fence is longer than any backtick run in
+/// `text`, so payloads containing fences cannot close it early.
+fn fenced_block(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}\n{text}\n{fence}")
 }
 
 /// The last `max` characters of `s`, with `…` in front when cut.
@@ -1627,8 +1647,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        ProgressTiming, ToolResult, check_sandbox_memory_fits, filter_diff, forward_progress,
-        instructions, model_key_effort_line, render_sandbox, task_model_key,
+        ProgressTiming, ToolResult, check_sandbox_memory_fits, fenced_block, filter_diff,
+        forward_progress, instructions, model_key_effort_line, render_sandbox, task_model_key,
         validate_resource_request, wait_with_progress_core,
     };
 
@@ -2003,6 +2023,16 @@ mod tests {
         })
         .await
         .expect("cancelling the wait aborts the forwarder");
+    }
+
+    #[test]
+    fn fenced_block_outgrows_backticks_in_payload() {
+        let text = "echo '```'\n````";
+        let block = fenced_block(text);
+        assert!(block.starts_with("`````\n"));
+        assert!(block.ends_with("\n`````"));
+        assert!(block.contains(text));
+        assert_eq!(fenced_block("plain"), "```\nplain\n```");
     }
 
     #[test]
