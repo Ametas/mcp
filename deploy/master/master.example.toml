@@ -12,6 +12,7 @@ branch_prefix = "agent"
 
 default_timeout_min = 30
 max_timeout_min = 120
+agent_token_budget_m = 10 # stops a coder run past this many million tokens (0 = no limit)
 max_attempts = 2          # re-runs when a worker disappears mid-task
 lease_sec = 90            # a running task without heartbeats for this long is re-queued
 worker_offline_sec = 45

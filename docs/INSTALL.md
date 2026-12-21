@@ -105,6 +105,8 @@ CLUSTER_ADMIN_PASSWORD=           # пусто: вход через Telegram
 public_url = "https://cluster.example.com"
 mcp_allowed_hosts = ["cluster.example.com", "ai-master"]
 
+agent_token_budget_m = 10        # остановить агента после стольких млн токенов (0 — без лимита)
+
 [telegram]
 bot_username = "имя_бота_без_@"
 allowed_ids = [123456789]         # твой Telegram ID

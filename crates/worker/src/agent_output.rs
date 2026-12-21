@@ -294,6 +294,29 @@ impl TokenStatsAccumulator {
         }
     }
 
+    /// The newest finished tool call as `(tool, raw input JSON)`; `None` if the
+    /// line is not a finished `tool_use` event.
+    pub fn parse_tool_call(ev: &Value) -> Option<(String, String)> {
+        if ev.get("type").and_then(Value::as_str) != Some("tool_use") {
+            return None;
+        }
+        let p = ev.get("part")?;
+        let status = p.pointer("/state/status").and_then(Value::as_str);
+        if !matches!(status, Some("completed" | "error")) {
+            return None;
+        }
+        let tool = p
+            .pointer("/tool")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        let input = p
+            .pointer("/state/input")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "null".into());
+        Some((tool, input))
+    }
+
     /// Final stats, or `None` if no `step_finish` and no tool calls were seen.
     pub fn finish(self) -> Option<TokenStats> {
         if self.steps == 0 && self.calls.is_empty() {
