@@ -300,7 +300,9 @@ input[type=number] { font-variant-numeric: tabular-nums; }
 .live-dot.off { background: var(--bad); }
 
 /* task row activity */
-.tasks-table td.task-cell { width: 100%; max-width: 0; }
+.tasks-table.has-live td.task-cell { width: 100%; max-width: 0; }
+.tasks-table.has-live td.task-cell .cell-title,
+.tasks-table.has-live td.task-cell .cell-sub { overflow-wrap: anywhere; }
 .act { color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 100%; font-variant-numeric: tabular-nums; }
 .act-line { display: flex; align-items: center; gap: 4px; white-space: nowrap; min-width: 0; }
 .act-line > * { flex: none; }

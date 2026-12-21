@@ -558,11 +558,14 @@ function renderTasks(d) {
   renderTaskFilters(d);
   const list = filteredTasks(d.tasks);
   const el = $("tasks-body");
+  const table = el.closest("table");
   $("recent-hint").textContent = `${list.length} из ${d.tasks.length}`;
   if (!list.length) {
+    if (table) table.classList.remove("has-live");
     el.innerHTML = `<tr><td colspan="8" class="empty">${d.tasks.length ? "Ничего не найдено" : "Задач пока нет"}</td></tr>`;
     return;
   }
+  let hasLive = false;
   el.innerHTML = list.map(t => {
     const v = t.verify_passed === null || t.verify_passed === undefined ? '<span class="muted">—</span>'
       : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
@@ -622,6 +625,7 @@ function renderTasks(d) {
     if (chips.length) {
       actParts.push(`<div class="act-chips" title="${esc(liveUsage(a))}">${chips.join("")}</div>`);
     }
+    if (actParts.length) hasLive = true;
     const act = actParts.length ? `<div class="act">${actParts.join("")}</div>` : "";
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
@@ -631,6 +635,7 @@ function renderTasks(d) {
       <td class="hide-sm">${v}</td><td>${cost}</td><td class="hide-sm">${pr}</td>
       <td class="num" data-ago="${esc(t.updated_at)}">${ago(t.updated_at)}</td></tr>`;
   }).join("");
+  if (table) table.classList.toggle("has-live", hasLive);
   scanTimes(el);
 }
 
