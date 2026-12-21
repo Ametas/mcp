@@ -34,11 +34,20 @@ export function matchPlan(oldNodes, newNodes) {
 }
 const isLeaving = (node) => node.nodeType === 1 && node.classList.contains("is-leave");
 const animationsOf = (el) => (typeof el.getAnimations === "function" ? el.getAnimations() : []);
-const hasElement = (list) => list.some((n) => n.nodeType === 1);
 function childrenOf(parent, skipLeaving) {
   const list = Array.from(parent.childNodes).filter((n) => !(skipLeaving && isLeaving(n)));
-  if (!hasElement(list)) return list.filter((n) => n.nodeType !== 3 || n.data.trim() !== "");
-  return list.filter((n) => !(n.nodeType === 3 && n.data.trim() === ""));
+  const elements = list.filter((n) => n.nodeType === 1);
+  if (!elements.length) return list;
+  const ignored = new Set(), doc = parent.ownerDocument;
+  if (doc && doc.createTreeWalker) {
+    const walker = doc.createTreeWalker(parent, 4);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.data.trim() === "") ignored.add(n);
+  } else {
+    for (const el of elements) {
+      for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && n.data.trim() === "") ignored.add(n);
+    }
+  }
+  return list.filter((n) => !ignored.has(n));
 }
 const describe = (node) => node.nodeType === 1
   ? { key: node.getAttribute("data-key"), tag: node.localName || node.tagName.toLowerCase() }
@@ -129,13 +138,20 @@ function removeNode(node, ctx) {
   afterAnimations(node, finish);
 }
 function place(parent, target, doc) {
+  const ignored = new Set();
+  const doc0 = parent.ownerDocument;
+  if (target.some((n) => n.nodeType === 1) && doc0 && doc0.createTreeWalker) {
+    const walker = doc0.createTreeWalker(parent, 4);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.data.trim() === "") ignored.add(n);
+  }
+  const active = (n) => !!n && !isLeaving(n) && !ignored.has(n);
   const focused = doc.activeElement;
   const pinned = focused && focused !== parent
     ? target.findIndex((n) => n.nodeType === 1 && (n === focused || n.contains(focused)))
     : -1;
   const nextActive = (node) => {
     let next = node.nextSibling;
-    while (next && (isLeaving(next) || (next.nodeType === 3 && next.data.trim() === ""))) next = next.nextSibling;
+    while (next && !active(next)) next = next.nextSibling;
     return next;
   };
   let moved = false;
