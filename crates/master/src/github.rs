@@ -580,8 +580,19 @@ impl GitHub {
         if let Some(ci) = self.cached_ci(repo, sha).await {
             return Ok(ci);
         }
-        let token = self.token_for(repo).await?;
+        let ci = self.fetch_ci(repo, sha).await?;
         let key = (repo.to_string(), sha.to_string());
+        Ok(self.store_ci(key, ci).await)
+    }
+
+    /// Uncached CI fetch for the merge gate: checks can change on the same SHA,
+    /// so a cached green result must not authorize a merge.
+    pub async fn ci_status_fresh(&self, repo: &str, sha: &str) -> Result<CiStatus> {
+        self.fetch_ci(repo, sha).await
+    }
+
+    async fn fetch_ci(&self, repo: &str, sha: &str) -> Result<CiStatus> {
+        let token = self.token_for(repo).await?;
         let mut run_pages = Vec::new();
         let mut fetched = 0usize;
         let mut page = 1u32;
@@ -597,7 +608,7 @@ impl GitHub {
                 .await
                 .context("GitHub check-runs")?;
             if let Some(ci) = permission_unknown(resp.status().as_u16()) {
-                return Ok(self.store_ci(key, ci).await);
+                return Ok(ci);
             }
             let body: Value = check(resp, "check-runs").await?.json().await?;
             let page_len = body
@@ -627,7 +638,7 @@ impl GitHub {
                 .await
                 .context("GitHub commit status")?;
             if let Some(ci) = permission_unknown(resp.status().as_u16()) {
-                return Ok(self.store_ci(key, ci).await);
+                return Ok(ci);
             }
             let body: Value = check(resp, "commit status").await?.json().await?;
             let page_len = body
@@ -642,8 +653,7 @@ impl GitHub {
             }
             page += 1;
         }
-        let ci = summarize_pages(&run_pages, &status_pages);
-        Ok(self.store_ci(key, ci).await)
+        Ok(summarize_pages(&run_pages, &status_pages))
     }
 
     /// Logs of failed GitHub Actions jobs in `ci`, cleaned and trimmed.
@@ -822,9 +832,16 @@ pub(crate) fn summarize_pages(check_pages: &[Value], status_pages: &[Value]) -> 
 }
 
 pub(crate) fn summarize(check_runs: &Value, combined_status: &Value) -> CiStatus {
+    let statuses = parse_statuses(combined_status);
+    let has_statuses = combined_status
+        .get("statuses")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty());
     let mut checks = parse_check_runs(check_runs);
-    checks.extend(parse_statuses(combined_status));
-    let aggregate = combined_status.get("state").and_then(Value::as_str);
+    checks.extend(statuses);
+    let aggregate = has_statuses
+        .then(|| combined_status.get("state").and_then(Value::as_str))
+        .flatten();
     let aggregate_failure = matches!(aggregate, Some("failure" | "error"));
     let aggregate_pending = aggregate == Some("pending");
     let overall = if checks.is_empty() && !aggregate_failure && !aggregate_pending {
@@ -1045,16 +1062,18 @@ mod tests {
         assert_eq!(ci.overall, CiOverall::Failure);
         assert_eq!(ci.checks.len(), 2);
 
-        let aggregate_only = summarize(
-            &json!({"check_runs": []}),
-            &json!({"state": "failure", "statuses": []}),
-        );
-        assert_eq!(aggregate_only.overall, CiOverall::Failure);
-        let aggregate_pending = summarize(
+        let empty_pending = summarize(
             &json!({"check_runs": []}),
             &json!({"state": "pending", "statuses": []}),
         );
-        assert_eq!(aggregate_pending.overall, CiOverall::Pending);
+        assert_eq!(empty_pending.overall, CiOverall::None);
+        let empty_pending_with_success = summarize(
+            &json!({"check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"}
+            ]}),
+            &json!({"state": "pending", "statuses": []}),
+        );
+        assert_eq!(empty_pending_with_success.overall, CiOverall::Success);
     }
 
     #[test]

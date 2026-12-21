@@ -321,7 +321,7 @@ impl AppState {
             bail!("method должен быть squash, merge или rebase");
         }
         let mut ci_unknown = false;
-        match self.gh.ci_status(&task.repo, head).await {
+        match self.gh.ci_status_fresh(&task.repo, head).await {
             Ok(ci) => match ci.overall {
                 CiOverall::Failure | CiOverall::Pending if !force => {
                     let what = if ci.overall == CiOverall::Failure {
