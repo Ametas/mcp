@@ -7,6 +7,7 @@ mod github;
 mod github_setup;
 mod mcp;
 mod prompt;
+mod review;
 mod service;
 mod worker_api;
 
@@ -155,6 +156,11 @@ async fn reaper(st: AppState, shutdown: CancellationToken) {
                 st.queued.notify_waiters();
             }
             Err(e) => tracing::error!("reaper: {e:#}"),
+        }
+        match review::reap(&st.db, st.cfg.worker_offline_sec).await {
+            Ok(n) if n > 0 => st.queued.notify_waiters(),
+            Ok(_) => {}
+            Err(e) => tracing::error!("review reaper: {e:#}"),
         }
     }
 }

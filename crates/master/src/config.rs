@@ -19,6 +19,8 @@ pub struct Config {
     /// Used when `submit_task` names no repository. Repositories themselves are
     /// whatever the GitHub App installation has access to.
     pub default_repo: Option<String>,
+    #[serde(default)]
+    pub review: ReviewConfig,
     /// Prefix of the branches agents push to: `<prefix>/task-<id>-<slug>`.
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
@@ -71,6 +73,30 @@ pub struct Config {
     /// Telegram login for the web admin. Without this section the admin uses
     /// HTTP basic auth with `CLUSTER_ADMIN_PASSWORD`.
     pub telegram: Option<TelegramConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewConfig {
+    pub enabled: bool,
+    pub max_rounds: i32,
+    pub timeout_min: u64,
+    pub model: Option<String>,
+    pub memory_mb: u64,
+    pub cpus: f64,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_rounds: 2,
+            timeout_min: 20,
+            model: None,
+            memory_mb: 1536,
+            cpus: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

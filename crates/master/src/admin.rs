@@ -20,6 +20,7 @@ use crate::auth;
 use crate::catalog::{self, KeyInput, SandboxInput};
 use crate::db;
 use crate::github_setup;
+use crate::review;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
 
 const PAGE: &str = include_str!("../static/index.html");
@@ -46,6 +47,7 @@ pub fn router(st: AppState) -> Router<AppState> {
         .merge(
             Router::new()
                 .route("/api/keys", post(create_key))
+                .route("/api/review-settings", put(update_review_settings))
                 .route("/api/keys/{id}", put(update_key).delete(delete_key))
                 .route("/api/sandboxes", post(create_sandbox))
                 .route(
@@ -61,6 +63,16 @@ pub fn router(st: AppState) -> Router<AppState> {
         .route("/auth/telegram", get(auth::telegram_callback))
         .route("/logout", post(auth::logout))
         .merge(guarded)
+}
+
+async fn update_review_settings(
+    State(st): State<AppState>,
+    Json(cfg): Json<crate::config::ReviewConfig>,
+) -> Response {
+    match review::save_settings(&st.db, &cfg).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
 }
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
@@ -86,6 +98,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
             let ago = (now - w.last_seen).num_seconds();
             json!({
                 "name": w.name,
+                "role": w.role,
                 "version": w.version,
                 "online": ago <= st.cfg.worker_offline_sec,
                 "conflict": w.conflict,
@@ -139,6 +152,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "repo": t.repo,
                 "status": t.status,
                 "failure_reason": t.failure_reason,
+                "review_note": t.review_note,
                 "worker": t.worker,
                 "iteration": t.iteration,
                 "pr_url": t.pr_url,
@@ -171,6 +185,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
                "telegram_login": auth::telegram_enabled(st), "usage": usage,
                "currency": st.cfg.currency,
+               "review": review::settings(&st.db, &st.cfg.review).await?,
                "keys": catalog::key_views(&st.db).await?,
                "sandboxes": catalog::sandboxes(&st.db).await?,
                "models": catalog::model_capacity(&st.db).await?,
@@ -259,6 +274,8 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "priority": t.priority,
         "status": t.status,
         "failure_reason": t.failure_reason,
+        "review_note": t.review_note,
+        "reviews": db::get_reviews(&st.db, id).await?,
         "worker": t.worker,
         "attempt": t.attempt,
         "iteration": t.iteration,

@@ -14,6 +14,8 @@ pub enum TaskStatus {
     Queued,
     /// A worker is running the agent.
     Running,
+    /// A separate worker is reviewing the pushed commit.
+    PreReview,
     /// The agent finished and a PR is open; waiting for the orchestrator.
     Review,
     /// The orchestrator merged the PR.
@@ -29,6 +31,7 @@ impl TaskStatus {
         match self {
             TaskStatus::Queued => "queued",
             TaskStatus::Running => "running",
+            TaskStatus::PreReview => "pre_review",
             TaskStatus::Review => "review",
             TaskStatus::Merged => "merged",
             TaskStatus::Failed => "failed",
@@ -40,6 +43,7 @@ impl TaskStatus {
         Some(match s {
             "queued" => TaskStatus::Queued,
             "running" => TaskStatus::Running,
+            "pre_review" => TaskStatus::PreReview,
             "review" => TaskStatus::Review,
             "merged" => TaskStatus::Merged,
             "failed" => TaskStatus::Failed,
@@ -50,7 +54,27 @@ impl TaskStatus {
 
     /// Still in flight: the orchestrator has nothing to look at yet.
     pub fn is_active(self) -> bool {
-        matches!(self, TaskStatus::Queued | TaskStatus::Running)
+        matches!(
+            self,
+            TaskStatus::Queued | TaskStatus::Running | TaskStatus::PreReview
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRole {
+    #[default]
+    Coder,
+    Reviewer,
+}
+
+impl WorkerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coder => "coder",
+            Self::Reviewer => "reviewer",
+        }
     }
 }
 
@@ -58,13 +82,16 @@ impl TaskStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub worker: String,
+    #[serde(default)]
+    pub role: WorkerRole,
     /// Random id of this worker process: two processes with the same `worker`
     /// name are told apart by it. Empty for old workers.
     #[serde(default)]
     pub instance: String,
     pub version: String,
     pub slots_total: u32,
-    /// Tasks this worker is executing right now, as `(task_id, attempt)`.
+    /// Runs this worker is executing, as `(id, attempt)`. IDs are from the
+    /// task queue for coders and the review queue for reviewers.
     pub running: Vec<RunningTask>,
     /// State of this worker's sandbox images.
     #[serde(default)]
@@ -163,7 +190,7 @@ pub struct Activity {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HeartbeatResponse {
-    /// Tasks the worker must stop (cancelled, or no longer assigned to it).
+    /// Runs the worker must stop (cancelled, or no longer assigned to it).
     pub cancel: Vec<i64>,
     /// Enabled sandboxes, so the worker can build their images ahead of time.
     #[serde(default)]
@@ -173,6 +200,8 @@ pub struct HeartbeatResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimRequest {
     pub worker: String,
+    #[serde(default)]
+    pub role: WorkerRole,
     /// Random id of this worker process (see [`Heartbeat::instance`]).
     #[serde(default)]
     pub instance: String,
@@ -207,6 +236,70 @@ pub struct Assignment {
     /// Container limits; `None`: the worker's own `agent.memory_mb` / `agent.cpus`.
     #[serde(default)]
     pub resources: Option<Resources>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewAssignment {
+    pub review_id: i64,
+    pub head_sha: String,
+    pub spec: String,
+    pub acceptance: Vec<String>,
+    pub coder_summary: Option<String>,
+    pub files: Vec<FileStat>,
+    pub run: Assignment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Approve,
+    Changes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSeverity {
+    Blocker,
+    Major,
+    Minor,
+}
+
+impl ReviewSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocker => "blocker",
+            Self::Major => "major",
+            Self::Minor => "minor",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    pub severity: ReviewSeverity,
+    pub file: String,
+    pub line: u32,
+    pub issue: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewResult {
+    pub verdict: ReviewVerdict,
+    pub summary: String,
+    pub findings: Vec<ReviewFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewReport {
+    pub review_id: i64,
+    pub worker: String,
+    pub instance: String,
+    pub attempt: i32,
+    pub result: Option<ReviewResult>,
+    pub error: Option<String>,
+    pub usage: Option<Usage>,
+    pub token_stats: Option<TokenStats>,
 }
 
 /// An OpenAI-compatible endpoint the agent uses for one run. The key is only
@@ -434,10 +527,28 @@ pub struct GitTokenRequest {
     pub instance: String,
     pub task_id: i64,
     pub attempt: i32,
+    #[serde(default)]
+    pub role: WorkerRole,
 }
 
-/// Valid for about an hour, for the task's repository only, `contents: write` only.
+/// Valid for about an hour for the task's repository contents only; read-only for reviewers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitTokenResponse {
     pub token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_workers_default_to_coders() {
+        let claim: ClaimRequest = serde_json::from_str(r#"{"worker":"old"}"#).unwrap();
+        assert_eq!(claim.role, WorkerRole::Coder);
+        let hb: Heartbeat = serde_json::from_str(
+            r#"{"worker":"old","version":"0.1","slots_total":1,"running":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(hb.role, WorkerRole::Coder);
+    }
 }

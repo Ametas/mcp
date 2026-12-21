@@ -3,7 +3,7 @@
    Every dynamic value goes through esc() or textContent. */
 
 const STATUSES = [
-  ["queued", "в очереди"], ["running", "в работе"], ["review", "на ревью"],
+  ["queued", "в очереди"], ["running", "в работе"], ["pre_review", "пред-ревью"], ["review", "на ревью"],
   ["merged", "смержено"], ["failed", "ошибка"], ["cancelled", "отменено"],
 ];
 const LABEL = Object.fromEntries(STATUSES);
@@ -216,6 +216,7 @@ function editSandbox(name) {
   if (s) {
     f.name.value = s.name; f.image.value = s.image; f.description.value = s.description;
     f.setup_script.value = s.setup_script; f.instructions.value = s.instructions;
+    f.review_checklist.value = s.review_checklist;
     f.memory_mb.value = s.memory_mb; f.cpus.value = s.cpus;
     f.models.value = s.models.join("\n"); f.default_model.value = s.default_model; f.enabled.checked = s.enabled;
   }
@@ -227,7 +228,7 @@ $("sbForm").addEventListener("submit", async e => {
   const f = e.target;
   const body = {
     name: f.name.value, image: f.image.value, description: f.description.value,
-    setup_script: f.setup_script.value, instructions: f.instructions.value,
+    setup_script: f.setup_script.value, instructions: f.instructions.value, review_checklist: f.review_checklist.value,
     memory_mb: Number(f.memory_mb.value), cpus: Number(f.cpus.value),
     models: listOf(f.models.value), default_model: f.default_model.value || null, enabled: f.enabled.checked,
   };
@@ -238,6 +239,28 @@ $("sbForm").addEventListener("submit", async e => {
 async function removeSandbox(name) {
   if (confirm(`Удалить песочницу ${name}?`)) await send("DELETE", "api/sandboxes/" + encodeURIComponent(name), null, null, "Песочница удалена");
 }
+
+$("review-settings-btn").addEventListener("click", () => {
+  const r = state.review;
+  if (!r) return;
+  const f = $("reviewForm").elements;
+  const models = new Set(state.keys.filter(k => k.enabled).flatMap(k => k.models));
+  if (r.model) models.add(r.model);
+  f.model.replaceChildren(new Option("—", ""), ...[...models].sort().map(m => new Option(m, m)));
+  f.model.value = r.model || "";
+  f.enabled.checked = r.enabled;
+  for (const key of ["max_rounds", "timeout_min", "memory_mb", "cpus"]) f[key].value = r[key];
+  $("reviewErr").textContent = "";
+  $("reviewDialog").showModal();
+});
+$("review-close").addEventListener("click", () => $("reviewDialog").close());
+$("reviewForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target.elements;
+  const body = { enabled: f.enabled.checked, model: f.model.value || null };
+  for (const key of ["max_rounds", "timeout_min", "memory_mb", "cpus"]) body[key] = Number(f[key].value);
+  if (await send("PUT", "api/review-settings", body, $("reviewErr"), "Настройки сохранены")) $("reviewDialog").close();
+});
 
 /* ---------- rendering: small functions per section ---------- */
 function renderCounts(d) {
@@ -301,7 +324,7 @@ function renderWorkers(d) {
     return `<div class="card worker">
       <div class="whead">
         <span class="dot ${w.online ? "pulsing" : ""}" style="background:var(${w.online ? "--ok" : "--bad"})"></span>
-        <span class="name" title="${esc(w.name)}">${esc(w.name)}</span>
+        <span class="name" title="${esc(w.name)}">${esc(w.name)}${w.role === "reviewer" ? " · ревьюер" : ""}</span>
         <span class="wbadges">
           <span class="tag">v${esc(w.version)}</span>
           ${w.conflict ? '<span class="badge s-failed" title="Два процесса сердебитятся с этим именем">конфликт имён</span>' : ""}
@@ -460,7 +483,7 @@ function renderTasks(d) {
       : `${money(t.cost_usd, d.currency)}<div class="cell-sub">${tok(t.tokens)} ток.</div>`;
     const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" data-stop>#${t.pr_number}</a>` : '<span class="muted">—</span>';
     const it = t.iteration > 1 ? ` <span class="tag">итерация ${t.iteration}</span>` : "";
-    const reason = t.failure_reason ? `<div class="err" style="font-size:12px">${esc(t.failure_reason)}</div>` : "";
+    const reason = t.failure_reason || t.review_note ? `<div class="cell-sub">${esc(t.failure_reason || t.review_note)}</div>` : "";
     const meta = t.files != null
       ? `<div class="cell-sub">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
       : `<div class="cell-sub">${esc(t.repo)}</div>`;
@@ -600,10 +623,11 @@ function renderDrawer(t) {
   if (t.failure_reason) {
     html += `<div class="card pad err" style="border-color:rgba(255,69,58,.4)">${ICON.alert} ${esc(t.failure_reason)}</div>`;
   }
+  if (t.review_note) html += `<div class="card pad">${esc(t.review_note)}</div>`;
 
   html += `<div class="d-actions">
     ${t.pr_url ? `<a class="btn sm" href="${esc(t.pr_url)}" target="_blank" rel="noopener">Открыть PR #${t.pr_number}</a>` : ""}
-    ${["queued", "running", "review", "failed"].includes(t.status) ? `<button class="btn-danger sm" id="cancel-task" type="button">Отменить задачу</button>` : ""}
+    ${["queued", "running", "pre_review", "review", "failed"].includes(t.status) ? `<button class="btn-danger sm" id="cancel-task" type="button">Отменить задачу</button>` : ""}
   </div>`;
 
   html += `<div class="d-meta">
@@ -695,6 +719,13 @@ function renderDrawer(t) {
       </div></div>`;
   }
 
+  if (t.reviews?.length) {
+    html += `<div class="d-block"><div class="d-bhead">Пред-ревью</div><div class="d-bbody">${t.reviews.map(r => `<div class="fb-item">
+      <strong>Итерация ${esc(r.iteration)} · ${esc(r.verdict || r.status)}</strong>
+      <div class="md">${esc(r.summary || "")}</div>${r.findings.map(f => `<div class="md">
+        <strong>${esc(f.severity)} · ${esc(f.file)}:${esc(f.line)}</strong> — ${esc(f.issue)}<br>Исправление: ${esc(f.fix)}</div>`).join("")}
+      </div>`).join("")}</div></div>`;
+  }
   if (t.feedback && t.feedback.length) {
     html += `<div class="d-block"><div class="d-bhead">Замечания ревью · ${t.feedback.length}</div>
       <div class="d-bbody">${t.feedback.map(f => `<div class="fb-item">
@@ -772,6 +803,7 @@ async function tick() {
     const d = await r.json();
     // keep catalog state fresh for dialogs
     state.keys = d.keys; state.sandboxes = d.sandboxes; state.currency = d.currency;
+    state.review = d.review;
     state.models = d.models; state.builds = d.builds;
     lastOverview = d;
     render(d);
