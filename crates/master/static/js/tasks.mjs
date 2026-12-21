@@ -1,10 +1,11 @@
 import {
   $, esc, ago, money, tok, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
-  STATUSES, LABEL, state, scanTimes, requestRender,
+  STATUSES, LABEL, state, scanTimes, requestRender, eventKeys,
 } from "./core.mjs";
 import { morph } from "./morph.mjs";
 import { countTo } from "./motion.mjs";
 import { formatHash } from "./route.mjs";
+import { openDrawer } from "./task.mjs";
 
 /* ---------- pure logic ---------- */
 export const ACTIVE_STATUSES = ["queued", "running", "pre_review", "review", "needs_input"];
@@ -148,7 +149,8 @@ function activityHtml(t) {
    nested interactive elements; the PR link stays a sibling. */
 export function taskCardHtml(t, d = state, activeKey = null) {
   const key = `task-${t.id}`;
-  const selected = activeKey != null ? activeKey === key : state.selectedTaskId === t.id;
+  const selected = state.selectedTaskId === t.id;
+  const focusable = activeKey != null ? activeKey === key : selected;
   const href = formatHash({ view: "tasks", task: t.id });
   const it = t.iteration > 1 ? ` <span class="tag">итерация ${esc(t.iteration)}</span>` : "";
   const metaParts = [];
@@ -157,9 +159,9 @@ export function taskCardHtml(t, d = state, activeKey = null) {
   if (t.files != null) metaParts.push(`файлов ${esc(t.files)}`);
   if (t.duration_sec != null) metaParts.push(`${esc(Math.round(t.duration_sec / 60))} мин`);
   const verify = t.verify_passed === null || t.verify_passed === undefined
-    ? '<span class="tc-verify muted">—</span>'
+    ? ""
     : t.verify_passed ? '<span class="tc-verify ok">✓ проверка</span>' : '<span class="tc-verify err">✗ проверка</span>';
-  const cost = t.cost_usd == null ? '<span class="tc-cost muted">—</span>'
+  const cost = t.cost_usd == null ? ""
     : `<span class="tc-cost" data-cost="${esc(t.cost_usd)}">${esc(money(t.cost_usd, d.currency))}</span>`;
   const pr = t.pr_url
     ? `<a class="tc-pr" href="${esc(t.pr_url)}" target="_blank" rel="noopener">PR #${esc(t.pr_number)}</a>` : "";
@@ -168,7 +170,7 @@ export function taskCardHtml(t, d = state, activeKey = null) {
     : t.review_note
       ? `<div class="tc-note clamp2" title="${esc(t.review_note)}">${esc(t.review_note)}</div>` : "";
   const running = t.status === "running";
-  return `<article class="card clickable task-card${selected ? " selected" : ""} ${esc(t.status)}" data-key="${esc(key)}" data-task="${esc(t.id)}" data-status="${esc(t.status)}" data-iteration="${esc(t.iteration || 1)}" tabindex="${selected ? "0" : "-1"}">
+  return `<article class="card clickable task-card${selected ? " selected" : ""} ${esc(t.status)}" data-key="${esc(key)}" data-task="${esc(t.id)}" data-status="${esc(t.status)}" data-iteration="${esc(t.iteration || 1)}" tabindex="${focusable ? "0" : "-1"}">
     <a class="tc-link" href="${esc(href)}" tabindex="-1" aria-label="#${esc(t.id)} ${esc(t.title)}"></a>
     ${running ? '<span class="run-line" aria-hidden="true"></span>' : ""}
     <span class="dot${running ? " pulse-dot" : ""} s-${esc(t.status)}" aria-hidden="true"></span>
@@ -192,21 +194,8 @@ export function taskCardHtml(t, d = state, activeKey = null) {
 
 /* ---------- rendering ---------- */
 let lastList = { filter: null, query: null, keys: new Set() };
-let pendingFocusKey = null;
 let activeKey = null;
 let known = new Map();
-
-function ensureList() {
-  const el = $("tasks-body");
-  if (!el || el.classList.contains("task-list")) return el;
-  const wrapper = document.createElement("div");
-  wrapper.className = "task-list";
-  wrapper.id = "tasks-body";
-  wrapper.dataset.morphList = "1";
-  el.replaceWith(wrapper);
-  wrapper.append(...Array.from(el.children));
-  return wrapper;
-}
 
 export function renderTaskFilters(d) {
   const el = $("task-filters");
@@ -224,7 +213,6 @@ export function renderTaskActivity(t) {
 }
 
 export function renderTasks(d) {
-  ensureList();
   renderTaskFilters(d);
   const el = $("tasks-body");
   if (!el) return;
@@ -272,11 +260,6 @@ export function renderTasks(d) {
     }
   });
   reconcileActive(el, activeKey);
-  if (pendingFocusKey) {
-    const target = el.querySelector(`[data-key="${CSS.escape(pendingFocusKey)}"]`);
-    pendingFocusKey = null;
-    if (target) target.focus();
-  }
   known = new Map(tasks.map(t => [`task-${t.id}`, { status: t.status, iteration: t.iteration || 1, cost: t.cost_usd }]));
   lastList = { filter, query, keys: visibleKeys };
   scanTimes(el);
@@ -292,9 +275,10 @@ export function renderEvents(d) {
   }
   const el = $("events-box");
   if (!el) return;
+  const keys = eventKeys(list);
   const html = ev.length
     ? list.map((e, i) =>
-      `<div class="ev kind-${esc(e.kind)}" data-key="ev-${esc(e.task_id)}-${esc(e.at)}-${i}">
+      `<div class="ev kind-${esc(e.kind)}" data-key="${esc(keys[i])}">
         <span class="t" title="${esc(dateTime(e.at))}">${esc(time(e.at))}</span>
         <span class="id" data-task="${esc(e.task_id)}">#${esc(e.task_id)}</span>
         <span class="m">${esc(e.message)}</span></div>`).join("")
@@ -366,10 +350,10 @@ export function mount(root) {
       return;
     }
     const card = e.target.closest(".task-card");
-    if (card && !e.target.closest(".tc-link") && !e.target.closest(".tc-pr")) {
-      const id = Number(card.dataset.task);
-      if (Number.isFinite(id)) openTask(id);
-    }
+    // A modified click on the card link opens a new tab, as for any link.
+    if (!card || e.target.closest(".tc-pr") || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    e.preventDefault();
+    openTask(card);
   });
   root.addEventListener("keydown", e => {
     const card = e.target.closest && e.target.closest(".task-card");
@@ -381,8 +365,7 @@ export function mount(root) {
       } else if (e.key === "Enter") {
         e.preventDefault();
         e.stopPropagation();
-        const id = Number(card.dataset.task);
-        if (Number.isFinite(id)) openTask(id);
+        openTask(card);
       }
       return;
     }
@@ -390,10 +373,8 @@ export function mount(root) {
   const drawer = $("drawer");
   if (drawer && typeof MutationObserver === "function") {
     new MutationObserver(() => {
-      if (!drawer.classList.contains("open")) {
-        const list = $("tasks-body");
-        if (list) reconcileActive(list, activeKey);
-      }
+      const list = $("tasks-body");
+      if (list) reconcileActive(list, activeKey);
     }).observe(drawer, { attributes: true, attributeFilter: ["class"] });
   }
 }
@@ -404,36 +385,22 @@ function reconcileActive(list = document, preferred = activeKey) {
   const target = (preferred && cards.find(c => c.getAttribute("data-key") === preferred)) || cards[0];
   activeKey = target.getAttribute("data-key");
   cards.forEach(c => {
-    const on = c === target;
-    c.classList.toggle("selected", on);
-    c.tabIndex = on ? 0 : -1;
+    c.classList.toggle("selected", Number(c.dataset.task) === state.selectedTaskId);
+    c.tabIndex = c === target ? 0 : -1;
   });
 }
 
-async function openTask(id) {
-  const hash = formatHash({ view: "tasks", task: id });
-  if (location.hash !== hash) {
-    if (typeof history !== "undefined" && typeof history.pushState === "function") {
-      try { history.pushState({}, "", hash); } catch (_) {}
-    } else location.hash = hash;
-  }
-  state.selectedTaskId = id;
-  activeKey = `task-${id}`;
-  pendingFocusKey = activeKey;
-  try {
-    const mod = await import("./task.mjs");
-    mod.openDrawer(id, true);
-  } catch (_) {}
+function openTask(card) {
+  setRoving(card);
+  // The panel gives the focus back to the element that had it.
+  card.focus({ preventScroll: true });
+  openDrawer(Number(card.dataset.task));
 }
 
 function setRoving(card) {
   const list = card.closest("#tasks-body") || document;
   activeKey = card.getAttribute("data-key");
-  list.querySelectorAll(".task-card").forEach(c => {
-    const on = c === card;
-    c.classList.toggle("selected", on);
-    c.tabIndex = on ? 0 : -1;
-  });
+  list.querySelectorAll(".task-card").forEach(c => { c.tabIndex = c === card ? 0 : -1; });
 }
 
 function moveFocus(card, delta) {

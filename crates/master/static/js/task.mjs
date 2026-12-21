@@ -7,7 +7,7 @@ import { md } from "./md.mjs";
 import { formatHash, parseHash } from "./route.mjs";
 
 /* ---------- task drawer ---------- */
-const drawer = $("drawer");
+const drawer = typeof document !== "undefined" ? $("drawer") : null;
 let drawerData = null;
 let drawerSeq = 0;
 const APP_TASK_KEY = "taskOpenedByApp";
@@ -21,16 +21,6 @@ function isAppTaskEntry() {
 function markAppTaskEntry() {
   history.replaceState({ ...historyState(), [APP_TASK_KEY]: true }, "", location.href);
 }
-function syncTaskCards(id) {
-  const cards = Array.from(document.querySelectorAll("#tasks-body .task-card"));
-  if (!cards.length) return;
-  const target = id == null ? null : cards.find(c => Number(c.dataset.task) === id) || null;
-  cards.forEach(c => {
-    const on = c === target;
-    c.classList.toggle("selected", on);
-    c.tabIndex = on ? 0 : -1;
-  });
-}
 export function openDrawer(id, fromHash) {
   if (!fromHash) {
     const view = parseHash(location.hash).view;
@@ -41,7 +31,7 @@ export function openDrawer(id, fromHash) {
     }
   }
   state.selectedTaskId = id;
-  syncTaskCards(id);
+  document.querySelectorAll("#tasks-body tr").forEach(tr => tr.classList.toggle("selected", Number(tr.dataset.task) === id));
   drawer.classList.add("open");
   drawer.setAttribute("aria-hidden", "false");
   $("drawer-backdrop").classList.add("open");
@@ -57,7 +47,7 @@ export function closeDrawer(fromHash) {
   drawer.classList.remove("open");
   drawer.setAttribute("aria-hidden", "true");
   $("drawer-backdrop").classList.remove("open");
-  syncTaskCards(null);
+  document.querySelectorAll("#tasks-body tr.selected").forEach(tr => tr.classList.remove("selected"));
   if (fromHash) return;
   if (isAppTaskEntry()) {
     history.back();
@@ -339,8 +329,6 @@ export function mount() {
   document.addEventListener("keydown", e => {
     const row = e.target.closest && e.target.closest("tr[data-task]");
     if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); row.click(); }
-    const card = e.target.closest && e.target.closest("#tasks-body .task-card");
-    if (card && e.target === card && e.key === "Enter") { e.preventDefault(); openDrawer(Number(card.dataset.task)); }
   });
 }
 
