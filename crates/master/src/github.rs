@@ -312,10 +312,11 @@ impl GitHub {
     }
 
     /// Token for a worker: one repository, `contents: write` only, valid 1 h.
-    pub async fn worker_token(&self, full_name: &str) -> Result<String> {
+    pub async fn worker_token(&self, full_name: &str, read_only: bool) -> Result<String> {
         let repo = self.repo(full_name).await?;
         let name = full_name.split_once('/').map_or(full_name, |(_, n)| n);
-        let body = json!({ "repositories": [name], "permissions": { "contents": "write" } });
+        let contents = if read_only { "read" } else { "write" };
+        let body = json!({ "repositories": [name], "permissions": { "contents": contents } });
         Ok(self.mint(repo.installation_id, body).await?.0)
     }
 

@@ -88,6 +88,13 @@ pub struct SubmitTask {
     pub priority: Option<i32>,
     /// If a task with this key already exists, it is returned instead of creating a new one.
     pub idempotency_key: Option<String>,
+    /// Run the optional automatic pre-review (default true when omitted).
+    #[serde(default = "default_review")]
+    pub review: bool,
+}
+
+fn default_review() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -100,7 +107,7 @@ pub struct GetTask {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListTasks {
-    /// queued, running, review, merged, failed or cancelled. Omit for all.
+    /// queued, running, pre_review, review, merged, failed or cancelled. Omit for all.
     pub status: Option<String>,
     /// Default 20.
     pub limit: Option<i64>,
@@ -110,7 +117,7 @@ pub struct ListTasks {
 pub struct WaitTasks {
     /// Tasks to wait for.
     pub ids: Vec<i64>,
-    /// "any" (default): return as soon as one of them leaves queued/running. "all": wait for all.
+    /// "any" (default): return as soon as one leaves queued/running/pre_review. "all": wait for all.
     pub until: Option<String>,
     /// Seconds to wait at most; capped by the server (a few minutes).
     pub timeout_sec: Option<u64>,
@@ -333,6 +340,11 @@ impl ClusterMcp {
                 .await
                 .map_err(err)?,
         );
+        active.extend(
+            db::list_tasks(&self.st.db, Some("pre_review"), 50)
+                .await
+                .map_err(err)?,
+        );
         for t in &active {
             s.push_str(&task_line(t, now, self.st.cfg.stall_warn_min));
         }
@@ -512,6 +524,7 @@ impl ClusterMcp {
                 timeout_sec: (timeout_min * 60) as i32,
                 priority: p.priority.unwrap_or(0),
                 idempotency_key: p.idempotency_key,
+                review_enabled: p.review,
             },
         )
         .await
@@ -555,7 +568,7 @@ impl ClusterMcp {
     }
 
     #[tool(
-        description = "Wait until tasks leave queued/running (any or all of them). With MCP Tasks support it \
+        description = "Wait until tasks leave queued/running/pre_review (any or all of them). With MCP Tasks support it \
         runs in the background until they finish (up to a few hours) and you are told when it is done; \
         otherwise it waits a few minutes at most, then call it again. Returns each task's status line."
     )]
@@ -583,6 +596,9 @@ impl ClusterMcp {
         let _ = writeln!(s, "#{} {} — {}", t.id, t.title, t.status);
         if let Some(r) = &t.failure_reason {
             let _ = writeln!(s, "Причина: {r}");
+        }
+        if let Some(note) = &t.review_note {
+            let _ = writeln!(s, "{note}");
         }
         let _ = writeln!(
             s,
@@ -683,6 +699,18 @@ impl ClusterMcp {
             }
         } else if t.iteration == 1 {
             let _ = writeln!(s, "\nПостановка:\n{}", t.spec.trim());
+        }
+        for r in db::get_reviews(&self.st.db, t.id).await.map_err(err)? {
+            let _ = writeln!(
+                s,
+                "\n### Пред-ревью, итерация {} · {}",
+                r.iteration,
+                r.verdict.as_deref().unwrap_or(&r.status)
+            );
+            if let Some(summary) = r.summary {
+                let _ = writeln!(s, "{summary}");
+            }
+            s.push_str(&crate::review::format_findings(&r.findings.0));
         }
         let feedback = db::feedback(&self.st.db, t.id).await.map_err(err)?;
         if !feedback.is_empty() {
@@ -886,7 +914,7 @@ fn wait_args(p: &WaitTasks) -> Result<(Vec<i64>, bool), String> {
     Ok((p.ids.clone(), all))
 }
 
-/// Waits until any/all of `ids` leave queued/running or `timeout` passes, then
+/// Waits until any/all of `ids` stop being active or `timeout` passes, then
 /// describes them. `progress` gets a one-line summary whenever it changes.
 async fn wait_for(
     st: &AppState,

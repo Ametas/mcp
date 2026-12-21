@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use cluster_protocol::{
-    Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report, Usage, VerifyResult,
+    Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report, ReviewAssignment,
+    ReviewReport, ReviewResult, Usage, VerifyResult, WorkerRole,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -459,8 +460,182 @@ impl Runner<'_> {
         }
     }
 
+    pub async fn run_review(&self, review: &ReviewAssignment) -> Option<ReviewReport> {
+        let ws = self
+            .cfg
+            .workspace_dir
+            .join(format!("review-{}-a{}", review.review_id, self.a.attempt));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(self.a.timeout_sec);
+        let prepared = tokio::select! {
+            _ = self.cancel.cancelled() => Err(anyhow!("review cancelled")),
+            _ = self.shutdown.cancelled() => Err(anyhow!("reviewer shutting down")),
+            res = tokio::time::timeout_at(deadline, self.prepare_review(review, &ws)) => res.unwrap_or_else(|_| Err(anyhow!("review setup timed out"))),
+        };
+        let result = match prepared {
+            Ok((image, argv)) => {
+                let name = format!("r{}-a{}-agent", review.review_id, self.a.attempt);
+                if let Some(m) = &self.memory {
+                    m.set_container(Some(format!("ai-cluster-{}-{name}", self.cfg.name)));
+                }
+                self.activity.lock().unwrap().set_phase("agent");
+                let repo = ws.join("repo");
+                let run = self
+                    .exec(
+                        &repo,
+                        &name,
+                        &argv,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        true,
+                        &image,
+                    )
+                    .await;
+                if let Some(m) = &self.memory {
+                    m.set_container(None);
+                }
+                match run {
+                    Ok(r) if r.exit_code == Some(0) && !r.timed_out => {
+                        let scratch = repo.join(".cluster");
+                        if tokio::fs::symlink_metadata(&scratch)
+                            .await
+                            .is_ok_and(|m| m.is_dir())
+                        {
+                            let text = read_review_file(&scratch.join("review.json")).await;
+                            parse_review(text.as_deref())
+                        } else {
+                            Err(anyhow!("missing review.json"))
+                        }
+                    }
+                    _ => Err(anyhow!("review agent did not finish successfully")),
+                }
+            }
+            // Do not send Git or agent command output as an error: it may contain credentials.
+            Err(_) => Err(anyhow!("review setup failed")),
+        };
+        if let Err(e) = remove_dir(&ws).await {
+            tracing::warn!(review = review.review_id, "review workspace cleanup: {e}");
+        }
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let usage = self.usage.lock().unwrap().clone();
+        let redact = |s: &mut String| {
+            if let Some(llm) = self.a.llm.as_ref().filter(|llm| !llm.api_key.is_empty()) {
+                *s = s.replace(&llm.api_key, "[redacted]");
+            }
+        };
+        let (result, error) = match result {
+            Ok(mut v) => {
+                redact(&mut v.summary);
+                for f in &mut v.findings {
+                    redact(&mut f.file);
+                    redact(&mut f.issue);
+                    redact(&mut f.fix);
+                }
+                (Some(v), None)
+            }
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let mut token_stats = self.token_stats.lock().unwrap().clone().finish();
+        if let Some(stats) = &mut token_stats {
+            for call in &mut stats.top_calls {
+                redact(&mut call.tool);
+                redact(&mut call.label);
+            }
+            for total in &mut stats.by_tool {
+                redact(&mut total.tool);
+            }
+            for file in &mut stats.rereads {
+                redact(&mut file.path);
+            }
+        }
+        Some(ReviewReport {
+            review_id: review.review_id,
+            worker: self.cfg.name.clone(),
+            instance: self.instance.to_owned(),
+            attempt: self.a.attempt,
+            result,
+            error,
+            usage: (!usage.is_empty()).then_some(usage),
+            token_stats,
+        })
+    }
+
+    async fn prepare_review(
+        &self,
+        review: &ReviewAssignment,
+        ws: &Path,
+    ) -> Result<(String, Vec<String>)> {
+        anyhow::ensure!(
+            self.cfg.agent.isolation == Isolation::Docker,
+            "reviewers require Docker isolation"
+        );
+        anyhow::ensure!(
+            matches!(review.head_sha.len(), 40 | 64)
+                && review.head_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid review commit"
+        );
+        let image = match &self.a.sandbox {
+            Some(s) => self.images.ensure(s).await?.tag,
+            None => self.cfg.agent.image.clone(),
+        };
+        remove_dir(ws).await?;
+        tokio::fs::create_dir_all(ws).await?;
+        self.activity.lock().unwrap().set_phase("cloning");
+        // Full clone: git diff inside the sandbox never needs credentials for lazy fetches.
+        let git = self.git_for(WorkerRole::Reviewer, review.review_id).await?;
+        let url = self.cfg.git.url.replace("{repo}", &self.a.repo);
+        git.run(
+            ws,
+            &["clone", "--no-checkout", "--no-tags", "--", &url, "repo"],
+        )
+        .await?;
+        let repo = ws.join("repo");
+        git.run(&repo, &["checkout", "--detach", &review.head_sha])
+            .await?;
+        git.run(
+            &repo,
+            &["remote", "set-url", "origin", "no-remote://review"],
+        )
+        .await?;
+        let scratch = repo.join(".cluster");
+        // Never follow scratch paths checked in by the reviewed branch.
+        if let Ok(m) = tokio::fs::symlink_metadata(&scratch).await {
+            if m.is_dir() {
+                remove_dir(&scratch).await?;
+            } else {
+                tokio::fs::remove_file(&scratch).await?;
+            }
+        }
+        tokio::fs::create_dir_all(scratch.join("home")).await?;
+        tokio::fs::write(scratch.join("prompt.md"), &self.a.prompt).await?;
+        let llm = self.a.llm.as_ref().context("review model missing")?;
+        tokio::fs::write(
+            scratch.join("opencode.json"),
+            serde_json::to_vec_pretty(&agent_output::opencode_config(llm))?,
+        )
+        .await?;
+        let model = format!("{}/{}", agent_output::PROVIDER, llm.model);
+        let argv = self
+            .cfg
+            .agent
+            .command
+            .iter()
+            .map(|s| {
+                s.replace("{model}", &model)
+                    .replace("{task_id}", &self.a.task_id.to_string())
+                    .replace("{prompt_file}", ".cluster/prompt.md")
+                    .replace("{prompt}", &self.a.prompt)
+            })
+            .collect();
+        Ok((image, argv))
+    }
+
     /// Git with a short-lived token from the master (GitHub App, this repository only).
     async fn authed_git(&self) -> Result<Git<'_>> {
+        self.git_for(WorkerRole::Coder, self.a.task_id).await
+    }
+
+    async fn git_for(&self, role: WorkerRole, id: i64) -> Result<Git<'_>> {
         if !self.cfg.git.token_from_master {
             return Ok(Git {
                 token: None,
@@ -474,8 +649,9 @@ impl Runner<'_> {
         let req = GitTokenRequest {
             worker: self.cfg.name.clone(),
             instance: self.instance.to_string(),
-            task_id: self.a.task_id,
+            task_id: id,
             attempt: self.a.attempt,
+            role,
         };
         // The master may be briefly away (a restart, a network blip): retry for
         // about five minutes rather than throwing away the agent's work.
@@ -555,7 +731,11 @@ impl Runner<'_> {
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
         // Caches live on the host, scoped to this repository: create them
         // before Docker so the mount points are owned by the worker user.
-        let caches = ag.caches(&self.cfg.workspace_dir, &self.a.repo);
+        let caches = if self.cfg.role == WorkerRole::Reviewer {
+            Vec::new()
+        } else {
+            ag.caches(&self.cfg.workspace_dir, &self.a.repo)
+        };
         for cache in &caches {
             tokio::fs::create_dir_all(&cache.host)
                 .await
@@ -641,10 +821,11 @@ impl Runner<'_> {
         if status.is_none() {
             match ag.isolation {
                 Isolation::Docker => {
-                    let _ = Command::new(&ag.docker)
+                    let mut kill = Command::new(&ag.docker);
+                    kill.kill_on_drop(true)
                         .args(["kill", &container])
-                        .output()
-                        .await;
+                        .stdin(Stdio::null());
+                    let _ = tokio::time::timeout(Duration::from_secs(10), kill.output()).await;
                 }
                 Isolation::None => {
                     if let Some(pid) = child.id() {
@@ -672,10 +853,12 @@ impl Runner<'_> {
                 false
             };
         if ag.isolation == Isolation::Docker {
-            let _ = Command::new(&ag.docker)
+            let mut remove = Command::new(&ag.docker);
+            remove
+                .kill_on_drop(true)
                 .args(["rm", "-f", &container])
-                .output()
-                .await;
+                .stdin(Stdio::null());
+            let _ = tokio::time::timeout(Duration::from_secs(15), remove.output()).await;
         }
         if let Some(s) = stopped {
             return Err(StopErr(s).into());
@@ -748,11 +931,13 @@ fn docker_run_args(
         // no npm install (about a minute and 23 MB per run otherwise).
         a.extend(["-e".into(), "XDG_CONFIG_HOME=/opt/opencode-xdg".into()]);
     }
-    for var in &ag.env {
-        // `-e NAME` makes docker read the value from our environment.
-        a.extend(["-e".into(), var.clone()]);
+    if cfg.role == WorkerRole::Coder {
+        for var in &ag.env {
+            // `-e NAME` makes docker read the value from our environment.
+            a.extend(["-e".into(), var.clone()]);
+        }
+        a.extend(ag.cache_docker_args(&cfg.workspace_dir, repo_name));
     }
-    a.extend(ag.cache_docker_args(&cfg.workspace_dir, repo_name));
     if has_llm {
         a.extend([
             "-e".into(),
@@ -808,6 +993,7 @@ impl Git<'_> {
             ])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
             .stdin(Stdio::null());
         if let Some(token) = &self.token {
             let basic =
@@ -1004,6 +1190,58 @@ async fn read_regular_file(path: &Path, max: usize) -> Option<String> {
     }
     let s = tokio::fs::read_to_string(path).await.ok()?;
     Some(truncate(&s, max).to_string())
+}
+
+fn parse_review(text: Option<&str>) -> Result<ReviewResult> {
+    let text = text.context("missing review.json")?;
+    serde_json::from_str(text).map_err(|e| {
+        anyhow!(
+            "invalid review.json at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })
+}
+
+async fn read_review_file(path: &Path) -> Option<String> {
+    const LIMIT: u64 = 64 * 1024;
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::parse_review;
+
+    #[test]
+    fn review_json_valid() {
+        let r = parse_review(Some(
+            r#"{"verdict":"approve","summary":"ok","findings":[]}"#,
+        ))
+        .unwrap();
+        assert_eq!(r.summary, "ok");
+    }
+
+    #[test]
+    fn review_json_rejects_invalid_and_missing_fields() {
+        assert!(parse_review(Some("not json")).is_err());
+        assert!(parse_review(Some(r#"{"verdict":"approve"}"#)).is_err());
+        assert!(parse_review(None).is_err());
+    }
 }
 
 async fn append(path: &Path, text: &str) -> Result<()> {

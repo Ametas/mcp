@@ -62,6 +62,7 @@ pub struct Sandbox {
     pub enabled: bool,
     pub setup_script: String,
     pub instructions: String,
+    pub review_checklist: String,
     /// Memory and CPU cap of an agent container in this sandbox.
     pub memory_mb: i32,
     pub cpus: f64,
@@ -85,7 +86,7 @@ impl Sandbox {
 }
 
 const SANDBOX_COLS: &str = "name, image, description, models, default_model, enabled, setup_script, \
-    instructions, memory_mb, cpus";
+    instructions, memory_mb, cpus, review_checklist";
 
 /// A worker's report about one sandbox image.
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -138,6 +139,8 @@ pub struct SandboxInput {
     pub setup_script: String,
     #[serde(default)]
     pub instructions: String,
+    #[serde(default)]
+    pub review_checklist: String,
     #[serde(default = "default_sandbox_memory")]
     pub memory_mb: i32,
     #[serde(default = "default_sandbox_cpus")]
@@ -301,7 +304,7 @@ pub async fn key(db: &Db, id: i32) -> sqlx::Result<Option<KeyRow>> {
 
 pub async fn key_views(db: &Db) -> sqlx::Result<Vec<KeyView>> {
     let busy: HashMap<i32, i64> = sqlx::query_as::<_, (i32, i64)>(
-        "SELECT key_id, count(*) FROM tasks WHERE status = 'running' AND key_id IS NOT NULL GROUP BY key_id",
+        "SELECT key_id, count(*) FROM active_key_runs GROUP BY key_id",
     )
     .fetch_all(db)
     .await?
@@ -399,11 +402,10 @@ pub async fn update_key(db: &Db, id: i32, input: KeyInput) -> Result<()> {
 }
 
 pub async fn delete_key(db: &Db, id: i32) -> Result<()> {
-    let running: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE status = 'running' AND key_id = $1")
-            .bind(id)
-            .fetch_one(db)
-            .await?;
+    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM active_key_runs WHERE key_id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await?;
     if running > 0 {
         bail!(
             "ключ сейчас используют {running} агент(а): сначала выключи его и дождись конца задач"
@@ -442,8 +444,8 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
         None => {
             sqlx::query(
                 "INSERT INTO sandboxes (name, image, description, models, default_model, enabled, \
-                     setup_script, instructions, memory_mb, cpus) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                      setup_script, instructions, memory_mb, cpus, review_checklist) \
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
             )
             .bind(&s.name)
             .bind(&s.image)
@@ -455,6 +457,7 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             .bind(&s.instructions)
             .bind(s.memory_mb)
             .bind(s.cpus)
+            .bind(&s.review_checklist)
             .execute(db)
             .await
             .map_err(unique_violation("песочница с таким именем уже есть"))?;
@@ -462,7 +465,7 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
         Some(orig) => {
             let res = sqlx::query(
                 "UPDATE sandboxes SET name=$2, image=$3, description=$4, models=$5, default_model=$6, \
-                     enabled=$7, setup_script=$8, instructions=$9, memory_mb=$10, cpus=$11 \
+                      enabled=$7, setup_script=$8, instructions=$9, memory_mb=$10, cpus=$11, review_checklist=$12 \
                  WHERE name = $1",
             )
             .bind(orig)
@@ -476,6 +479,7 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             .bind(&s.instructions)
             .bind(s.memory_mb)
             .bind(s.cpus)
+            .bind(&s.review_checklist)
             .execute(db)
             .await
             .map_err(unique_violation("песочница с таким именем уже есть"))?;
@@ -485,7 +489,7 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
             // Queued tasks follow a rename.
             if orig != s.name {
                 sqlx::query(
-                    "UPDATE tasks SET sandbox = $2 WHERE sandbox = $1 AND status = 'queued'",
+                     "UPDATE tasks SET sandbox = $2 WHERE sandbox = $1 AND status IN ('queued', 'running', 'pre_review')",
                 )
                 .bind(orig)
                 .bind(&s.name)
@@ -499,7 +503,7 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
 
 pub async fn delete_sandbox(db: &Db, name: &str) -> Result<()> {
     let active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tasks WHERE sandbox = $1 AND status IN ('queued', 'running')",
+        "SELECT count(*) FROM tasks WHERE sandbox = $1 AND status IN ('queued', 'running', 'pre_review')",
     )
     .bind(name)
     .fetch_one(db)
@@ -627,6 +631,7 @@ mod tests {
             description: String::new(),
             setup_script: String::new(),
             instructions: String::new(),
+            review_checklist: String::new(),
             memory_mb: 2048,
             cpus: 2.0,
             models: vec!["a".into(), " b ".into(), "a".into(), "".into()],
@@ -644,6 +649,7 @@ mod tests {
             description: String::new(),
             setup_script: String::new(),
             instructions: String::new(),
+            review_checklist: String::new(),
             memory_mb: 2048,
             cpus: 2.0,
             models: vec!["a".into()],
@@ -677,6 +683,7 @@ mod tests {
             enabled: s.enabled,
             setup_script: s.setup_script.clone(),
             instructions: s.instructions.clone(),
+            review_checklist: s.review_checklist.clone(),
             memory_mb: s.memory_mb,
             cpus: s.cpus,
         };

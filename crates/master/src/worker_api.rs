@@ -12,10 +12,12 @@ use axum::{
 };
 use cluster_protocol::{
     ClaimRequest, GitTokenRequest, GitTokenResponse, Heartbeat, HeartbeatResponse, Report,
+    ReviewReport, WorkerRole,
 };
 
 use crate::catalog;
 use crate::db;
+use crate::review;
 use crate::service::AppState;
 
 /// How long a claim request is held open when the queue is empty.
@@ -26,6 +28,7 @@ pub fn router() -> Router<AppState> {
         .route("/heartbeat", post(heartbeat))
         .route("/claim", post(claim))
         .route("/report", post(report))
+        .route("/review-report", post(review_report))
         .route("/git-token", post(git_token))
 }
 
@@ -101,7 +104,13 @@ async fn claim(
             tracing::warn!(worker = %req.worker, "refused claim: {msg}");
             return Ok(Refused(msg).into());
         }
-        if let Some(task) = db::claim(&st.db, &req.worker, st.cfg.lease_sec).await? {
+        if req.role == WorkerRole::Reviewer {
+            if let Some(job) =
+                review::claim(&st.db, &req, st.cfg.lease_sec, st.cfg.worker_offline_sec).await?
+            {
+                return Ok(Json(st.review_assignment(job).await?).into_response());
+            }
+        } else if let Some(task) = db::claim(&st.db, &req.worker, st.cfg.lease_sec).await? {
             tracing::info!(task = task.id, worker = %req.worker, "assigned");
             let a = st.assignment(&task).await?;
             return Ok(Json(a).into_response());
@@ -115,6 +124,16 @@ async fn claim(
         }
         let _ = tokio::time::timeout(wait, notified).await;
     }
+}
+
+async fn review_report(
+    State(st): State<AppState>,
+    Json(r): Json<ReviewReport>,
+) -> Result<StatusCode, ApiError> {
+    let cfg = review::settings(&st.db, &st.cfg.review).await?;
+    review::finish(&st.db, &r, cfg.max_rounds).await?;
+    st.queued.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn report(State(st): State<AppState>, Json(r): Json<Report>) -> Result<StatusCode, ApiError> {
@@ -137,6 +156,17 @@ async fn git_token(
         tracing::warn!(worker = %r.worker, "refused git token: {msg}");
         return Ok(Refused(msg).into());
     }
+    if r.role == WorkerRole::Reviewer {
+        let Some(repo) = review::git_repo(&st.db, &r).await? else {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                "review is not running on this worker",
+            )
+                .into_response());
+        };
+        let token = st.gh.worker_token(&repo, true).await?;
+        return Ok(Json(GitTokenResponse { token }).into_response());
+    }
     let Some(task) = db::get_task(&st.db, r.task_id).await? else {
         return Ok((StatusCode::NOT_FOUND, "no such task").into_response());
     };
@@ -146,6 +176,6 @@ async fn git_token(
     if !owns {
         return Ok((StatusCode::FORBIDDEN, "task is not running on this worker").into_response());
     }
-    let token = st.gh.worker_token(&task.repo).await?;
+    let token = st.gh.worker_token(&task.repo, false).await?;
     Ok(Json(GitTokenResponse { token }).into_response())
 }

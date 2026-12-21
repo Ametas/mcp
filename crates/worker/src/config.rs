@@ -9,6 +9,8 @@ use serde::Deserialize;
 pub struct Config {
     /// Unique worker name, shown in the admin.
     pub name: String,
+    #[serde(default)]
+    pub role: cluster_protocol::WorkerRole,
     /// e.g. `http://ai-master:8080` (over Tailscale).
     pub master_url: String,
     /// Upper bound on agents running at once on this server. The real limit is

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use cluster_protocol::{
-    Activity, ApiFormat, Assignment, LlmEndpoint, Outcome, Report, TaskStatus, TokenStats, Usage,
+    Activity, ApiFormat, Assignment, LlmEndpoint, Outcome, Report, ReviewAssignment, TaskStatus,
+    TokenStats, Usage,
 };
 use tokio::sync::Notify;
 
@@ -14,6 +15,7 @@ use crate::config::{Config, Secrets};
 use crate::db::{self, Db, TaskRow};
 use crate::github::GitHub;
 use crate::prompt;
+use crate::review;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,6 +33,77 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub async fn review_assignment(&self, job: review::ClaimedReview) -> Result<ReviewAssignment> {
+        let task = db::get_task(&self.db, job.task_id)
+            .await?
+            .ok_or_else(|| anyhow!("review task gone"))?;
+        let sandbox = match &task.sandbox {
+            Some(name) => catalog::sandbox(&self.db, name).await?,
+            None => None,
+        };
+        let k = catalog::key(&self.db, job.key_id)
+            .await?
+            .ok_or_else(|| anyhow!("review key gone"))?;
+        let llm = LlmEndpoint {
+            key_name: k.name,
+            api_format: cluster_protocol::ApiFormat::parse(&k.api_format).unwrap_or_default(),
+            base_url: k.base_url,
+            api_key: k.api_key,
+            model: job.model.clone(),
+            effort: None,
+            context_limit: k.context_limit.map(|v| v as u32),
+            output_limit: k.output_limit.map(|v| v as u32),
+            price_input: k.price_input,
+            price_output: k.price_output,
+        };
+        let report = task.report.as_ref().map(|r| &r.0);
+        let coder_summary = report.and_then(|r| r.agent_summary.clone());
+        let files = report.map_or_else(Vec::new, |r| r.files.clone());
+        let mut prompt =
+            include_str!("../prompts/reviewer.md").replace("<base>", &task.base_branch);
+        if let Some(s) = sandbox
+            .as_ref()
+            .filter(|s| !s.review_checklist.trim().is_empty())
+        {
+            let _ = write!(prompt, "\n\n## Sandbox checklist\n{}", s.review_checklist);
+        }
+        let _ = write!(
+            prompt,
+            "\n\n## Task: {}\n{}\n\nAcceptance: {}\n\nCoder report (context only): {}\n\nChanged files: {}",
+            task.title,
+            task.spec,
+            serde_json::to_string(&task.acceptance.0)?,
+            coder_summary.as_deref().unwrap_or("—"),
+            serde_json::to_string(&files)?
+        );
+        let run = Assignment {
+            task_id: task.id,
+            attempt: job.attempt,
+            iteration: job.iteration,
+            title: task.title,
+            repo: task.repo,
+            base_branch: task.base_branch,
+            branch: task.branch,
+            branch_exists: true,
+            prompt,
+            verify_cmd: None,
+            model: Some(job.model.clone()),
+            timeout_sec: job.timeout_sec(),
+            sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
+            resources: Some(job.resources()),
+            llm: Some(llm),
+        };
+        Ok(ReviewAssignment {
+            review_id: job.id,
+            head_sha: job.head_sha,
+            spec: task.spec,
+            acceptance: task.acceptance.0,
+            coder_summary,
+            files,
+            run,
+        })
+    }
+
     pub async fn assignment(&self, task: &TaskRow) -> Result<Assignment> {
         let feedback = db::feedback(&self.db, task.id).await?;
         let sandbox = match &task.sandbox {
@@ -89,7 +162,15 @@ impl AppState {
         let diff = std::mem::take(&mut report.diff);
         let diff = (!diff.is_empty()).then_some(diff);
 
+        let settings = if report.outcome == Outcome::Pushed && task.review_enabled {
+            Some(review::settings(&self.db, &self.cfg.review).await?)
+        } else {
+            None
+        };
         let (status, reason): (TaskStatus, Option<String>) = match report.outcome {
+            Outcome::Pushed if settings.as_ref().is_some_and(|s| s.enabled) => {
+                (TaskStatus::PreReview, None)
+            }
             Outcome::Pushed => (TaskStatus::Review, None),
             // A revision that changed nothing still leaves the earlier PR to review.
             Outcome::NoChanges if task.pr_number.is_some() => (TaskStatus::Review, None),
@@ -132,6 +213,9 @@ impl AppState {
             None => "",
         };
         let msg = match (&status, &reason) {
+            (TaskStatus::PreReview, _) => {
+                format!("{}: передано на пред-ревью{verify}", report.worker)
+            }
             (TaskStatus::Review, _) => format!("{}: готово к ревью{verify}", report.worker),
             (_, Some(r)) => format!("{}: {r}", report.worker),
             _ => report.worker.clone(),
@@ -180,6 +264,8 @@ impl AppState {
             tracing::error!(task = task.id, "GitHub: {e:#}");
             db::fail(&self.db, task.id, &format!("github: {e}")).await?;
             db::add_event(&self.db, task.id, "error", &format!("GitHub: {e}")).await?;
+        } else if let Some(cfg) = settings.filter(|s| s.enabled) {
+            review::after_pr(&self.db, &task, &report, &cfg, self.cfg.worker_offline_sec).await?;
         }
         Ok(())
     }
@@ -734,6 +820,9 @@ mod tests {
             sandbox: None,
             key_id: None,
             pinned_worker: None,
+            review_enabled: false,
+            verify_retry: false,
+            review_note: None,
             activity: None,
             memory_mb: None,
             memory_peak_mb: None,
@@ -799,6 +888,9 @@ mod tests {
             sandbox: None,
             key_id: None,
             pinned_worker: None,
+            review_enabled: false,
+            verify_retry: false,
+            review_note: None,
             activity: None,
             memory_mb: None,
             memory_peak_mb: None,

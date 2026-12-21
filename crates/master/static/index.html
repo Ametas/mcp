@@ -116,6 +116,7 @@
           <span class="hint" id="sandboxes-hint"></span>
           <span class="grow"></span>
           <button class="btn-ghost sm" type="button" id="add-sb-btn">+ песочница</button>
+          <button class="btn-ghost sm" type="button" id="review-settings-btn">Настройки пред-ревью</button>
         </div>
         <div class="sec-body">
           <div id="sandboxes-box"></div>
@@ -219,6 +220,7 @@
     <label class="wide">Инструкции для агента (попадут в промпт)<textarea name="instructions" rows="4"
       placeholder="Сборка: cargo build. Тесты: cargo test --workspace. Перед отчётом прогони cargo clippy."></textarea></label>
     <label class="wide">Готовый образ вместо скрипта (необязательно)<input name="image" placeholder="ghcr.io/me/agent-rust:1"></label>
+    <label class="wide">Чек-лист ревью (необязательно)<textarea name="review_checklist" rows="4"></textarea></label>
     <label class="wide">Память агента, МБ — жёсткий лимит контейнера для задач этой песочницы; важнее `agent.memory_mb` воркера (он только для задач без песочницы)<input name="memory_mb" type="number" min="256" step="any" value="2048" required></label>
     <label>CPU агента, ядер<input name="cpus" type="number" min="0.1" step="any" value="2" required></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
@@ -226,6 +228,20 @@
     <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
     <div class="buttons"><span class="err" id="sbErr"></span>
       <button class="btn-ghost" type="button" onclick="sbDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+  </form>
+</dialog>
+
+<dialog id="reviewDialog">
+  <div class="dlg-head"><h3>Пред-ревью</h3></div>
+  <form id="reviewForm">
+    <label class="check wide"><input name="enabled" type="checkbox"> Включено</label>
+    <label class="wide">Модель<select name="model"></select></label>
+    <label>Максимум раундов<input name="max_rounds" type="number" min="0" max="20" required></label>
+    <label>Тайм-аут, мин<input name="timeout_min" type="number" min="1" max="1440" required></label>
+    <label>Память, МБ<input name="memory_mb" type="number" min="64" required></label>
+    <label>CPU, ядер<input name="cpus" type="number" min="0.01" step="any" required></label>
+    <div class="buttons"><span class="err" id="reviewErr"></span>
+      <button class="btn-ghost" type="button" id="review-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
   </form>
 </dialog>
 

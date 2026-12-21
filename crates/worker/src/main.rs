@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cluster_protocol::{
-    Assignment, ClaimRequest, Heartbeat, HeartbeatResponse, Report, RunningTask,
+    Assignment, ClaimRequest, Heartbeat, HeartbeatResponse, ReviewAssignment, RunningTask,
+    WorkerRole,
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +31,11 @@ type Running = (
     Arc<Mutex<ActivityTracker>>,
     Option<Arc<MemoryTracker>>,
 );
+
+enum Work {
+    Code(Assignment),
+    Review(ReviewAssignment),
+}
 
 struct Worker {
     cfg: Config,
@@ -100,6 +106,9 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("CLUSTER_CONFIG").ok())
         .unwrap_or_else(|| "/etc/ai-cluster/worker.toml".into());
     let cfg = Config::load(&PathBuf::from(&path))?;
+    if cfg.role == WorkerRole::Reviewer && cfg.agent.isolation != config::Isolation::Docker {
+        bail!("reviewer workers require Docker isolation");
+    }
     let secrets = Secrets::from_env()?;
     let instance = new_instance()?;
     std::fs::create_dir_all(&cfg.workspace_dir)
@@ -183,11 +192,12 @@ impl Worker {
             running.push(RunningTask {
                 task_id: id,
                 attempt,
-                activity: Some(activity),
+                activity: (self.cfg.role == WorkerRole::Coder).then_some(activity),
             });
         }
         let hb = Heartbeat {
             worker: self.cfg.name.clone(),
+            role: self.cfg.role,
             instance: self.instance.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
             slots_total: self.cfg.slots,
@@ -216,7 +226,12 @@ impl Worker {
         {
             let running = self.running.lock().unwrap();
             for id in &r.cancel {
-                if let Some((_, token, _, _)) = running.get(id) {
+                if let Some((attempt, token, _, _)) = running.get(id)
+                    && hb
+                        .running
+                        .iter()
+                        .any(|run| run.task_id == *id && run.attempt == *attempt)
+                {
                     tracing::warn!(task = id, "master says stop");
                     token.cancel();
                 }
@@ -229,12 +244,13 @@ impl Worker {
     }
 
     /// Long-poll for work. `Ok(None)`: nothing to do right now.
-    async fn claim(&self) -> Result<Option<Assignment>> {
+    async fn claim(&self) -> Result<Option<Work>> {
         let resp = self
             .post("claim")
             .timeout(Duration::from_secs(60))
             .json(&ClaimRequest {
                 worker: self.cfg.name.clone(),
+                role: self.cfg.role,
                 instance: self.instance.clone(),
             })
             .send()
@@ -245,35 +261,34 @@ impl Worker {
                 self.refusal.note(&self.cfg.name);
                 Ok(None)
             }
-            s if s.is_success() => Ok(Some(resp.json().await?)),
+            s if s.is_success() => Ok(Some(match self.cfg.role {
+                WorkerRole::Coder => Work::Code(resp.json().await?),
+                WorkerRole::Reviewer => Work::Review(resp.json().await?),
+            })),
             s => bail!("claim: HTTP {s}: {}", resp.text().await.unwrap_or_default()),
         }
     }
 
     /// Reports are the result of minutes of agent work: retry for a while.
-    async fn send_report(&self, report: &Report) {
+    async fn send_report(&self, route: &str, id: i64, report: &(impl serde::Serialize + Sync)) {
         let mut delay = Duration::from_secs(2);
         for attempt in 1..=12 {
             let res = self
-                .post("report")
+                .post(route)
                 .timeout(Duration::from_secs(60))
                 .json(report)
                 .send()
                 .await;
             match res {
                 Ok(r) if r.status().is_success() => return,
-                Ok(r) => tracing::warn!(
-                    task = report.task_id,
-                    "report attempt {attempt}: HTTP {}",
-                    r.status()
-                ),
-                Err(e) => tracing::warn!(task = report.task_id, "report attempt {attempt}: {e}"),
+                Ok(r) => tracing::warn!(job = id, "report attempt {attempt}: HTTP {}", r.status()),
+                Err(e) => tracing::warn!(job = id, "report attempt {attempt}: {e}"),
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(60));
         }
         tracing::error!(
-            task = report.task_id,
+            job = id,
             "giving up on report; the master will re-queue the task"
         );
     }
@@ -418,13 +433,17 @@ async fn claim_loop(w: Arc<Worker>) {
     }
 }
 
-async fn execute(w: &Worker, a: Assignment) {
+async fn execute(w: &Worker, work: Work) {
+    let (id, a) = match &work {
+        Work::Code(a) => (a.task_id, a),
+        Work::Review(r) => (r.review_id, &r.run),
+    };
     let cancel = CancellationToken::new();
     let activity = Arc::new(Mutex::new(ActivityTracker::new()));
     let memory = (w.cfg.agent.isolation == config::Isolation::Docker)
         .then(|| Arc::new(MemoryTracker::new()));
     w.running.lock().unwrap().insert(
-        a.task_id,
+        id,
         (a.attempt, cancel.clone(), activity.clone(), memory.clone()),
     );
     tracing::info!(task = a.task_id, attempt = a.attempt, iteration = a.iteration, title = %a.title, "task claimed");
@@ -434,7 +453,7 @@ async fn execute(w: &Worker, a: Assignment) {
         http: &w.http,
         instance: &w.instance,
         refusal: &w.refusal,
-        a: &a,
+        a,
         cancel,
         shutdown: w.shutdown.clone(),
         usage: Default::default(),
@@ -443,12 +462,24 @@ async fn execute(w: &Worker, a: Assignment) {
         memory,
         images: &w.images,
     };
-    let report = runner.run().await;
-    if let Some(report) = report {
-        tracing::info!(task = a.task_id, outcome = ?report.outcome, secs = report.duration_sec, "task done");
-        w.send_report(&report).await;
+    match &work {
+        Work::Code(_) => {
+            if let Some(report) = runner.run().await {
+                tracing::info!(task = a.task_id, outcome = ?report.outcome, secs = report.duration_sec, "task done");
+                w.send_report("report", id, &report).await;
+            }
+        }
+        Work::Review(r) => {
+            if let Some(report) = runner.run_review(r).await {
+                w.send_report("review-report", id, &report).await;
+            }
+        }
     }
-    w.running.lock().unwrap().remove(&a.task_id);
+    let mut running = w.running.lock().unwrap();
+    // A different slot may already have claimed a retry of this review.
+    if running.get(&id).is_some_and(|r| r.0 == a.attempt) {
+        running.remove(&id);
+    }
 }
 
 #[cfg(test)]

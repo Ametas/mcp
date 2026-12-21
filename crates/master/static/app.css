@@ -176,7 +176,7 @@ section.sec { scroll-margin-top: 70px; min-width: 0; }
 /* ---- status colors ---- */
 .s-queued { color: var(--idle); }
 .s-running { color: var(--info); }
-.s-review { color: var(--warn); }
+.s-review, .s-pre_review { color: var(--warn); }
 .s-merged { color: var(--ok); }
 .s-failed { color: var(--bad); }
 .s-cancelled { color: var(--idle); }
