@@ -161,7 +161,7 @@ export function labelEvery(width) {
 }
 
 function tickLabel(v, metric, currency) {
-  return metric === "tokens" ? tok(Math.round(v)) : money(v, currency).replace(/[.,]00(?=\D|$)/, "");
+  return metric === "tokens" ? tok(Math.round(v)).replace(/\.0(?=\D|$)/, "") : money(v, currency).replace(/[.,]00(?=\D|$)/, "");
 }
 
 function barPath(b, base, r) {
@@ -343,7 +343,7 @@ function viewHtml(d) {
     <section class="sec" id="usage-models-sec">
       <div class="sec-head">
         <h2>По моделям</h2>
-        <span class="hint">${esc("за " + periodLabel + " (UTC)")}</span>
+        <span class="hint">${esc((period === "total" ? "за всё время" : "за " + periodLabel) + " (UTC)")}</span>
       </div>
       <div class="table-wrap usage-models" id="usage-models">
         ${modelBlockHtml(u, cur, period)}
