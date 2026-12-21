@@ -993,7 +993,10 @@ impl Bot {
             duration_sec,
             tokens,
             cost_usd,
-            currency: self.currency.clone(),
+            // The admin can change the currency label at run time (ui_settings).
+            currency: crate::ui::currency(&self.db, &self.currency)
+                .await
+                .unwrap_or_else(|_| self.currency.clone()),
             pr_url: task.pr_url.clone(),
             pr_number: task.pr_number,
             reason,
