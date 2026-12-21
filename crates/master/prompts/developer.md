@@ -4,7 +4,7 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
 # Task #{{id}}: {{title}}
 
 {{spec}}
-{{acceptance}}{{verify}}{{environment}}{{feedback}}
+{{acceptance}}{{verify}}{{environment}}{{feedback}}{{answers}}
 # Rules
 
 - Work only inside this repository. Do not run `git push`, do not switch or create branches:
@@ -17,6 +17,7 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
   then fix it and show the test passing.
 - Do not edit CI configuration, secrets or deployment files unless the task asks for it.
 - If something in the task is ambiguous, choose the simplest reasonable interpretation and say so in the report.
+- If a question blocks you, ask instead of guessing: the answer changes what you build, and neither the task nor the repository answers it. Write `.cluster/question.md`: the question, the options you see, and which one you would pick by default. Then stop: do not write a report. Do not ask about things you can decide yourself or check in the code. {{questions_left}}
 - Do not rely on memory for external APIs, libraries or protocols you are unsure about. If the
   `websearch` or `webfetch` tools are available, check the official documentation and name the
   source in the report; otherwise follow what the task and the repository show.

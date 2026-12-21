@@ -1181,13 +1181,17 @@ pub fn status_label(status: &str) -> &str {
         "review" => "на ревью",
         "merged" => "смержено",
         "failed" => "ошибка",
+        "needs_input" => "вопрос",
         "cancelled" => "отменено",
         other => other,
     }
 }
 
 pub fn notify_status(status: &str) -> bool {
-    matches!(status, "review" | "merged" | "failed" | "cancelled")
+    matches!(
+        status,
+        "review" | "merged" | "failed" | "needs_input" | "cancelled"
+    )
 }
 
 fn cut_title(s: &str, max: usize) -> String {
@@ -1434,6 +1438,17 @@ mod tests {
             steps: None,
             phase: None,
         }
+    }
+
+    #[test]
+    fn needs_input_is_labeled_as_question_and_notifies() {
+        assert_eq!(status_label("needs_input"), "вопрос");
+        assert!(notify_status("needs_input"));
+        let tasks = vec![(1, "needs_input".to_string(), 1)];
+        let mut stored = HashMap::new();
+        stored.insert(1, ("running".to_string(), 1));
+        let plan = plan_transitions(&tasks, &stored, false);
+        assert_eq!(plan.notices, vec![1]);
     }
 
     #[test]
