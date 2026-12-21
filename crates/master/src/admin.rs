@@ -128,14 +128,39 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../static/js/workers.mjs"),
     ),
     (
+        "js/morph.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/morph.mjs"),
+    ),
+    (
+        "js/motion.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/motion.mjs"),
+    ),
+    (
+        "js/ui.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/ui.mjs"),
+    ),
+    (
         "css/base.css",
         "text/css; charset=utf-8",
         include_str!("../static/css/base.css"),
     ),
     (
+        "css/shell.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/shell.css"),
+    ),
+    (
         "css/ui.css",
         "text/css; charset=utf-8",
         include_str!("../static/css/ui.css"),
+    ),
+    (
+        "css/motion.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/motion.css"),
     ),
     (
         "css/overview.css",
