@@ -32,6 +32,15 @@ pub fn opencode_config(llm: &LlmEndpoint) -> Value {
     if let (Some(c), Some(o)) = (llm.context_limit, llm.output_limit) {
         model["limit"] = json!({ "context": c, "output": o });
     }
+    // The AI SDK providers take the effort as a model option: OpenCode forwards
+    // it as `reasoning_effort` (openai-compatible) or `reasoning.effort`
+    // (@ai-sdk/openai). The Anthropic provider has no such option, so nothing
+    // is sent for it.
+    if let Some(effort) = llm.effort.as_deref().filter(|e| !e.is_empty())
+        && !matches!(llm.api_format, ApiFormat::Anthropic)
+    {
+        model["options"] = json!({ "reasoningEffort": effort });
+    }
     let key = format!("{{env:{KEY_ENV}}}");
     let base = llm.base_url.trim_end_matches('/');
     let (npm, options) = match llm.api_format {
@@ -436,6 +445,7 @@ mod tests {
             model: "deepseek-v4.1-flash-1214".into(),
             context_limit: None,
             output_limit: None,
+            effort: None,
             price_input: 0.0,
             price_output: 0.0,
         };
@@ -468,6 +478,7 @@ mod tests {
             model: "deepseek-v4.1-flash-1214-uncensored".into(),
             context_limit: Some(128000),
             output_limit: Some(65536),
+            effort: None,
             price_input: 3.03,
             price_output: 3.03,
         };
@@ -480,6 +491,53 @@ mod tests {
         let m = &p["models"]["deepseek-v4.1-flash-1214-uncensored"];
         assert_eq!(m["limit"]["context"], 128000);
         assert_eq!(m["cost"]["cache_read"], 3.03);
+    }
+
+    #[test]
+    fn config_effort_per_api_format() {
+        let llm = |api_format, effort: Option<&str>| LlmEndpoint {
+            key_name: "k".into(),
+            api_format,
+            base_url: "https://x.example/v1".into(),
+            api_key: "secret".into(),
+            model: "m".into(),
+            context_limit: None,
+            output_limit: None,
+            effort: effort.map(str::to_string),
+            price_input: 0.0,
+            price_output: 0.0,
+        };
+        let opts = |f, e| {
+            opencode_config(&llm(f, e))["provider"]["cluster"]["models"]["m"]["options"].clone()
+        };
+        // Without an effort nothing is sent to the provider.
+        for f in [
+            ApiFormat::OpenaiChat,
+            ApiFormat::OpenaiResponses,
+            ApiFormat::Anthropic,
+        ] {
+            assert_eq!(opts(f, None), serde_json::Value::Null, "{f:?}");
+        }
+        // openai-chat -> `reasoning_effort`, openai-responses -> `reasoning.effort`
+        // (both come from the model's `reasoningEffort` option).
+        assert_eq!(
+            opts(ApiFormat::OpenaiChat, Some("high")),
+            json!({ "reasoningEffort": "high" })
+        );
+        assert_eq!(
+            opts(ApiFormat::OpenaiResponses, Some("xhigh")),
+            json!({ "reasoningEffort": "xhigh" })
+        );
+        // Not supported for anthropic keys: nothing is sent.
+        assert_eq!(
+            opts(ApiFormat::Anthropic, Some("low")),
+            serde_json::Value::Null
+        );
+        // An empty effort counts as none.
+        assert_eq!(
+            opts(ApiFormat::OpenaiChat, Some("")),
+            serde_json::Value::Null
+        );
     }
 
     #[test]

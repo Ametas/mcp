@@ -19,6 +19,9 @@ pub struct TaskRow {
     pub acceptance: Json<Vec<String>>,
     pub verify_cmd: Option<String>,
     pub model: Option<String>,
+    /// Reasoning effort of the agent's model: `low`, `medium`, `high` or
+    /// `xhigh`; `None`: the provider's default.
+    pub effort: Option<String>,
     pub timeout_sec: i32,
     pub priority: i32,
     pub status: String,
@@ -62,7 +65,7 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id, pinned_worker, activity, memory_mb, memory_peak_mb";
+    sandbox, key_id, pinned_worker, activity, memory_mb, memory_peak_mb, effort";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -107,6 +110,7 @@ pub struct NewTask {
     pub acceptance: Vec<String>,
     pub verify_cmd: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub sandbox: Option<String>,
     pub pinned_worker: Option<String>,
     pub timeout_sec: i32,
@@ -135,8 +139,8 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     let branch = format!("{}/task-{}-{}", t.branch_prefix, id, slug(&t.title));
     let row: TaskRow = sqlx::query_as(&format!(
         "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
-         timeout_sec, priority, idempotency_key, sandbox, pinned_worker) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING {TASK_COLS}"
+         timeout_sec, priority, idempotency_key, sandbox, pinned_worker, effort) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING {TASK_COLS}"
     ))
     .bind(id)
     .bind(&t.title)
@@ -152,6 +156,7 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     .bind(&t.idempotency_key)
     .bind(&t.sandbox)
     .bind(&t.pinned_worker)
+    .bind(&t.effort)
     .fetch_one(&mut *tx)
     .await?;
     add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
