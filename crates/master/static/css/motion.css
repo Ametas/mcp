@@ -8,7 +8,6 @@
 /* Base state: final, visible, no movement. */
 .is-enter { opacity: 1; transform: none; }
 .is-leave { opacity: 1; transform: none; }
-.is-leave.is-leaving { opacity: 0; transform: scale(.98); }
 .is-pop { transform: none; }
 .pulse-dot { display: inline-block; border-radius: 50%; }
 .skeleton {
@@ -23,9 +22,7 @@ html[data-motion="on"] .is-enter {
     enter-in var(--d-2, 220ms) var(--ease, cubic-bezier(.2, .8, .2, 1)) both,
     enter-bg 1.2s var(--ease, cubic-bezier(.2, .8, .2, 1)) both;
 }
-html[data-motion="on"] .is-leave { transition: opacity var(--d-1, 120ms) var(--ease, cubic-bezier(.2, .8, .2, 1)), transform var(--d-1, 120ms) var(--ease, cubic-bezier(.2, .8, .2, 1)); }
-html[data-motion="on"] .is-leave:not(.is-leaving) { transition: none; }
-html[data-motion="on"] .is-leave.is-leaving { opacity: 0; transform: scale(.98); }
+html[data-motion="on"] .is-leave { animation: leave-out var(--d-1, 120ms) var(--ease, cubic-bezier(.2, .8, .2, 1)) both; }
 html[data-motion="on"] .is-pop { animation: pop var(--d-3, 380ms) var(--ease, cubic-bezier(.2, .8, .2, 1)); }
 html[data-motion="on"] .skeleton {
   background: linear-gradient(90deg, var(--surface-2) 0%, var(--hover) 50%, var(--surface-2) 100%);
@@ -46,6 +43,10 @@ html[data-motion="on"] .key-spin { animation: spin .8s linear infinite; }
 @keyframes enter-bg {
   from { background-color: rgba(76, 141, 255, .14); }
   to { background-color: transparent; }
+}
+@keyframes leave-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: scale(.98); }
 }
 @keyframes pop {
   0% { transform: scale(1); }

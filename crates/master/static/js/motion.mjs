@@ -19,21 +19,27 @@ export function resolveMotion(mode, reduced) {
 }
 
 function motionOn() {
-  return resolveMotion(motionMode(), mq ? mq.matches : false) === "on";
+  return resolveMotion(currentMode(), mq ? mq.matches : false) === "on";
 }
 
 let mq = null;
 
 let root = null;
+let effectiveMode = null;
+
+function currentMode() {
+  return effectiveMode == null ? motionMode() : effectiveMode;
+}
 
 function applyMotion() {
   if (typeof document === "undefined") return;
   root = root || document.documentElement;
-  root.dataset.motion = resolveMotion(motionMode(), mq ? mq.matches : false);
+  root.dataset.motion = resolveMotion(currentMode(), mq ? mq.matches : false);
 }
 
 export function setMotionMode(mode) {
   const m = MODES.has(mode) ? mode : "auto";
+  effectiveMode = m;
   try {
     localStorage.setItem("ac-motion", m);
   } catch (_) {}
@@ -47,9 +53,15 @@ export function initMotion() {
     const onChange = () => applyMotion();
     if (typeof mq.addEventListener === "function") mq.addEventListener("change", onChange);
     else if (typeof mq.addListener === "function") mq.addListener(onChange);
-    const onStorage = e => { if (e.key == null || e.key === "ac-motion") applyMotion(); };
+    const onStorage = e => {
+      if (e.key == null || e.key === "ac-motion") {
+        effectiveMode = motionMode();
+        applyMotion();
+      }
+    };
     window.addEventListener("storage", onStorage);
   }
+  effectiveMode = motionMode();
   applyMotion();
 }
 
@@ -91,7 +103,7 @@ export function countTo(el, value, format) {
   const fmt = typeof format === "function" ? format : String;
   const finalText = fmt(value);
   const prev = runs.get(el);
-  const from = prev && Number.isFinite(prev.value) ? prev.value : (prev && typeof prev.shown === "function" ? prev.shown() : null);
+  const from = prev && typeof prev.shown === "function" ? prev.shown() : (prev && Number.isFinite(prev.value) ? prev.value : null);
   if (prev) cancelRun(prev);
   runs.delete(el);
 
