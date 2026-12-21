@@ -162,17 +162,19 @@ function keyCheckHtml(k) {
   return `<div class="key-check bad">${ICON.x}<span>${esc(c.message || "ошибка")}</span></div>${missingHtml}`;
 }
 
+const price = (v, cur) => esc(money(v, cur).replace(/[.,]00(?=\D|$)/, ""));
+
 function keyCardHtml(k, cur) {
   const prices = k.model_prices || {};
   const models = (k.models || []).map(m => {
     const p = has(prices, m) ? prices[m] : null;
-    const price = p ? `${esc(money(p.input, cur))} / ${esc(money(p.output, cur))}` : '<span class="muted">цены ключа</span>';
-    return `<tr data-key="model-${esc(k.id)}-${esc(m)}"><td class="mono">${esc(m)}</td><td class="num">${price}</td></tr>`;
+    const cost = p ? `${price(p.input, cur)} / ${price(p.output, cur)}` : '<span class="muted">цены ключа</span>';
+    return `<tr data-key="model-${esc(k.id)}-${esc(m)}"><td class="mono">${esc(m)}</td><td class="num">${cost}</td></tr>`;
   }).join("");
   const slots = Array.from({ length: Math.min(k.max_concurrent, 16) }, (_, i) =>
     `<i class="${i < k.busy ? "on" : ""}"></i>`).join("");
   const defPrices = k.price_input || k.price_output
-    ? `${esc(money(k.price_input, cur))} / ${esc(money(k.price_output, cur))}`
+    ? `${price(k.price_input, cur)} / ${price(k.price_output, cur)}`
     : '<span class="muted">—</span>';
   const limits = [
     k.context_limit ? `контекст ${esc(tok(k.context_limit))}` : "",
@@ -188,7 +190,7 @@ function keyCardHtml(k, cur) {
       <div class="key-actions">
         <button class="btn-ghost sm" type="button" data-key-check="${k.id}"${checking ? ' aria-busy="true"' : ""}${checking ? " disabled" : ""}>${checking ? "Проверка…" : "Проверить"}</button>
         <button class="btn-ghost sm" type="button" data-key-edit="${k.id}">Изменить</button>
-        <button class="icon-btn" type="button" data-key-menu="${k.id}" popovertarget="key-menu-${k.id}" aria-haspopup="menu" aria-label="Действия с ключом ${esc(k.name)}">⋯</button>
+        <button class="icon-btn menu-btn" type="button" data-key-menu="${k.id}" popovertarget="key-menu-${k.id}" aria-haspopup="menu" aria-label="Действия с ключом ${esc(k.name)}">⋯</button>
       </div>
     </div>
     <div class="key-meta">
@@ -203,7 +205,7 @@ function keyCardHtml(k, cur) {
     </div>
     ${keyCheckHtml(k)}
     <div class="key-models">
-      ${models ? `<div class="table-wrap"><div class="table-scroll"><table class="table key-model-table">
+      ${models ? `<div class="table-wrap"><div class="table-scroll"><table class="key-model-table">
         <thead><tr><th>Модель</th><th class="num">Вход / выход за 1M</th></tr></thead>
         <tbody>${models}</tbody></table></div></div>` : '<span class="muted">Модели не указаны</span>'}
     </div>
@@ -276,7 +278,7 @@ export function mount(root) {
     for (const m of Object.keys(state.models || {})) set.add(m);
     return [...set].sort();
   };
-  keyFormChips = chipInput($("keyModels"), { value: [], suggestions: modelSuggestions(), placeholder: "deepseek-v4.1-flash-1214", label: "Модели" });
+  keyFormChips = chipInput($("keyModels"), { value: [], suggestions: modelSuggestions, placeholder: "deepseek-v4.1-flash-1214", label: "Модели" });
   keyFormChips.onChange(() => renderModelPrices());
   $("add-key-btn").addEventListener("click", () => editKey());
   $("keyForm").price_input.addEventListener("input", renderModelPrices);

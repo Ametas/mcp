@@ -64,6 +64,21 @@ function ensureConfirmDialog() {
   return dialog;
 }
 
+/* Puts every `.menu` popover next to its button, inside the window. Called once. */
+export function initMenus() {
+  document.addEventListener("toggle", (e) => {
+    const menu = e.target;
+    if (e.newState !== "open" || !menu.matches?.(".menu[popover]")) return;
+    const button = document.querySelector(`[popovertarget="${CSS.escape(menu.id)}"]`);
+    if (!button) return;
+    const at = button.getBoundingClientRect(), gap = 6, edge = 8;
+    const w = menu.offsetWidth, h = menu.offsetHeight;
+    const below = at.bottom + gap;
+    menu.style.left = Math.max(edge, Math.min(innerWidth - w - edge, at.right - w)) + "px";
+    menu.style.top = (below + h > innerHeight - edge ? Math.max(edge, at.top - h - gap) : below) + "px";
+  }, true);
+}
+
 export function confirmDialog({ title, text, action, danger = false } = {}) {
   return new Promise(resolve => {
     const dialog = ensureConfirmDialog();

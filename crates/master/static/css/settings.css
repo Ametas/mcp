@@ -22,7 +22,8 @@
 .check-model select { width: 100%; }
 .check-model select.invalid { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .check-limits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2) var(--s-3); }
-.check-foot { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; min-height: var(--s-5); }
+.check-foot { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.check-foot:not(:has(button:not([hidden]), .err:not(:empty))) { display: none; }
 .check-foot .err { margin-right: auto; font-size: var(--t-xs); }
 .check-switch { display: inline-flex; align-items: center; }
 @media (max-width: 420px) {

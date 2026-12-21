@@ -8,10 +8,10 @@ import { mount as mountUsage, render as renderUsage } from "./usage.mjs";
 import { mount as mountWorkers, render as renderWorkers } from "./workers.mjs";
 import { mount as mountSandboxes, render as renderSandboxes } from "./sandboxes.mjs";
 import { mount as mountKeys, render as renderKeys } from "./keys.mjs";
-import { mount as mountSettings, renderGithub, renderChecks, renderCurrency } from "./settings.mjs";
+import { mount as mountSettings, render as renderSettings } from "./settings.mjs";
 import { VIEWS, parseHash, formatHash, shortcut } from "./route.mjs";
 import { initMotion, withTransition } from "./motion.mjs";
-import { openDialog } from "./ui.mjs";
+import { openDialog, initMenus } from "./ui.mjs";
 
 const SHEET_VIEWS = new Set(["workers", "sandboxes", "keys", "settings"]);
 const ACTIVE_STATUSES = ["queued", "running", "pre_review", "review", "needs_input"];
@@ -170,9 +170,7 @@ function renderView(view, d) {
   } else if (view === "keys") {
     renderPart("keys", [d.keys, cur], () => renderKeys(d));
   } else if (view === "settings") {
-    renderPart("github", [d.github], () => renderGithub(d.github));
-    renderPart("checks", [d.review, d.spec_check, d.models], () => renderChecks(d));
-    renderPart("currency", [cur], () => renderCurrency(d));
+    renderSettings(d);
   }
 }
 
@@ -358,5 +356,6 @@ mountTask();
 initHash();
 applyRoute();
 initMotion();
+initMenus();
 tick();
 setInterval(tick, 5000);

@@ -116,7 +116,7 @@ function currentCheck(kind) {
   return { saved, edits, draft, enabled, model };
 }
 
-function checkCardHtml(kind, models) {
+function checkCardHtml(kind, capacity, names) {
   const { saved, edits, draft, enabled, model } = currentCheck(kind);
   const title = checkTitle(kind);
   const editing = edits != null;
@@ -128,7 +128,7 @@ function checkCardHtml(kind, models) {
         <label class="field"><span class="label">CPU, ядер</span><input name="cpus" type="number" min="0.01" step="any" required value="${esc(draft.body.cpus ?? "")}"></label>
       </div>`
     : "";
-  const list = modelOptions([...models, ...(saved?.model ? [saved.model] : []), ...(model ? [model] : [])]);
+  const list = modelOptions([...names, ...(saved?.model ? [saved.model] : []), ...(model ? [model] : [])]);
   const options = ['<option value="">Выбери модель</option>',
     ...list.map(m => `<option value="${esc(m)}"${m === model ? " selected" : ""}>${esc(m)}</option>`)].join("");
   const noModel = enabled && !model;
@@ -137,16 +137,13 @@ function checkCardHtml(kind, models) {
     ? '<span class="badge s-merged" data-saved-state>включено</span>'
     : '<span class="badge s-cancelled" data-saved-state>выключено</span>';
   const dirtyBadge = draft.dirty && editing ? '<span class="badge s-review" data-dirty-state>не сохранено</span>' : "";
-  const noKey = model && !(models?.[model]?.keys > 0);
+  const noKey = model && !(capacity[model]?.keys > 0);
   const message = noModel
     ? `<span class="error" data-check-error>${esc(err || "Выбери модель, чтобы включить проверку")}</span>`
     : (noKey ? '<span class="hint">у модели нет ключа</span>' : "");
   const desc = kind === "review"
     ? "После работы агента вторая модель проверяет изменения и сама возвращает их на доработку."
     : "До создания задачи дешёвая модель читает ТЗ и возвращает оркестратору замечания, если оно плохое.";
-  const when = kind === "review"
-    ? "После каждого отчёта агента, перед ревью."
-    : "Перед созданием задачи.";
   return `<article class="card check-card" data-key="check-${kind}" data-check-card="${kind}">
     <div class="check-head">
       <h3>${esc(title)}</h3>
@@ -156,7 +153,6 @@ function checkCardHtml(kind, models) {
         <input class="switch" type="checkbox" role="switch" data-check-enabled="${kind}"${enabled ? " checked" : ""}></label>
     </div>
     <p class="check-desc">${esc(desc)}</p>
-    <div class="cell-sub">Когда срабатывает: ${esc(when)}</div>
     <div class="check-controls">
       <label class="field check-model"><span class="label">Модель</span>
         <select data-check-model="${kind}"${noModel ? ' aria-invalid="true" class="invalid"' : ""}>${options}</select>
@@ -175,15 +171,8 @@ function checkCardHtml(kind, models) {
 function renderChecks(d) {
   const el = $("checks-box");
   if (!el) return;
-  const models = new Set();
-  for (const k of state.keys || []) if (k.enabled) for (const m of k.models || []) models.add(m);
-  if (d.spec_check?.model) models.add(d.spec_check.model);
-  if (d.review?.model) models.add(d.review.model);
-  morph(el, `<div class="check-grid">${checkCardHtml("spec_check", d.models || {})}${checkCardHtml("review", d.models || {})}</div>`);
-  for (const kind of ["review", "spec_check"]) {
-    const select = el.querySelector(`[data-check-model="${kind}"]`);
-    if (select && select.getAttribute("aria-invalid") === "true" && document.activeElement !== select) select.focus();
-  }
+  const names = (state.keys || []).filter(k => k.enabled).flatMap(k => k.models || []);
+  morph(el, `<div class="check-grid">${checkCardHtml("spec_check", d.models || {}, names)}${checkCardHtml("review", d.models || {}, names)}</div>`);
 }
 
 function refreshChecks() {
@@ -213,6 +202,9 @@ async function saveCheck(kind) {
     $("checks-box")?.querySelector(`[data-check-model="${kind}"]`)?.focus();
     return;
   }
+  // The limits are not in a <form>, so check them here.
+  const inputs = $("checks-box")?.querySelectorAll(`[data-check-card="${kind}"] input[name]`) || [];
+  if (![...inputs].every(input => input.reportValidity())) return;
   const errEl = $("checks-box")?.querySelector(`[data-check-card="${kind}"] [data-check-save-err]`);
   const ok = kind === "review"
     ? await send("PUT", "api/review-settings", draft.body, errEl, "Настройки сохранены")

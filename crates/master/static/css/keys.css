@@ -3,7 +3,7 @@
 .key-card { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; }
 .key-card.off { opacity: .78; }
 .key-head { display: flex; align-items: flex-start; gap: var(--s-2) var(--s-3); flex-wrap: wrap; }
-.key-title { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; min-width: 0; flex: 1 1 160px; }
+.key-title { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; min-width: 0; flex: 1 1 110px; }
 .key-title h3 { margin: 0; overflow-wrap: anywhere; }
 .key-actions { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; margin-left: auto; }
 .key-meta { display: grid; gap: var(--s-1); font-size: var(--t-xs); min-width: 0; }
@@ -38,7 +38,5 @@
 #keyDialog .switch { vertical-align: middle; }
 
 @media (max-width: 700px) {
-  .key-stats { grid-template-columns: 1fr; }
-  .key-actions { margin-left: 0; width: 100%; }
-  .key-model-table thead { display: none; }
+  .key-model-table td.num, .key-model-table th.num { text-align: right; }
 }
