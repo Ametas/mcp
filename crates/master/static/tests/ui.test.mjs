@@ -35,7 +35,14 @@ function makeDom() {
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return this.attrs[k]; }
     appendChild(c) { this.children.push(c); c.parent = this; c.ownerDocument = this.ownerDocument; c.tagName && (c.topDocument = this.topDocument); return c; }
-    replaceChildren(...cs) { this.children = []; for (const c of cs) this.appendChild(c); }
+    append(...cs) { for (const c of cs) this.appendChild(c); }
+    insertBefore(c, ref) { this.appendChild(c); this.children.pop(); this.children.splice(this.children.indexOf(ref), 0, c); }
+    // As in a browser, a node taken out of the document loses the focus.
+    remove() {
+      this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      if (this.focused) { this.focused = false; this.ownerDocument.activeElement = null; }
+    }
+    replaceChildren(...cs) { for (const c of [...this.children]) c.remove(); this.append(...cs); }
     addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
     fire(t, e = {}) {
       e.preventDefault ||= () => { e.defaultPrevented = true; };
@@ -88,6 +95,10 @@ test("chipInput markup, getter includes unconfirmed text, Enter commits without 
   assert.ok(!submit);
   assert.deepEqual(ci.value, ["a", "b", "model-a"]);
   assert.equal(document.activeElement, input);
+  input.value = "next,";
+  input.fire("input");
+  assert.deepEqual(ci.value, ["a", "b", "model-a", "next"]);
+  assert.equal(document.activeElement, input, "typing a comma keeps the focus in the input");
 });
 
 test("chipInput notifies on unconfirmed edits and keeps setter silent", async () => {
