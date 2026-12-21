@@ -415,4 +415,11 @@ cd /opt/ai-cluster && sudo git pull && cd deploy/master && sudo docker compose u
 cd /opt/ai-cluster && git pull && cargo build --release -p cluster-worker && sudo install -m755 target/release/cluster-worker /usr/local/bin/ && sudo systemctl restart cluster-worker
 ```
 
+Воркер пред-ревью на сервере мастера (после обновления мастера, из того же `/opt/ai-cluster`;
+`-j2` и `nice` — чтобы сборка не отняла память и CPU у мастера):
+
+```bash
+cd /opt/ai-cluster && sudo git pull && sudo chown -R $USER /opt/ai-cluster && nice cargo build --release -j2 -p cluster-worker && sudo install -m755 target/release/cluster-worker /usr/local/bin/ && sudo systemctl restart cluster-reviewer
+```
+
 Миграции базы мастер применяет сам при старте. Задачи, которые выполнялись на перезапущенном воркере, вернутся в очередь примерно через 90 секунд.
