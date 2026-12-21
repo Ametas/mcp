@@ -30,9 +30,9 @@ use serde::Deserialize;
 use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
 use crate::service::{
-    AppState, activity_idle_sec, activity_suffix, activity_tokens, fmt_cost, fmt_tokens,
-    memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
-    task_memory_suffix,
+    AppState, activity_idle_sec, activity_suffix, activity_tokens, activity_usage_suffix, fmt_cost,
+    fmt_tokens, memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
+    task_memory_suffix, totals_split,
 };
 
 const INSTRUCTIONS: &str = "\
@@ -279,6 +279,23 @@ impl ClusterMcp {
             fmt_cost(today.cost_usd(), &self.st.cfg.currency),
             fmt_tokens(today.tokens())
         );
+        let groups = db::usage_groups_since(&self.st.db, Some(start_of_today()))
+            .await
+            .map_err(err)?;
+        if !groups.is_empty() {
+            s.push_str("Расход сегодня по ключам и моделям:\n");
+            for group in groups {
+                let _ = writeln!(
+                    s,
+                    "  {} / {} — прогонов {} · {} · {}",
+                    group.key_name.as_deref().unwrap_or("без ключа"),
+                    group.model.as_deref().unwrap_or("модель не указана"),
+                    group.totals.runs,
+                    totals_split(&group.totals),
+                    fmt_cost(group.totals.cost_usd(), &self.st.cfg.currency)
+                );
+            }
+        }
         let keys = catalog::key_views(&self.st.db).await.map_err(err)?;
         if !keys.is_empty() {
             s.push_str("Ключи моделей:\n");
@@ -603,6 +620,7 @@ impl ClusterMcp {
                 a.steps,
                 fmt_tokens(activity_tokens(a))
             );
+            s.push_str(&activity_usage_suffix(a));
             if let Some(idle) = activity_idle_sec(a, now) {
                 let _ = write!(s, " · {idle} с назад");
             }
@@ -632,9 +650,9 @@ impl ClusterMcp {
         if usage.runs > 0 {
             let _ = writeln!(
                 s,
-                "Затраты по задаче: {} · {} токенов · прогонов {}",
+                "Затраты по задаче: {} · {} · прогонов {}",
                 fmt_cost(usage.cost_usd(), &self.st.cfg.currency),
-                fmt_tokens(usage.tokens()),
+                totals_split(&usage),
                 usage.runs
             );
         }

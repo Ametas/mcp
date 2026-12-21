@@ -12,8 +12,8 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{get, post, put},
 };
-use chrono::Utc;
-use cluster_protocol::TaskStatus;
+use chrono::{DateTime, Utc};
+use cluster_protocol::{Activity, TaskStatus};
 use serde_json::{Value, json};
 
 use crate::auth;
@@ -21,6 +21,44 @@ use crate::catalog::{self, KeyInput, SandboxInput};
 use crate::db;
 use crate::github_setup;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
+
+fn usage_json(u: &db::UsageTotals) -> Value {
+    json!({
+        "cost_usd": u.cost_usd(),
+        "tokens": u.tokens(),
+        "runs": u.runs,
+        "input_tokens": u.input_tokens,
+        "cache_read_tokens": u.cache_read_tokens,
+        "cache_write_tokens": u.cache_write_tokens,
+        "output_tokens": u.output_tokens,
+        "reasoning_tokens": u.reasoning_tokens,
+        "cache_hit_percent": u.cache_hit_percent(),
+    })
+}
+
+fn usage_group_json(group: db::UsageGroup) -> Value {
+    let mut value = usage_json(&group.totals);
+    value["key_name"] = json!(group.key_name);
+    value["model"] = json!(group.model);
+    value
+}
+
+fn activity_json(a: &Activity, now: DateTime<Utc>, stall_warn_min: u64) -> Value {
+    json!({
+        "phase": a.phase,
+        "last_line": a.last_line,
+        "last_event_unix": a.last_event_unix,
+        "idle_sec": activity_idle_sec(a, now),
+        "steps": a.steps,
+        "tokens": a.tokens,
+        "usage": a.usage,
+        "last_step": a.last_step,
+        "tail": a.tail,
+        "stalled": stall_warning(a, now, stall_warn_min),
+        "memory_used_mb": a.memory_used_mb,
+        "memory_peak_mb": a.memory_peak_mb,
+    })
+}
 
 const PAGE: &str = include_str!("../static/index.html");
 const APP_CSS: &str = include_str!("../static/app.css");
@@ -118,21 +156,11 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
             let files = t.report.as_ref().map(|r| r.0.files.len());
             let duration = t.report.as_ref().map(|r| r.0.duration_sec);
             let running = t.status() == cluster_protocol::TaskStatus::Running;
-            let activity = t.activity.as_ref().filter(|_| running).map(|a| {
-                let a = &a.0;
-                json!({
-                    "phase": a.phase,
-                    "last_line": a.last_line,
-                    "last_event_unix": a.last_event_unix,
-                    "idle_sec": activity_idle_sec(a, now),
-                    "steps": a.steps,
-                    "tokens": a.tokens,
-                    "tail": a.tail,
-                    "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
-                    "memory_used_mb": a.memory_used_mb,
-                    "memory_peak_mb": a.memory_peak_mb,
-                })
-            });
+            let activity = t
+                .activity
+                .as_ref()
+                .filter(|_| running)
+                .map(|a| activity_json(&a.0, now, st.cfg.stall_warn_min));
             json!({
                 "id": t.id,
                 "title": t.title,
@@ -156,12 +184,24 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
             })
         })
         .collect();
-    let totals = |u: db::UsageTotals| json!({ "cost_usd": u.cost_usd(), "tokens": u.tokens(), "runs": u.runs });
-    let usage = json!({
-        "today": totals(db::usage_since(&st.db, Some(start_of_today())).await?),
-        "week": totals(db::usage_since(&st.db, Some(start_of_today() - chrono::Duration::days(6))).await?),
-        "total": totals(db::usage_since(&st.db, None).await?),
-    });
+    let today = start_of_today();
+    let mut usage = serde_json::Map::new();
+    for (name, since) in [
+        ("today", Some(today)),
+        ("week", Some(today - chrono::Duration::days(6))),
+        ("total", None),
+    ] {
+        let totals = db::usage_since(&st.db, since).await?;
+        let groups = db::usage_groups_since(&st.db, since)
+            .await?
+            .into_iter()
+            .map(usage_group_json)
+            .collect::<Vec<_>>();
+        let mut period = usage_json(&totals);
+        period["groups"] = json!(groups);
+        usage.insert(name.to_string(), period);
+    }
+    let usage = Value::Object(usage);
     let events: Vec<Value> = db::recent_events(&st.db, 30)
         .await?
         .into_iter()
@@ -198,21 +238,11 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
     };
     let now = Utc::now();
     let running = t.status() == TaskStatus::Running;
-    let activity = t.activity.as_ref().filter(|_| running).map(|a| {
-        let a = &a.0;
-        json!({
-            "phase": a.phase,
-            "last_line": a.last_line,
-            "last_event_unix": a.last_event_unix,
-            "idle_sec": activity_idle_sec(a, now),
-            "steps": a.steps,
-            "tokens": a.tokens,
-            "tail": a.tail,
-            "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
-            "memory_used_mb": a.memory_used_mb,
-            "memory_peak_mb": a.memory_peak_mb,
-        })
-    });
+    let activity = t
+        .activity
+        .as_ref()
+        .filter(|_| running)
+        .map(|a| activity_json(&a.0, now, st.cfg.stall_warn_min));
     let report = t.report.as_ref().map(|r| {
         let r = &r.0;
         json!({
@@ -278,7 +308,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "memory_mb": t.memory_mb,
         "memory_peak_mb": t.memory_peak_mb,
         "report": report,
-        "usage": { "cost_usd": usage.cost_usd(), "tokens": usage.tokens(), "runs": usage.runs },
+        "usage": usage_json(&usage),
         "events": events,
         "feedback": feedback,
         "now": now,
@@ -380,8 +410,40 @@ async fn delete_sandbox(State(st): State<AppState>, Path(name): Path<String>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{APP_CSS, APP_JS, PAGE, origin_matches};
+    use super::{APP_CSS, APP_JS, PAGE, activity_json, origin_matches};
     use axum::http::{HeaderMap, HeaderValue, header};
+    use chrono::Utc;
+    use cluster_protocol::{Activity, StepUsage, Usage};
+    use serde_json::json;
+
+    #[test]
+    fn activity_json_includes_live_usage_and_last_step() {
+        let activity = Activity {
+            usage: Some(Usage {
+                input_tokens: 120,
+                cache_read_tokens: 800,
+                cache_write_tokens: 80,
+                output_tokens: 40,
+                reasoning_tokens: 5,
+                ..Usage::default()
+            }),
+            last_step: Some(StepUsage {
+                input_tokens: 60,
+                cache_read_tokens: 400,
+                output_tokens: 20,
+                ..StepUsage::default()
+            }),
+            ..Activity::default()
+        };
+
+        let value = activity_json(&activity, Utc::now(), 10);
+        assert_eq!(value["usage"]["input_tokens"], json!(120));
+        assert_eq!(value["usage"]["cache_read_tokens"], json!(800));
+        assert_eq!(value["usage"]["cache_write_tokens"], json!(80));
+        assert_eq!(value["last_step"]["input_tokens"], json!(60));
+        assert_eq!(value["last_step"]["cache_read_tokens"], json!(400));
+        assert_eq!(value["last_step"]["output_tokens"], json!(20));
+    }
 
     /// The admin runs behind our own proxy and must not fetch anything external.
     #[test]

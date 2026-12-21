@@ -157,6 +157,9 @@ section.sec { scroll-margin-top: 70px; min-width: 0; }
 .card.pad { padding: 14px 16px; }
 .stat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
 .stat-grid.usage { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#usage-details h3 { margin: 16px 0 8px; font-size: 14px; }
+.usage-breakdown { margin-top: 8px; }
+.usage-total { font-weight: 650; background: var(--surface-2); }
 .stat {
   padding: 12px 14px; border-radius: var(--radius); border: 1px solid var(--line);
   background: var(--surface); position: relative; overflow: hidden;

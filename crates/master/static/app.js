@@ -23,6 +23,29 @@ const ago = iso => secs(agoSec(iso));
 const gb = mb => (mb / 1024).toFixed(mb % 1024 ? 1 : 0) + " ГБ";
 const tok = n => n == null ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k"
   : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
+// Кэш-хит = из кэша / (вход + из кэша + запись в кэш), even if cache is billed as input.
+const cacheHit = u => {
+  if (!u) return "—";
+  if (u.cache_hit_percent != null) return Math.round(u.cache_hit_percent) + "%";
+  const context = (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
+  return context ? Math.round((u.cache_read_tokens || 0) * 100 / context) + "%" : "—";
+};
+const usageSplit = u => {
+  if (!u) return "";
+  const reasoning = u.reasoning_tokens || 0;
+  return `вход ${tok(u.input_tokens)} · из кэша ${tok(u.cache_read_tokens)} (${cacheHit(u)}) · запись в кэш ${tok(u.cache_write_tokens)} · выход ${tok((u.output_tokens || 0) + reasoning)}${reasoning ? ` (reasoning ${tok(reasoning)})` : ""}`;
+};
+const liveUsage = a => {
+  if (!a || !a.usage) return "";
+  let text = usageSplit(a.usage);
+  const step = a.last_step;
+  if (step) {
+    const context = (step.input_tokens || 0) + (step.cache_read_tokens || 0) + (step.cache_write_tokens || 0);
+    const reasoning = step.reasoning_tokens || 0;
+    text += ` · последний шаг: контекст ${tok(context)} · выход ${tok((step.output_tokens || 0) + reasoning)}${reasoning ? ` (reasoning ${tok(reasoning)})` : ""}`;
+  }
+  return text;
+};
 const time = iso => new Date(iso).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 const dateTime = iso => new Date(iso).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const money = (v, cur) => {
@@ -254,9 +277,25 @@ function renderCounts(d) {
 function renderUsage(d) {
   const u = d.usage;
   if (!u) return;
-  $("usage").innerHTML = [["today", "сегодня (UTC)"], ["week", "за 7 дней"], ["total", "всего"]]
+  const periods = [["today", "сегодня (UTC)"], ["week", "за 7 дней"], ["total", "всего"]];
+  $("usage").innerHTML = periods
     .map(([k, l]) => `<div class="stat"><div class="n">${money(u[k].cost_usd, d.currency)}</div>
       <div class="l">${l}</div><div class="sub">${tok(u[k].tokens)} ток. · прогонов ${u[k].runs}</div></div>`).join("");
+  const row = (v, label, total = false) => `<tr${total ? ' class="usage-total"' : ""}>
+    <td>${esc(label)}</td><td>${esc(total ? "" : (v.model || "модель не указана"))}</td><td class="num">${esc(v.runs)}</td>
+    <td class="num">${esc(tok(v.input_tokens))}</td><td class="num">${esc(tok(v.cache_read_tokens))}</td>
+    <td class="num">${esc(tok(v.cache_write_tokens))}</td><td class="num">${esc(tok((v.output_tokens || 0) + (v.reasoning_tokens || 0)))}</td>
+    <td class="num">${esc(tok(v.reasoning_tokens))}</td><td class="num">${esc(cacheHit(v))}</td>
+    <td class="num">${esc(money(v.cost_usd, d.currency))}</td></tr>`;
+  $("usage-details").innerHTML = periods.map(([key, label]) => {
+    const period = u[key];
+    if (!period.runs) return `<h3>${esc(label)}</h3><div class="muted">прогонов не было</div>`;
+    const groups = period.groups || [];
+    const rows = groups.map(g => row(g, g.key_name || "без ключа")).join("") + row(period, "Итого", true);
+    return `<h3>${esc(label)}</h3><div class="table-wrap usage-breakdown"><div class="table-scroll"><table>
+      <thead><tr><th>Ключ</th><th>Модель</th><th>Прогоны</th><th>Вход</th><th>Из кэша</th><th>Запись в кэш</th><th>Выход</th><th>reasoning</th><th>Кэш-хит</th><th>Стоимость</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></div>`;
+  }).join("");
 }
 
 function renderSummary(d) {
@@ -479,7 +518,8 @@ function renderTasks(d) {
       const idleEl = idle != null && idle > 0
         ? `<span class="act-idle muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">${esc(secs(idle))} назад</span>` : "";
       const line = a.last_line ? `<span class="act-text">${esc(a.last_line)}</span>` : "";
-      const parts = [a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "", step, idleEl, line, stall].filter(Boolean).join("");
+      const split = liveUsage(a) ? `<span class="act-usage">${esc(liveUsage(a))}</span>` : "";
+      const parts = [a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "", step, idleEl, split, line, stall].filter(Boolean).join("");
       if (parts) act += `<div class="act">${parts}</div>`;
     }
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
@@ -613,7 +653,7 @@ function renderDrawer(t) {
     ${kv("Песочница", t.sandbox ? esc(t.sandbox) : '<span class="muted">—</span>')}
     ${kv("Модель", t.model ? esc(t.model) : '<span class="muted">—</span>')}
     ${t.effort ? kv("Effort", esc(t.effort)) : ""}
-    ${kv("Затраты", u.runs ? `${money(u.cost_usd, cur)} · ${tok(u.tokens)} ток. · прогонов ${u.runs}` : '<span class="muted">—</span>')}
+    ${kv("Затраты", u.runs ? `${esc(money(u.cost_usd, cur))} · ${esc(usageSplit(u))} · прогонов ${esc(u.runs)}` : '<span class="muted">—</span>')}
     ${t.memory_mb != null ? kv("Память", memDetail(t)) : ""}
     ${kv("Создана", `<span data-ago="${esc(t.created_at)}"></span>`)}
     ${kv("Обновлена", `<span data-ago="${esc(t.updated_at)}"></span>`)}
@@ -627,8 +667,9 @@ function renderDrawer(t) {
     const a = t.activity;
     html += `<div class="d-block">
       <div class="d-bhead"><span class="live-dot pulsing"></span>Живая активность<span class="grow"></span>
-        <span class="muted">шаг ${a.steps} · ${tok(a.tokens)} ток.</span></div>
+        <span class="muted">шаг ${esc(a.steps)} · ${esc(tok(a.tokens))} ток.</span></div>
       <div class="d-bbody d-live">
+        ${liveUsage(a) ? `<div class="md">${esc(liveUsage(a))}</div>` : ""}
         <div class="phase"><span class="badge s-running">${esc(a.phase)}</span>
           ${idleSec(a, t.now) != null ? `<span class="muted" data-idle="${esc(idleSec(a, t.now))}" data-idle-at="${Date.now()}">событие ${esc(secs(idleSec(a, t.now)))} назад</span>` : ""}
           ${a.stalled ? `<span class="warn">⚠ ${esc(a.stalled)}</span>` : ""}</div>

@@ -6,7 +6,8 @@
 //! readable log (the raw stream is mostly noise for a reviewer).
 
 use cluster_protocol::{
-    Activity, ApiFormat, LlmEndpoint, RereadFile, TokenStats, ToolCallStat, ToolTotal, Usage,
+    Activity, ApiFormat, LlmEndpoint, RereadFile, StepUsage, TokenStats, ToolCallStat, ToolTotal,
+    Usage,
 };
 use serde_json::{Value, json};
 
@@ -112,17 +113,44 @@ impl ActivityTracker {
         self.activity.phase = phase.to_string();
     }
 
-    /// Records one rendered agent line at `now` (unix seconds).
-    pub fn record(&mut self, line: &str, usage: &Usage, now: i64) {
-        let line = cut_chars(line, TAIL_LINE_CHARS);
-        self.activity.last_line = Some(line.clone());
-        self.activity.last_event_unix = Some(now);
+    /// Updates the running sum after every event and captures each `step_finish`.
+    pub fn record_event(&mut self, raw_line: &str, usage: &Usage) {
+        self.set_usage(usage);
+        let Ok(ev) = serde_json::from_str::<Value>(raw_line) else {
+            return;
+        };
+        if ev.get("type").and_then(Value::as_str) != Some("step_finish") {
+            return;
+        }
+        let Some(part) = ev.get("part") else {
+            return;
+        };
+        let n = |path: &str| part.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+        self.activity.last_step = Some(StepUsage {
+            input_tokens: n("/tokens/input"),
+            cache_read_tokens: n("/tokens/cache/read"),
+            cache_write_tokens: n("/tokens/cache/write"),
+            output_tokens: n("/tokens/output"),
+            reasoning_tokens: n("/tokens/reasoning"),
+        });
+    }
+
+    fn set_usage(&mut self, usage: &Usage) {
+        self.activity.usage = Some(usage.clone());
         self.activity.steps = usage.steps;
         self.activity.tokens = usage.input_tokens
             + usage.output_tokens
             + usage.reasoning_tokens
             + usage.cache_read_tokens
             + usage.cache_write_tokens;
+    }
+
+    /// Records one rendered agent line at `now` (unix seconds).
+    pub fn record(&mut self, line: &str, usage: &Usage, now: i64) {
+        self.set_usage(usage);
+        let line = cut_chars(line, TAIL_LINE_CHARS);
+        self.activity.last_line = Some(line.clone());
+        self.activity.last_event_unix = Some(now);
         if self.activity.tail.len() >= TAIL_LINES {
             self.activity.tail.remove(0);
         }
@@ -577,11 +605,24 @@ mod tests {
         }
         let fin = r#"{"type":"step_finish","part":{"cost":0.01,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":10,"write":2}}}}"#;
         assert!(opencode_line(fin, &mut u).is_none());
+        t.record_event(fin, &u);
         t.record(&"y".repeat(400), &u, 2000);
         let a = t.snapshot();
         assert_eq!(a.phase, "agent");
         assert_eq!(a.steps, 1);
         assert_eq!(a.tokens, 137);
+        assert_eq!(a.usage.as_ref(), Some(&u));
+        assert_eq!(
+            a.last_step,
+            Some(StepUsage {
+                input_tokens: 100,
+                cache_read_tokens: 10,
+                cache_write_tokens: 2,
+                output_tokens: 20,
+                reasoning_tokens: 5,
+            })
+        );
+        assert_eq!(a.last_step.unwrap().context_tokens(), 112);
         assert_eq!(a.last_event_unix, Some(2000));
         assert_eq!(a.tail.len(), TAIL_LINES);
         assert_eq!(a.tail.last().unwrap().chars().count(), TAIL_LINE_CHARS);

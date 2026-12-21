@@ -136,7 +136,7 @@ pub struct RunningTask {
 }
 
 /// Live progress of one running task, sent with every heartbeat.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Activity {
     /// `building image`, `cloning`, `agent`, `verify` or `pushing`.
     pub phase: String,
@@ -146,8 +146,14 @@ pub struct Activity {
     pub last_event_unix: Option<i64>,
     /// `step_finish` events so far.
     pub steps: u32,
-    /// Tokens so far, summed as in [`Usage`].
+    /// Tokens so far, summed as in [`Usage`]. Kept for old masters/workers.
     pub tokens: u64,
+    /// Running sum of all `step_finish` events, including cost and token split.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// Token split of the latest step; its input plus cache tokens are the context size.
+    #[serde(default)]
+    pub last_step: Option<StepUsage>,
     /// Last ~30 rendered lines, each cut to 300 chars.
     #[serde(default)]
     pub tail: Vec<String>,
@@ -159,6 +165,28 @@ pub struct Activity {
     /// Peak memory the task's agent container used during this run, in MB.
     #[serde(default)]
     pub memory_peak_mb: Option<u64>,
+}
+
+/// Token usage of one `step_finish` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepUsage {
+    /// Вход: input tokens not read from cache.
+    pub input_tokens: u64,
+    /// Из кэша: cached input tokens read by the provider.
+    pub cache_read_tokens: u64,
+    /// Запись в кэш: input tokens written to the provider's cache.
+    pub cache_write_tokens: u64,
+    /// Output tokens, excluding reasoning.
+    pub output_tokens: u64,
+    /// Reasoning tokens; выход is `output_tokens + reasoning_tokens`.
+    pub reasoning_tokens: u64,
+}
+
+impl StepUsage {
+    /// Context size of this step: вход + из кэша + запись в кэш.
+    pub fn context_tokens(&self) -> u64 {
+        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -426,6 +454,27 @@ impl Usage {
     pub fn is_empty(&self) -> bool {
         self.steps == 0 && self.cost_usd == 0.0
     }
+
+    /// Выход, including reasoning tokens.
+    pub fn output_with_reasoning(&self) -> u64 {
+        self.output_tokens + self.reasoning_tokens
+    }
+
+    /// Кэш-хит: cache_read / (input + cache_read + cache_write), in percent.
+    /// This remains meaningful when a provider bills cache reads as normal input.
+    pub fn cache_hit_percent(&self) -> Option<f64> {
+        cache_hit_percent(
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        )
+    }
+}
+
+/// Кэш-хит in percent, or `None` when the run had no context tokens.
+pub fn cache_hit_percent(input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
+    let context = input + cache_read + cache_write;
+    (context > 0).then(|| cache_read as f64 * 100.0 / context as f64)
 }
 
 /// A worker asks for a git token right before it clones or pushes, so a long
@@ -444,4 +493,41 @@ pub struct GitTokenRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitTokenResponse {
     pub token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_heartbeat_activity_uses_empty_live_usage_defaults() {
+        let old = r#"{
+            "worker":"w1","version":"1","slots_total":1,
+            "running":[{"task_id":7,"attempt":2,"activity":{
+                "phase":"agent","last_line":null,"last_event_unix":123,
+                "steps":3,"tokens":1200
+            }}]
+        }"#;
+        let heartbeat: Heartbeat = serde_json::from_str(old).unwrap();
+        let activity = heartbeat.running[0].activity.as_ref().unwrap();
+        assert_eq!(activity.usage, None);
+        assert_eq!(activity.last_step, None);
+        assert_eq!(activity.tokens, 1200);
+    }
+
+    #[test]
+    fn old_report_without_live_usage_fields_still_parses() {
+        let activity: Activity = serde_json::from_str(
+            r#"{"phase":"agent","last_line":null,"last_event_unix":null,"steps":0,"tokens":0}"#,
+        )
+        .unwrap();
+        assert_eq!(activity.usage, None);
+        assert_eq!(activity.last_step, None);
+    }
+
+    #[test]
+    fn cache_hit_uses_the_whole_context_as_denominator() {
+        assert_eq!(cache_hit_percent(100, 800, 100), Some(80.0));
+        assert_eq!(cache_hit_percent(0, 0, 0), None);
+    }
 }
