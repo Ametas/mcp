@@ -1,9 +1,9 @@
+import { confirmDialog } from "./ui.mjs";
 import {
   $, esc, tok, money, secs, gb, time, dateTime, cacheHit, usageSplit, liveUsage, idleSec,
   LABEL, ICON, state, toast, send, scanTimes, copyText,
 } from "./core.mjs";
 import { md } from "./md.mjs";
-import { confirmDialog } from "./ui.mjs";
 import { taskHash } from "./route.mjs";
 
 /* ---------- task drawer ---------- */
