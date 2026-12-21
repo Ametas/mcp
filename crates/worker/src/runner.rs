@@ -6,6 +6,7 @@
 //! use a `.git/config` restored from before the agent ran, so nothing the
 //! agent wrote into `.git` executes on the host.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use cluster_protocol::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::RefusalTracker;
@@ -94,6 +96,91 @@ fn resolve_limits(
         .unwrap_or(agent_memory_mb);
     let cpus = resources.and_then(|r| r.cpus).unwrap_or(agent_cpus);
     (memory_mb, cpus)
+}
+
+/// Stops an agent run that exceeds its token budget or repeats the same tool call.
+/// Pure logic, fed with every OpenCode event line.
+#[derive(Debug, Clone, Default)]
+pub struct RunGuard {
+    budget: Option<u64>,
+    /// Recent calls as (tool, input, output).
+    recent: VecDeque<(String, String, String)>,
+    stopped: Option<String>,
+}
+
+impl RunGuard {
+    const WINDOW: usize = 8;
+    const REPEATS: usize = 4;
+
+    pub fn new(budget: Option<u64>) -> Self {
+        Self {
+            budget,
+            recent: VecDeque::with_capacity(Self::WINDOW),
+            stopped: None,
+        }
+    }
+
+    /// The stop reason, once it has tripped.
+    pub fn reason(&self) -> Option<String> {
+        self.stopped.clone()
+    }
+
+    /// Feeds one parsed event. Returns the stop reason once it trips.
+    pub fn feed(&mut self, ev: &serde_json::Value, usage: &Usage) -> Option<String> {
+        if self.stopped.is_some() {
+            return self.stopped.clone();
+        }
+        if let Some((tool, input)) = agent_output::TokenStatsAccumulator::parse_tool_call(ev) {
+            // A call counts as a repeat only with the same result too: re-running a
+            // test after an edit is progress when its output changes.
+            let output = ev
+                .pointer("/part/state/output")
+                .or_else(|| ev.pointer("/part/state/error"))
+                .map(serde_json::Value::to_string)
+                .unwrap_or_default();
+            self.record_call(tool, input, output);
+        }
+        if self.stopped.is_none() {
+            self.check_budget(usage);
+        }
+        self.stopped.clone()
+    }
+
+    fn record_call(&mut self, tool: String, input: String, output: String) {
+        // `recent` holds the previous WINDOW - 1 calls: REPEATS + 1 identical within WINDOW.
+        let repeats = self
+            .recent
+            .iter()
+            .filter(|c| c.0 == tool && c.1 == input && c.2 == output)
+            .count();
+        if repeats >= Self::REPEATS {
+            let shown: String = input.chars().take(120).collect();
+            self.stopped = Some(format!(
+                "агент остановлен: одно и то же действие повторено {} раз ({tool}: {shown}) — уточни постановку",
+                Self::REPEATS + 1
+            ));
+            return;
+        }
+        self.recent.push_back((tool, input, output));
+        if self.recent.len() > Self::WINDOW - 1 {
+            self.recent.pop_front();
+        }
+    }
+
+    fn check_budget(&mut self, usage: &Usage) {
+        let Some(budget) = self.budget else { return };
+        let total = usage.input_tokens
+            + usage.cache_read_tokens
+            + usage.cache_write_tokens
+            + usage.output_tokens;
+        if total > budget {
+            self.stopped = Some(format!(
+                "агент остановлен: израсходовано {:.1}M токенов при бюджете {:.1}M — разбей задачу или уточни постановку",
+                total as f64 / 1e6,
+                budget as f64 / 1e6
+            ));
+        }
+    }
 }
 
 impl Runner<'_> {
@@ -376,6 +463,11 @@ impl Runner<'_> {
         // The scratch dir holds the agent's HOME (sessions, caches): it must never be
         // committed, whatever the agent did to .git/info/exclude.
         remove_dir(&scratch).await?;
+        if let Some(reason) = run.stopped_by_guard {
+            report.outcome = Outcome::Error;
+            report.error = Some(reason);
+            return Ok(());
+        }
         if stop == QuestionStop::Timeout {
             report.agent_summary = summary;
             report.outcome = Outcome::TimedOut;
@@ -895,6 +987,11 @@ impl Runner<'_> {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {}", argv[0]))?;
+        let guard = Arc::new(Mutex::new(RunGuard::new(self.a.token_budget.filter(
+            |_| agent_events && self.cfg.agent.output == OutputFormat::OpencodeJson,
+        ))));
+        let guard_notify = Arc::new(Notify::new());
+
         let buf = Arc::new(Mutex::new(Tail::new(LOG_TAIL_BYTES)));
         let stdout = child.stdout.take().unwrap();
         let readers = [
@@ -905,6 +1002,8 @@ impl Runner<'_> {
                     self.usage.clone(),
                     self.activity.clone(),
                     self.token_stats.clone(),
+                    guard.clone(),
+                    guard_notify.clone(),
                 ))
             } else {
                 tokio::spawn(pump(stdout, buf.clone()))
@@ -914,11 +1013,16 @@ impl Runner<'_> {
 
         let mut stopped: Option<Stop> = None;
         let mut timed_out = false;
+        let mut guard_stop: Option<String> = None;
         let status = tokio::select! {
             s = child.wait() => Some(s?),
             _ = tokio::time::sleep(timeout) => { timed_out = true; None }
             _ = self.cancel.cancelled() => { stopped = Some(Stop::Cancelled); None }
             _ = self.shutdown.cancelled() => { stopped = Some(Stop::Shutdown); None }
+            _ = guard_notify.notified() => {
+                guard_stop = guard.lock().unwrap().reason();
+                None
+            }
         };
         if status.is_none() {
             match ag.isolation {
@@ -970,6 +1074,7 @@ impl Runner<'_> {
             exit_code: status.and_then(|s| s.code()),
             timed_out,
             oom_killed,
+            stopped_by_guard: guard_stop,
             output,
         })
     }
@@ -979,6 +1084,7 @@ struct ExecResult {
     exit_code: Option<i32>,
     timed_out: bool,
     oom_killed: bool,
+    stopped_by_guard: Option<String>,
     output: String,
 }
 
@@ -1262,12 +1368,15 @@ fn unix_now() -> i64 {
 
 /// Reads the agent's JSON event stream line by line: usage goes to `usage`,
 /// a readable rendering to the log and the live activity record.
+#[allow(clippy::too_many_arguments)]
 async fn pump_events(
     r: impl AsyncRead + Unpin,
     buf: Arc<Mutex<Tail>>,
     usage: Arc<Mutex<Usage>>,
     activity: Arc<Mutex<ActivityTracker>>,
     token_stats: Arc<Mutex<agent_output::TokenStatsAccumulator>>,
+    guard: Arc<Mutex<RunGuard>>,
+    guard_notify: Arc<Notify>,
 ) {
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(r).lines();
@@ -1276,6 +1385,11 @@ async fn pump_events(
             let mut u = usage.lock().unwrap();
             let r = agent_output::opencode_line(&line, &mut u);
             token_stats.lock().unwrap().feed(&line);
+            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&line)
+                && guard.lock().unwrap().feed(&ev, &u).is_some()
+            {
+                guard_notify.notify_one();
+            }
             (r, u.clone())
         };
         activity.lock().unwrap().record_event(&line, &u);
@@ -1344,6 +1458,133 @@ async fn read_review_file(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod review_tests {
     use super::parse_review;
+
+    use super::RunGuard;
+    use cluster_protocol::Usage;
+    use serde_json::json;
+
+    fn tool_call(tool: &str, input: serde_json::Value) -> serde_json::Value {
+        json!({"type":"tool_use","part":{"tool":tool,"state":{"status":"completed","input":input}}})
+    }
+
+    fn usage_with(total: u64) -> Usage {
+        Usage {
+            input_tokens: total / 2,
+            cache_read_tokens: total / 4,
+            cache_write_tokens: total / 8,
+            output_tokens: total - total / 2 - total / 4 - total / 8,
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn guard_budget_trips_only_above_limit() {
+        let ev = json!({"type":"step_finish"});
+        let mut g = RunGuard::new(Some(1000));
+        assert_eq!(g.feed(&ev, &usage_with(990)), None);
+        let mut g = RunGuard::new(Some(1000));
+        let exact = Usage {
+            input_tokens: 400,
+            cache_read_tokens: 300,
+            cache_write_tokens: 100,
+            output_tokens: 200,
+            ..Usage::default()
+        };
+        assert_eq!(g.feed(&ev, &exact), None);
+        let over = Usage {
+            input_tokens: 401,
+            ..exact
+        };
+        let msg = g.feed(&ev, &over).unwrap();
+        assert!(msg.contains("0.0M"), "{msg}");
+        assert!(msg.contains("бюджет"), "{msg}");
+    }
+
+    #[test]
+    fn guard_budget_reason_shows_spent_and_budget() {
+        let mut g = RunGuard::new(Some(5_000_000));
+        let msg = g
+            .feed(&json!({"type":"step_finish"}), &usage_with(7_300_000))
+            .unwrap();
+        assert!(msg.contains("7.3M"), "{msg}");
+        assert!(msg.contains("5.0M"), "{msg}");
+    }
+
+    #[test]
+    fn guard_repeat_trips_on_five_identical_calls() {
+        let call = tool_call("bash", json!({"command":"echo hi"}));
+        let mut g = RunGuard::new(None);
+        for _ in 0..4 {
+            assert_eq!(g.feed(&call, &Usage::default()), None);
+        }
+        let msg = g.feed(&call, &Usage::default()).unwrap();
+        assert!(msg.contains("bash"), "{msg}");
+        assert!(msg.contains("echo hi"), "{msg}");
+        assert!(msg.contains("5 раз"), "{msg}");
+    }
+
+    #[test]
+    fn guard_repeat_ignores_interleaved_and_different_inputs() {
+        let same = tool_call("bash", json!({"command":"ls"}));
+        let mut g = RunGuard::new(None);
+        let other_read = |i: i32| tool_call("read", json!({"filePath":format!("f{i}")}));
+        // 3 identical, then 4 different calls, then a 4th identical: 4 of the
+        // previous 7, still allowed.
+        for i in 0..3 {
+            assert_eq!(g.feed(&same, &Usage::default()), None);
+            assert_eq!(g.feed(&other_read(i), &Usage::default()), None);
+        }
+        assert_eq!(g.feed(&other_read(3), &Usage::default()), None);
+        assert_eq!(g.feed(&same, &Usage::default()), None);
+        // 4 identical, then 5 different calls, then a 5th: the first falls out
+        // of the 8-call window (only 4 of the previous 7 remain), so no trip.
+        let mut g = RunGuard::new(None);
+        for i in 0..4 {
+            assert_eq!(g.feed(&same, &Usage::default()), None);
+            assert_eq!(g.feed(&other_read(i), &Usage::default()), None);
+        }
+        assert_eq!(g.feed(&other_read(4), &Usage::default()), None);
+        assert_eq!(g.feed(&same, &Usage::default()), None);
+        // Same tool, different offset: not a repeat.
+        let mut g = RunGuard::new(None);
+        for off in 0..6 {
+            let ev = tool_call("read", json!({"filePath":"a.rs","offset":off}));
+            assert_eq!(g.feed(&ev, &Usage::default()), None);
+        }
+        // A 5th identical right after 4 trips.
+        let mut g = RunGuard::new(None);
+        for _ in 0..4 {
+            assert_eq!(g.feed(&same, &Usage::default()), None);
+        }
+        let msg = g.feed(&same, &Usage::default()).unwrap();
+        assert!(msg.contains("bash"), "{msg}");
+    }
+
+    #[test]
+    fn guard_repeat_needs_the_same_output() {
+        let mut g = RunGuard::new(None);
+        for i in 0..8 {
+            let ev = json!({"type":"tool_use","part":{"tool":"bash","state":{
+                "status":"completed","input":{"command":"cargo test"},"output":format!("{i} failed")}}});
+            assert_eq!(g.feed(&ev, &Usage::default()), None);
+        }
+    }
+
+    #[test]
+    fn guard_ignores_unknown_events() {
+        let mut g = RunGuard::new(Some(10));
+        assert_eq!(
+            g.feed(&json!({"type":"step_start"}), &Usage::default()),
+            None
+        );
+        assert_eq!(
+            g.feed(
+                &json!({"type":"tool_use","part":{"tool":"bash"}}),
+                &Usage::default()
+            ),
+            None
+        );
+    }
 
     #[test]
     fn review_json_valid() {

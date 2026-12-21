@@ -120,6 +120,7 @@ impl AppState {
             sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
             resources: Some(job.resources()),
             llm: Some(llm),
+            token_budget: None,
         };
         Ok(ReviewAssignment {
             review_id: job.id,
@@ -181,6 +182,7 @@ impl AppState {
             sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
             resources,
             llm,
+            token_budget: token_budget(self.cfg.agent_token_budget_m),
         })
     }
 
@@ -719,6 +721,11 @@ pub fn memory_used_reserved(used: Option<i64>, reserved: i64) -> String {
     }
 }
 
+/// Token budget in tokens for a coder run; `None` when the limit is disabled (0).
+pub fn token_budget(millions: f64) -> Option<u64> {
+    (millions > 0.0).then_some((millions * 1e6) as u64)
+}
+
 /// Memory part of a running task's line: `· используется X / зарезервировано Y`,
 /// with the peak when it differs from the current value.
 pub fn task_memory_suffix(t: &TaskRow) -> String {
@@ -778,6 +785,13 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use cluster_protocol::Activity;
+
+    #[test]
+    fn token_budget_from_millions() {
+        assert_eq!(token_budget(10.0), Some(10_000_000));
+        assert_eq!(token_budget(0.5), Some(500_000));
+        assert_eq!(token_budget(0.0), None);
+    }
 
     #[test]
     fn assignment_resources_keep_independent_overrides_without_sandbox() {
