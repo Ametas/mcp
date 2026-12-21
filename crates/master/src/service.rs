@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use cluster_protocol::{
-    Activity, Assignment, LlmEndpoint, Outcome, Report, TaskStatus, TokenStats,
+    Activity, Assignment, LlmEndpoint, Outcome, Report, TaskStatus, TokenStats, Usage,
 };
 use tokio::sync::Notify;
 
@@ -244,18 +244,9 @@ pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
     if let Some(u) = &r.usage {
         let _ = writeln!(
             s,
-            "Прогон: {} · {} токенов (вход {}, из них из кэша {}; выход {}){}",
+            "Прогон: {} · {}{}",
             fmt_cost(u.cost_usd, currency),
-            fmt_tokens(
-                (u.input_tokens
-                    + u.cache_read_tokens
-                    + u.cache_write_tokens
-                    + u.output_tokens
-                    + u.reasoning_tokens) as i64
-            ),
-            fmt_tokens((u.input_tokens + u.cache_read_tokens + u.cache_write_tokens) as i64),
-            fmt_tokens(u.cache_read_tokens as i64),
-            fmt_tokens((u.output_tokens + u.reasoning_tokens) as i64),
+            usage_split(u),
             r.model
                 .as_deref()
                 .map(|m| format!(" · `{m}`"))
@@ -422,6 +413,79 @@ pub fn fmt_tokens(n: i64) -> String {
     }
 }
 
+/// Compact token split. Выход includes reasoning, shown separately when non-zero.
+pub fn token_split(
+    input: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+    reasoning: i64,
+) -> String {
+    let context = input + cache_read + cache_write;
+    let hit = if context > 0 {
+        format!(" ({:.0}%)", cache_read as f64 * 100.0 / context as f64)
+    } else {
+        String::new()
+    };
+    let mut s = format!(
+        "вход {} · из кэша {}{} · запись в кэш {} · выход {}",
+        fmt_tokens(input),
+        fmt_tokens(cache_read),
+        hit,
+        fmt_tokens(cache_write),
+        fmt_tokens(output + reasoning)
+    );
+    if reasoning != 0 {
+        let _ = write!(s, " (reasoning {})", fmt_tokens(reasoning));
+    }
+    s
+}
+
+pub fn usage_split(u: &Usage) -> String {
+    token_split(
+        u.input_tokens as i64,
+        u.cache_read_tokens as i64,
+        u.cache_write_tokens as i64,
+        u.output_tokens as i64,
+        u.reasoning_tokens as i64,
+    )
+}
+
+pub fn totals_split(u: &db::UsageTotals) -> String {
+    token_split(
+        u.input_tokens,
+        u.cache_read_tokens,
+        u.cache_write_tokens,
+        u.output_tokens,
+        u.reasoning_tokens,
+    )
+}
+
+/// Live split plus the context and output of the most recent step.
+pub fn activity_usage_suffix(a: &Activity) -> String {
+    let mut s = a
+        .usage
+        .as_ref()
+        .map(|u| format!(" · {}", usage_split(u)))
+        .unwrap_or_default();
+    if let Some(step) = &a.last_step {
+        let _ = write!(
+            s,
+            " · последний шаг: контекст {} · выход {}",
+            fmt_tokens(step.context_tokens() as i64),
+            fmt_tokens((step.output_tokens + step.reasoning_tokens) as i64)
+        );
+        if step.reasoning_tokens != 0 {
+            let _ = write!(
+                s,
+                " (reasoning {})",
+                fmt_tokens(step.reasoning_tokens as i64)
+            );
+        }
+    }
+    s
+}
+
 /// Tokens of a live activity record, summed as in [`Usage`].
 pub fn activity_tokens(a: &Activity) -> i64 {
     a.tokens as i64
@@ -493,6 +557,7 @@ pub fn activity_suffix(
         let _ = write!(s, " · {}", a.phase);
     }
     let _ = write!(s, " · шаг {}", a.steps);
+    s.push_str(&activity_usage_suffix(a));
     if let Some(idle) = activity_idle_sec(a, now) {
         if let Some(warn) = stall_warning(a, now, stall_warn_min) {
             let _ = write!(s, " · {warn}");
@@ -514,6 +579,41 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use cluster_protocol::Activity;
+
+    #[test]
+    fn formats_token_split_hit_rate_and_last_step() {
+        let usage = Usage {
+            cost_usd: 0.01,
+            input_tokens: 120_000,
+            output_tokens: 16_000,
+            reasoning_tokens: 2_000,
+            cache_read_tokens: 2_100_000,
+            cache_write_tokens: 100_000,
+            steps: 3,
+        };
+        assert_eq!(
+            usage_split(&usage),
+            "вход 120k · из кэша 2.1M (91%) · запись в кэш 100k · выход 18k (reasoning 2.0k)"
+        );
+        let activity = Activity {
+            usage: Some(usage),
+            last_step: Some(cluster_protocol::StepUsage {
+                input_tokens: 1_000,
+                cache_read_tokens: 60_000,
+                cache_write_tokens: 0,
+                output_tokens: 500,
+                reasoning_tokens: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            activity_usage_suffix(&activity).ends_with("последний шаг: контекст 61k · выход 500")
+        );
+        assert_eq!(
+            token_split(0, 0, 0, 0, 0),
+            "вход 0 · из кэша 0 · запись в кэш 0 · выход 0"
+        );
+    }
 
     #[test]
     fn activity_suffix_and_stall() {

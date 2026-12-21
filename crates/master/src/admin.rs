@@ -22,6 +22,27 @@ use crate::db;
 use crate::github_setup;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
 
+fn usage_json(u: &db::UsageTotals) -> Value {
+    json!({
+        "cost_usd": u.cost_usd(),
+        "tokens": u.tokens(),
+        "runs": u.runs,
+        "input_tokens": u.input_tokens,
+        "cache_read_tokens": u.cache_read_tokens,
+        "cache_write_tokens": u.cache_write_tokens,
+        "output_tokens": u.output_tokens,
+        "reasoning_tokens": u.reasoning_tokens,
+        "cache_hit_percent": u.cache_hit_percent(),
+    })
+}
+
+fn usage_group_json(group: db::UsageGroup) -> Value {
+    let mut value = usage_json(&group.totals);
+    value["key_name"] = json!(group.key_name);
+    value["model"] = json!(group.model);
+    value
+}
+
 const PAGE: &str = include_str!("../static/index.html");
 const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
@@ -127,6 +148,8 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                     "idle_sec": activity_idle_sec(a, now),
                     "steps": a.steps,
                     "tokens": a.tokens,
+                    "usage": a.usage,
+                    "last_step": a.last_step,
                     "tail": a.tail,
                     "stalled": stall_warning(a, now, st.cfg.stall_warn_min),
                     "memory_used_mb": a.memory_used_mb,
@@ -156,12 +179,24 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
             })
         })
         .collect();
-    let totals = |u: db::UsageTotals| json!({ "cost_usd": u.cost_usd(), "tokens": u.tokens(), "runs": u.runs });
-    let usage = json!({
-        "today": totals(db::usage_since(&st.db, Some(start_of_today())).await?),
-        "week": totals(db::usage_since(&st.db, Some(start_of_today() - chrono::Duration::days(6))).await?),
-        "total": totals(db::usage_since(&st.db, None).await?),
-    });
+    let today = start_of_today();
+    let mut usage = serde_json::Map::new();
+    for (name, since) in [
+        ("today", Some(today)),
+        ("week", Some(today - chrono::Duration::days(6))),
+        ("total", None),
+    ] {
+        let totals = db::usage_since(&st.db, since).await?;
+        let groups = db::usage_groups_since(&st.db, since)
+            .await?
+            .into_iter()
+            .map(usage_group_json)
+            .collect::<Vec<_>>();
+        let mut period = usage_json(&totals);
+        period["groups"] = json!(groups);
+        usage.insert(name.to_string(), period);
+    }
+    let usage = Value::Object(usage);
     let events: Vec<Value> = db::recent_events(&st.db, 30)
         .await?
         .into_iter()
@@ -277,7 +312,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "memory_mb": t.memory_mb,
         "memory_peak_mb": t.memory_peak_mb,
         "report": report,
-        "usage": { "cost_usd": usage.cost_usd(), "tokens": usage.tokens(), "runs": usage.runs },
+        "usage": usage_json(&usage),
         "events": events,
         "feedback": feedback,
         "now": now,

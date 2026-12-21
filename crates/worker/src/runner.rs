@@ -974,6 +974,7 @@ async fn pump_events(
             token_stats.lock().unwrap().feed(&line);
             (r, u.clone())
         };
+        activity.lock().unwrap().record_event(&line, &u);
         if let Some(text) = rendered {
             {
                 let mut b = buf.lock().unwrap();
