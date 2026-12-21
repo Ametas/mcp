@@ -75,6 +75,8 @@ pub struct Sandbox {
     /// Memory and CPU cap of an agent container in this sandbox.
     pub memory_mb: i32,
     pub cpus: f64,
+    /// Incremented by a rebuild request; workers rebuild when it changes.
+    pub rebuild_seq: i32,
 }
 
 impl Sandbox {
@@ -90,12 +92,13 @@ impl Sandbox {
             name: self.name.clone(),
             image: (!self.image.is_empty()).then(|| self.image.clone()),
             setup_script: self.setup_script.clone(),
+            rebuild: self.rebuild_seq.max(0) as u32,
         }
     }
 }
 
 const SANDBOX_COLS: &str = "name, image, description, models, default_model, enabled, setup_script, \
-    instructions, memory_mb, cpus, review_checklist";
+    instructions, memory_mb, cpus, review_checklist, rebuild_seq";
 
 /// A worker's report about one sandbox image.
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -549,6 +552,17 @@ pub async fn upsert_sandbox(db: &Db, original: Option<&str>, input: SandboxInput
     Ok(())
 }
 
+/// Requests a rebuild of a sandbox by bumping its rebuild sequence.
+pub async fn bump_rebuild(db: &Db, name: &str) -> Result<i32> {
+    let seq: Option<i32> = sqlx::query_scalar(
+        "UPDATE sandboxes SET rebuild_seq = rebuild_seq + 1 WHERE name = $1 RETURNING rebuild_seq",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    seq.ok_or_else(|| anyhow::anyhow!("песочница {name} не найдена"))
+}
+
 pub async fn delete_sandbox(db: &Db, name: &str) -> Result<()> {
     let active: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM tasks WHERE sandbox = $1 AND status IN ('queued', 'running', 'pre_review')",
@@ -829,6 +843,7 @@ mod tests {
             review_checklist: s.review_checklist.clone(),
             memory_mb: s.memory_mb,
             cpus: s.cpus,
+            rebuild_seq: 0,
         };
         assert_eq!(sb.resources().memory_mb, Some(3072));
         assert_eq!(sb.resources().cpus, Some(3.0));

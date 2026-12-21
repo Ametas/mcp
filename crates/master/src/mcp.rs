@@ -6,6 +6,7 @@
 //! state. Outputs are short text on purpose: the orchestrator's context is the
 //! scarce resource, so diffs and logs are only sent when asked for.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -183,6 +184,18 @@ pub struct GetTask {
     /// Include the last lines of the agent's output (useful when a run failed).
     #[serde(default)]
     pub include_log: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetSandbox {
+    /// Sandbox name, see list_sandboxes.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RebuildSandbox {
+    /// Sandbox name, see list_sandboxes.
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -562,9 +575,9 @@ impl ClusterMcp {
                         .collect();
                     let _ = writeln!(
                         s,
-                        "  ошибка сборки ({}):\n```\n{}\n```",
+                        "  ошибка сборки ({}):\n{}",
                         workers.join(", "),
-                        tail_chars(&crate::service::tail_lines(e, 40), 4000)
+                        fenced_block(&tail_chars(&crate::service::tail_lines(e, 40), 4000))
                     );
                 }
                 if let Some(tools) = mine.iter().find_map(|b| b.tools.as_deref()) {
@@ -574,27 +587,45 @@ impl ClusterMcp {
                 }
             }
             for m in &sb.models {
-                let c = cap.get(m).cloned().unwrap_or_default();
-                let mark = if *m == sb.default_model {
-                    " (по умолчанию)"
-                } else {
-                    ""
-                };
-                if c.keys == 0 {
-                    let _ = writeln!(
-                        s,
-                        "  {m}{mark}: нет включённых ключей, задачи не запустятся"
-                    );
-                } else {
-                    let _ = writeln!(
-                        s,
-                        "  {m}{mark}: занято {}/{} слотов ключей, в очереди {}",
-                        c.busy, c.slots, c.queued
-                    );
-                }
+                let _ = writeln!(s, "{}", model_capacity_line(&sb, m, &cap));
             }
         }
+        let _ = writeln!(s, "подробности и скрипт: get_sandbox");
         Ok(s)
+    }
+
+    #[tool(
+        description = "Everything about one sandbox: image or setup script, resources, models and key \
+        capacity, instructions, review checklist, and per worker the build state, duration, latest line, \
+        full build error and tool versions."
+    )]
+    async fn get_sandbox(&self, Parameters(p): Parameters<GetSandbox>) -> ToolResult {
+        let Some(sb) = catalog::sandbox(&self.st.db, p.name.trim())
+            .await
+            .map_err(err)?
+        else {
+            return Err(err(format!("песочница {} не найдена", p.name)));
+        };
+        let cap = catalog::model_capacity(&self.st.db).await.map_err(err)?;
+        let builds = catalog::builds(&self.st.db, self.st.cfg.worker_offline_sec)
+            .await
+            .map_err(err)?;
+        Ok(render_sandbox(&sb, &cap, &builds, Utc::now()))
+    }
+
+    #[tool(
+        description = "Request a rebuild of a sandbox image. Workers rebuild an enabled sandbox within \
+        ~30 seconds even if the setup script has not changed; a disabled one rebuilds once enabled."
+    )]
+    async fn rebuild_sandbox(&self, Parameters(p): Parameters<RebuildSandbox>) -> ToolResult {
+        catalog::bump_rebuild(&self.st.db, p.name.trim())
+            .await
+            .map_err(err)?;
+        Ok(
+            "пересборка запрошена: воркеры включённых песочниц начнут сборку в течение ~30 с \
+            (выключенная — после включения); смотри list_sandboxes / get_sandbox"
+                .into(),
+        )
     }
 
     #[tool(
@@ -1424,6 +1455,132 @@ fn task_line(
     s
 }
 
+fn model_capacity_line(
+    sb: &catalog::Sandbox,
+    m: &str,
+    cap: &HashMap<String, catalog::ModelCapacity>,
+) -> String {
+    let c = cap.get(m).cloned().unwrap_or_default();
+    let mark = if m == sb.default_model {
+        " (по умолчанию)"
+    } else {
+        ""
+    };
+    if c.keys == 0 {
+        format!("  {m}{mark}: нет включённых ключей, задачи не запустятся")
+    } else {
+        format!(
+            "  {m}{mark}: занято {}/{} слотов ключей, в очереди {}",
+            c.busy, c.slots, c.queued
+        )
+    }
+}
+
+fn ago_text(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs} с назад")
+    } else if secs < 3600 {
+        format!("{} мин назад", secs / 60)
+    } else if secs < 86400 {
+        format!("{} ч назад", secs / 3600)
+    } else {
+        format!("{} дн назад", secs / 86400)
+    }
+}
+
+/// Renders `get_sandbox` from plain catalog data, without touching the database.
+fn render_sandbox(
+    sb: &catalog::Sandbox,
+    cap: &HashMap<String, catalog::ModelCapacity>,
+    builds: &[catalog::BuildRow],
+    now: chrono::DateTime<Utc>,
+) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Песочница {} ({})",
+        sb.name,
+        if sb.enabled {
+            "включена"
+        } else {
+            "выключена"
+        }
+    );
+    if !sb.description.is_empty() {
+        let _ = writeln!(s, "описание: {}", sb.description);
+    }
+    let _ = writeln!(
+        s,
+        "образ: {}",
+        if sb.image.is_empty() {
+            "образ из скрипта".to_string()
+        } else {
+            sb.image.clone()
+        }
+    );
+    let _ = writeln!(s, "ресурсы агента: {} МБ, {} CPU", sb.memory_mb, sb.cpus);
+    let _ = writeln!(
+        s,
+        "модель по умолчанию: {}",
+        if sb.default_model.is_empty() {
+            "—"
+        } else {
+            &sb.default_model
+        }
+    );
+    let _ = writeln!(s, "модели:");
+    for m in &sb.models {
+        let _ = writeln!(s, "{}", model_capacity_line(sb, m, cap));
+    }
+    if !sb.instructions.trim().is_empty() {
+        let _ = writeln!(s, "инструкции:\n{}", fenced_block(&sb.instructions));
+    }
+    if !sb.review_checklist.trim().is_empty() {
+        let _ = writeln!(s, "чек-лист ревью:\n{}", fenced_block(&sb.review_checklist));
+    }
+    let _ = writeln!(s, "скрипт установки:\n{}", fenced_block(&sb.setup_script));
+
+    let mine: Vec<&catalog::BuildRow> = builds.iter().filter(|b| b.sandbox == sb.name).collect();
+    if mine.is_empty() {
+        let _ = writeln!(s, "сборки: воркеры ещё не присылали отчёт");
+    } else {
+        let _ = writeln!(s, "сборки:");
+        for b in mine {
+            let state = match b.state.as_str() {
+                "ready" => "готов",
+                "building" => "собирается",
+                _ => "ОШИБКА СБОРКИ",
+            };
+            let ago = (now - b.updated_at).num_seconds();
+            let mut line = format!("  {}: {state} · обновлено {}", b.worker, ago_text(ago));
+            if let Some(d) = b.duration_sec {
+                let _ = write!(line, " · сборка {d} с");
+            }
+            let _ = writeln!(s, "{line}");
+            if b.state == "building"
+                && let Some(last) = b.last_line.as_deref().filter(|l| !l.trim().is_empty())
+            {
+                let _ = writeln!(s, "    последняя строка: {}", line_cut(last, 500));
+            }
+            if b.state == "failed"
+                && let Some(e) = b.error.as_deref().map(str::trim).filter(|e| !e.is_empty())
+            {
+                let _ = writeln!(s, "    ошибка:\n{}", fenced_block(&tail_chars(e, 12000)));
+            }
+            if b.state == "ready"
+                && let Some(tools) = b.tools.as_deref().filter(|t| !t.trim().is_empty())
+            {
+                let _ = writeln!(s, "    инструменты:");
+                for tool_line in tools.lines() {
+                    let _ = writeln!(s, "    {}", tool_line.trim_end());
+                }
+            }
+        }
+    }
+    s
+}
+
 /// Keeps the `diff --git` sections whose path starts with `prefix`.
 /// One line cut to `max` characters, with `…` when cut.
 fn line_cut(s: &str, max: usize) -> String {
@@ -1434,6 +1591,23 @@ fn line_cut(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     out.push('…');
     out
+}
+
+/// A Markdown fenced block whose fence is longer than any backtick run in
+/// `text`, so payloads containing fences cannot close it early.
+fn fenced_block(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}\n{text}\n{fence}")
 }
 
 /// The last `max` characters of `s`, with `…` in front when cut.
@@ -1473,9 +1647,9 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        ProgressTiming, ToolResult, check_sandbox_memory_fits, filter_diff, forward_progress,
-        instructions, model_key_effort_line, task_model_key, validate_resource_request,
-        wait_with_progress_core,
+        ProgressTiming, ToolResult, check_sandbox_memory_fits, fenced_block, filter_diff,
+        forward_progress, instructions, model_key_effort_line, render_sandbox, task_model_key,
+        validate_resource_request, wait_with_progress_core,
     };
 
     fn progress_token() -> ProgressToken {
@@ -1849,5 +2023,75 @@ mod tests {
         })
         .await
         .expect("cancelling the wait aborts the forwarder");
+    }
+
+    #[test]
+    fn fenced_block_outgrows_backticks_in_payload() {
+        let text = "echo '```'\n````";
+        let block = fenced_block(text);
+        assert!(block.starts_with("`````\n"));
+        assert!(block.ends_with("\n`````"));
+        assert!(block.contains(text));
+        assert_eq!(fenced_block("plain"), "```\nplain\n```");
+    }
+
+    #[test]
+    fn get_sandbox_renders_script_and_full_error_in_fences() {
+        use crate::catalog::{BuildRow, Sandbox};
+        use chrono::Utc;
+        use std::collections::HashMap;
+
+        let sb = Sandbox {
+            name: "rust".into(),
+            image: String::new(),
+            description: "Rust stack".into(),
+            models: vec!["m".into()],
+            default_model: "m".into(),
+            enabled: true,
+            setup_script: "apt-get install -y cargo\necho done".into(),
+            instructions: "be careful".into(),
+            review_checklist: "tests pass".into(),
+            memory_mb: 3072,
+            cpus: 2.0,
+            rebuild_seq: 0,
+        };
+        let big_error = format!("HEAD-MARKER\n{}TAIL-MARKER", "x".repeat(20000));
+        let now = Utc::now();
+        let builds = vec![
+            BuildRow {
+                worker: "w1".into(),
+                sandbox: "rust".into(),
+                hash: "h".into(),
+                state: "failed".into(),
+                error: Some(big_error),
+                tools: None,
+                started_at_unix: None,
+                duration_sec: Some(7),
+                last_line: None,
+                updated_at: now - chrono::Duration::seconds(5),
+            },
+            BuildRow {
+                worker: "w2".into(),
+                sandbox: "rust".into(),
+                hash: "h".into(),
+                state: "ready".into(),
+                error: None,
+                tools: Some("git: git version 2\ncargo: cargo 1.0".into()),
+                started_at_unix: None,
+                duration_sec: Some(12),
+                last_line: None,
+                updated_at: now,
+            },
+        ];
+        let text = render_sandbox(&sb, &HashMap::new(), &builds, now);
+        assert!(text.contains("```\napt-get install -y cargo\necho done\n```"));
+        assert!(text.contains("```\nbe careful\n```"));
+        assert!(text.contains("```\n")); // fences for instructions/script
+        assert!(text.contains("ресурсы агента: 3072 МБ"));
+        assert!(text.contains("w1: ОШИБКА СБОРКИ"));
+        assert!(text.contains("TAIL-MARKER"));
+        assert!(!text.contains("HEAD-MARKER"));
+        assert!(text.contains("    git: git version 2\n    cargo: cargo 1.0"));
+        assert!(text.contains("сборка 7 с"));
     }
 }

@@ -354,6 +354,9 @@ $("sbForm").addEventListener("submit", async e => {
 async function removeSandbox(name) {
   if (confirm(`Удалить песочницу ${name}?`)) await send("DELETE", "api/sandboxes/" + encodeURIComponent(name), null, null, "Песочница удалена");
 }
+async function rebuildSandbox(name) {
+  await send("POST", "api/sandboxes/" + encodeURIComponent(name) + "/rebuild", null, null, "Пересборка запрошена");
+}
 
 $("review-settings-btn").addEventListener("click", () => {
   const r = state.review;
@@ -591,6 +594,7 @@ function renderSandboxes(d) {
       }).join("")}</div></td>
       <td>${buildCell((d.builds || []).filter(b => b.sandbox === s.name))}</td>
       <td><div class="actions"><button class="btn-ghost sm" data-sb-edit="${esc(s.name)}">Изменить</button>
+        <button class="btn-ghost sm" data-sb-rebuild="${esc(s.name)}">Пересобрать</button>
         <button class="btn-ghost sm danger" data-sb-del="${esc(s.name)}">Удалить</button></div></td>
     </tr>`).join("")}</tbody></table></div></div>`;
 }
@@ -1085,6 +1089,8 @@ document.addEventListener("click", e => {
   if (keyDel) { removeKey(Number(keyDel.dataset.keyDel), keyDel.dataset.keyName); return; }
   const sbEdit = e.target.closest("[data-sb-edit]");
   if (sbEdit) { editSandbox(sbEdit.dataset.sbEdit); return; }
+  const sbRebuild = e.target.closest("[data-sb-rebuild]");
+  if (sbRebuild) { rebuildSandbox(sbRebuild.dataset.sbRebuild); return; }
   const sbDel = e.target.closest("[data-sb-del]");
   if (sbDel) { removeSandbox(sbDel.dataset.sbDel); return; }
   const row = e.target.closest("tr[data-task], .ev .id[data-task]");
