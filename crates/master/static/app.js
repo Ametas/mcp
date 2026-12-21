@@ -452,10 +452,14 @@ function renderWorkers(d) {
       const usedTxt = used != null ? `используется ${gb(used)} / зарезервировано ${gb(reserved)}` : `зарезервировано ${gb(reserved)} (потребление не измеряется)`;
       mem = `<div class="mem" title="Общий бюджет воркера на всех агентов: RAM минус reserve_mb"><span>резерв ${gb(reserved)} / ${gb(cap)}</span><div class="meter ${cls}"><i style="width:${pct}%"></i></div></div>
         <div class="mem-sub">${usedTxt}</div>`;
-      const sbx = (d.sandboxes || []).filter(s => s.enabled).map(s => {
+      // A reviewer runs reviews only: its limit comes from the pre-review settings, not the sandboxes.
+      const sizes = w.role === "reviewer"
+        ? (d.review && d.review.memory_mb ? [{ name: "пред-ревью", memory_mb: d.review.memory_mb, unit: "на ревью" }] : [])
+        : (d.sandboxes || []).filter(s => s.enabled);
+      const sbx = sizes.map(s => {
         const per = s.memory_mb;
         const fits = per > 0 ? Math.min(Math.floor(cap / per), w.slots_total) : 0;
-        return `<span class="mem-sb" title="жёсткий лимит контейнера на задачу; влезает ${fits} из ${w.slots_total} слотов">${esc(s.name)}: ${gb(per)} на задачу${fits ? `, влезает ${fits}` : " (не помещается)"}</span>`;
+        return `<span class="mem-sb" title="жёсткий лимит контейнера на задачу; влезает ${fits} из ${w.slots_total} слотов">${esc(s.name)}: ${gb(per)} ${s.unit || "на задачу"}${fits ? `, влезает ${fits}` : " (не помещается)"}</span>`;
       }).join(" · ");
       if (sbx) mem += `<div class="mem-sbs">${sbx}</div>`;
     }
