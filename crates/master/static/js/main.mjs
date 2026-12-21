@@ -10,6 +10,7 @@ import { mount as mountSandboxes, render as renderSandboxes } from "./sandboxes.
 import { mount as mountKeys, render as renderKeys } from "./keys.mjs";
 import { mount as mountSettings, renderGithub, renderChecks, renderCurrency } from "./settings.mjs";
 import { VIEWS, parseHash, formatHash } from "./route.mjs";
+import { initMotion } from "./motion.mjs";
 
 /* ---------- mobile nav ---------- */
 function toggleSide(open) {
@@ -237,5 +238,6 @@ initShortcuts();
 mountTask();
 initHash();
 applyRoute();
+initMotion();
 tick();
 setInterval(tick, 5000);
