@@ -11,7 +11,7 @@
     color var(--d-1) var(--ease), filter var(--d-1) var(--ease), transform var(--d-1) var(--ease);
 }
 .btn { background: var(--accent); color: var(--fg-on-accent); }
-.btn:hover { background: var(--accent-strong); text-decoration: none; }
+.btn:hover { background: var(--accent-strong); color: var(--fg); text-decoration: none; }
 .btn-ghost { background: var(--surface-2); color: var(--fg); border-color: var(--line-2); }
 .btn-ghost:hover { background: var(--surface-3); border-color: var(--line-2); text-decoration: none; }
 .btn-ghost.danger { color: var(--bad); }
@@ -72,14 +72,14 @@
 }
 .badge .dot { margin: 0; width: 6px; height: 6px; }
 .badge.soft { background: var(--surface-2); }
-.badge[data-status="queued"] { background: var(--idle-soft); color: var(--idle); }
-.badge[data-status="running"] { background: var(--accent-soft); color: var(--accent); }
-.badge[data-status="pre_review"] { background: var(--warn-soft); color: var(--warn); }
-.badge[data-status="review"] { background: var(--warn-soft); color: var(--warn); }
-.badge[data-status="needs_input"] { background: var(--ask-soft); color: var(--ask); }
-.badge[data-status="merged"] { background: var(--ok-soft); color: var(--ok); }
-.badge[data-status="failed"] { background: var(--bad-soft); color: var(--bad); }
-.badge[data-status="cancelled"] { background: var(--idle-soft); color: var(--idle); }
+.badge[data-status="queued"], .badge.s-queued { background: var(--idle-soft); color: var(--idle); }
+.badge[data-status="running"], .badge.s-running { background: var(--accent-soft); color: var(--accent); }
+.badge[data-status="pre_review"], .badge.s-pre_review { background: var(--warn-soft); color: var(--warn); }
+.badge[data-status="review"], .badge.s-review { background: var(--warn-soft); color: var(--warn); }
+.badge[data-status="needs_input"], .badge.s-needs_input { background: var(--ask-soft); color: var(--ask); }
+.badge[data-status="merged"], .badge.s-merged { background: var(--ok-soft); color: var(--ok); }
+.badge[data-status="failed"], .badge.s-failed { background: var(--bad-soft); color: var(--bad); }
+.badge[data-status="cancelled"], .badge.s-cancelled { background: var(--idle-soft); color: var(--idle); }
 .badge[data-status]::before {
   content: ""; width: 6px; height: 6px; flex: none; border-radius: var(--r-full);
   background: currentColor;
@@ -155,7 +155,6 @@ input[type=number] { font-variant-numeric: tabular-nums; }
 .field input, .field select, .field textarea { width: 100%; }
 .field .hint { font-size: var(--t-xs); color: var(--muted); margin: 0; }
 .field .error { font-size: var(--t-xs); color: var(--bad); margin: 0; }
-.field .hint + .error { display: none; }
 .field:has(.error) .hint { display: none; }
 .field:has(.error) input, .field:has(.error) select, .field:has(.error) textarea { border-color: var(--bad); }
 
@@ -203,14 +202,15 @@ input[type=checkbox].switch, .switch {
   min-width: 180px; max-width: calc(100vw - var(--s-5));
   background: var(--surface); color: var(--fg);
   border: 1px solid var(--line-2); border-radius: var(--r-m); box-shadow: var(--shadow);
-  display: flex; flex-direction: column; gap: 2px;
+  display: none; flex-direction: column; gap: 2px;
   opacity: 0;
   transition: opacity var(--d-2) var(--ease), transform var(--d-2) var(--ease),
     overlay var(--d-2) allow-discrete, display var(--d-2) allow-discrete;
   transition-behavior: allow-discrete;
 }
 html[data-motion="on"] .menu { transform: scale(.96); }
-.menu:popover-open { opacity: 1; transform: none; }
+.menu:popover-open { display: flex; opacity: 1; transform: none; }
+html[data-motion="on"] .menu:popover-open { transform: none; }
 @starting-style {
   .menu:popover-open { opacity: 0; }
   html[data-motion="on"] .menu:popover-open { transform: scale(.96); }
@@ -255,12 +255,13 @@ dialog {
 }
 html[data-motion="on"] dialog { transform: scale(.96); }
 dialog[open] { display: flex; flex-direction: column; opacity: 1; transform: none; }
+html[data-motion="on"] dialog[open] { transform: none; }
 @starting-style {
   dialog[open] { opacity: 0; }
   html[data-motion="on"] dialog[open] { transform: scale(.96); }
 }
 dialog::backdrop {
-  background: var(--shadow); backdrop-filter: blur(3px);
+  background: var(--bg); backdrop-filter: blur(3px);
   opacity: 0;
   transition: opacity var(--d-2) var(--ease), overlay var(--d-2) allow-discrete, display var(--d-2) allow-discrete;
   transition-behavior: allow-discrete;
@@ -290,6 +291,7 @@ dialog .buttons .err { margin-right: auto; font-size: var(--t-xs); }
     max-height: 92dvh; border-radius: var(--r-l) var(--r-l) 0 0; border-bottom: 0;
   }
   html[data-motion="on"] dialog { transform: translateY(16px); }
+  html[data-motion="on"] dialog[open] { transform: none; }
   @starting-style {
     dialog[open] { opacity: 0; }
     html[data-motion="on"] dialog[open] { transform: translateY(16px); }
