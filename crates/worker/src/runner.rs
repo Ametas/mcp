@@ -84,7 +84,8 @@ fn resolve_limits(
 #[derive(Debug, Clone, Default)]
 pub struct RunGuard {
     budget: Option<u64>,
-    recent: VecDeque<(String, String)>,
+    /// Recent calls as (tool, input, output).
+    recent: VecDeque<(String, String, String)>,
     stopped: Option<String>,
 }
 
@@ -110,8 +111,15 @@ impl RunGuard {
         if self.stopped.is_some() {
             return self.stopped.clone();
         }
-        if let Some(tool) = agent_output::TokenStatsAccumulator::parse_tool_call(ev) {
-            self.record_call(tool);
+        if let Some((tool, input)) = agent_output::TokenStatsAccumulator::parse_tool_call(ev) {
+            // A call counts as a repeat only with the same result too: re-running a
+            // test after an edit is progress when its output changes.
+            let output = ev
+                .pointer("/part/state/output")
+                .or_else(|| ev.pointer("/part/state/error"))
+                .map(serde_json::Value::to_string)
+                .unwrap_or_default();
+            self.record_call(tool, input, output);
         }
         if self.stopped.is_none() {
             self.check_budget(usage);
@@ -119,11 +127,12 @@ impl RunGuard {
         self.stopped.clone()
     }
 
-    fn record_call(&mut self, (tool, input): (String, String)) {
+    fn record_call(&mut self, tool: String, input: String, output: String) {
+        // `recent` holds the previous WINDOW - 1 calls: REPEATS + 1 identical within WINDOW.
         let repeats = self
             .recent
             .iter()
-            .filter(|c| c.0 == tool && c.1 == input)
+            .filter(|c| c.0 == tool && c.1 == input && c.2 == output)
             .count();
         if repeats >= Self::REPEATS {
             let shown: String = input.chars().take(120).collect();
@@ -133,10 +142,10 @@ impl RunGuard {
             ));
             return;
         }
-        if self.recent.len() == Self::WINDOW {
+        self.recent.push_back((tool, input, output));
+        if self.recent.len() > Self::WINDOW - 1 {
             self.recent.pop_front();
         }
-        self.recent.push_back((tool, input));
     }
 
     fn check_budget(&mut self, usage: &Usage) {
@@ -1511,6 +1520,16 @@ mod review_tests {
         }
         let msg = g.feed(&same, &Usage::default()).unwrap();
         assert!(msg.contains("bash"), "{msg}");
+    }
+
+    #[test]
+    fn guard_repeat_needs_the_same_output() {
+        let mut g = RunGuard::new(None);
+        for i in 0..8 {
+            let ev = json!({"type":"tool_use","part":{"tool":"bash","state":{
+                "status":"completed","input":{"command":"cargo test"},"output":format!("{i} failed")}}});
+            assert_eq!(g.feed(&ev, &Usage::default()), None);
+        }
     }
 
     #[test]
