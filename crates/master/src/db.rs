@@ -120,6 +120,7 @@ pub struct QuestionRow {
     pub question: String,
     pub answer: Option<String>,
     pub answered_by: Option<String>,
+    pub reviewer_note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
 }
@@ -150,6 +151,7 @@ pub struct ReviewRow {
     pub task_id: i64,
     pub iteration: i32,
     pub head_sha: String,
+    pub kind: String,
     pub status: String,
     pub worker: Option<String>,
     pub lease_until: Option<DateTime<Utc>>,
@@ -157,6 +159,7 @@ pub struct ReviewRow {
     pub verdict: Option<String>,
     pub summary: Option<String>,
     pub findings: Json<Vec<cluster_protocol::ReviewFinding>>,
+    pub answer: Option<Json<cluster_protocol::AnswerResult>>,
     pub model: Option<String>,
     pub key_id: Option<i32>,
     #[sqlx(default)]
@@ -170,7 +173,7 @@ pub struct ReviewRow {
     pub memory_peak_mb: Option<i64>,
 }
 
-const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, status, worker, lease_until, attempt, verdict, summary, findings, model, key_id, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb";
+const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, kind, status, worker, lease_until, attempt, verdict, summary, findings, answer, model, key_id, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb";
 
 pub async fn get_reviews(db: &Db, task_id: i64) -> sqlx::Result<Vec<ReviewRow>> {
     sqlx::query_as(&format!(
@@ -777,7 +780,7 @@ pub async fn feedback(db: &Db, task_id: i64) -> sqlx::Result<Vec<FeedbackRow>> {
 
 pub async fn questions(db: &Db, task_id: i64) -> sqlx::Result<Vec<QuestionRow>> {
     sqlx::query_as(
-        "SELECT id, iteration, question, answer, answered_by, created_at, answered_at \
+        "SELECT id, iteration, question, answer, answered_by, reviewer_note, created_at, answered_at \
          FROM task_questions WHERE task_id = $1 ORDER BY id",
     )
     .bind(task_id)
@@ -788,6 +791,7 @@ pub async fn questions(db: &Db, task_id: i64) -> sqlx::Result<Vec<QuestionRow>> 
 /// Stores a finished run. Only accepted if the worker still owns this attempt.
 /// Returns false when the report is stale (task re-queued or cancelled meanwhile).
 /// A question is inserted in the same transaction as the accepted report.
+#[allow(dead_code)]
 pub async fn store_report(
     db: &Db,
     report: &cluster_protocol::Report,
@@ -797,6 +801,22 @@ pub async fn store_report(
     question: Option<&str>,
 ) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
+    let stored =
+        store_report_tx(&mut tx, report, diff, new_status, failure_reason, question).await?;
+    if stored {
+        tx.commit().await?;
+    }
+    Ok(stored)
+}
+
+pub(crate) async fn store_report_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    report: &cluster_protocol::Report,
+    diff: Option<&str>,
+    new_status: TaskStatus,
+    failure_reason: Option<&str>,
+    question: Option<&str>,
+) -> sqlx::Result<bool> {
     let terminal = !new_status.is_active();
     let res = sqlx::query(
         "UPDATE tasks SET status = $1, failure_reason = $2, report = $3, \
@@ -818,7 +838,7 @@ pub async fn store_report(
     .bind(report.memory_peak_mb.map(|v| v as i64))
     .bind(&report.worker)
     .bind(report.iteration)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     if res.rows_affected() != 1 {
         return Ok(false);
@@ -828,10 +848,9 @@ pub async fn store_report(
             .bind(report.task_id)
             .bind(report.iteration)
             .bind(question)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
-    tx.commit().await?;
     Ok(true)
 }
 
@@ -908,14 +927,34 @@ pub async fn answer_question(
     answered_by: &str,
 ) -> sqlx::Result<Option<i32>> {
     let mut tx = db.begin().await?;
+    let iteration =
+        answer_question_tx(&mut tx, task_id, answer, answered_by, "needs_input").await?;
+    if iteration.is_none() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(iteration)
+}
+
+/// Re-queues a task waiting on a question from `from_status`, recording the
+/// answer on its latest unanswered question.
+pub(crate) async fn answer_question_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: i64,
+    answer: &str,
+    answered_by: &str,
+    from_status: &str,
+) -> sqlx::Result<Option<i32>> {
     let iteration: Option<i32> = sqlx::query_scalar(
         "UPDATE tasks SET status = 'queued', iteration = iteration + 1, attempt = 0, \
              failure_reason = NULL, worker = NULL, finished_at = NULL, activity = NULL, \
              updated_at = now(), review_note = NULL \
-         WHERE id = $1 AND status = 'needs_input' RETURNING iteration",
+         WHERE id = $1 AND status = $2 RETURNING iteration",
     )
     .bind(task_id)
-    .fetch_optional(&mut *tx)
+    .bind(from_status)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(it) = iteration else {
         return Ok(None);
@@ -928,20 +967,18 @@ pub async fn answer_question(
     .bind(task_id)
     .bind(answer)
     .bind(answered_by)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     if updated.rows_affected() == 0 {
-        tx.rollback().await?;
         return Ok(None);
     }
     add_event_tx(
-        &mut tx,
+        tx,
         task_id,
         "answered",
         &format!("ответ на вопрос ({answered_by})"),
     )
     .await?;
-    tx.commit().await?;
     Ok(Some(it))
 }
 
@@ -1235,6 +1272,7 @@ mod tests {
                 error: None,
                 usage: None,
                 token_stats: None,
+                answer: None,
             },
             2,
         )

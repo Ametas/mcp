@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use cluster_protocol::{
-    Activity, ApiFormat, Assignment, LlmEndpoint, Outcome, Report, ReviewAssignment, TaskStatus,
-    TokenStats, Usage,
+    Activity, ApiFormat, Assignment, LlmEndpoint, Outcome, Report, ReviewAssignment, ReviewKind,
+    TaskStatus, TokenStats, Usage,
 };
 use tokio::sync::Notify;
 
@@ -74,36 +74,72 @@ impl AppState {
         let report = task.report.as_ref().map(|r| &r.0);
         let coder_summary = report.and_then(|r| r.agent_summary.clone());
         let files = report.map_or_else(Vec::new, |r| r.files.clone());
-        let mut prompt =
-            include_str!("../prompts/reviewer.md").replace("<base>", &task.base_branch);
-        if let Some(s) = sandbox
-            .as_ref()
-            .filter(|s| !s.review_checklist.trim().is_empty())
-        {
-            let _ = write!(prompt, "\n\n## Sandbox checklist\n{}", s.review_checklist);
-        }
-        let _ = write!(
-            prompt,
-            "\n\n## Task: {}\n{}\n\nAcceptance: {}\n\nCoder report (context only): {}\n\nChanged files: {}",
-            task.title,
-            task.spec,
-            serde_json::to_string(&task.acceptance.0)?,
-            coder_summary.as_deref().unwrap_or("—"),
-            serde_json::to_string(&files)?
-        );
-        // Earlier rounds, so a re-review checks them instead of starting over.
-        let earlier = db::feedback(&self.db, task.id).await?;
-        if !earlier.is_empty() {
-            prompt.push_str("\n\n## Earlier review rounds\n");
-            for f in &earlier {
-                let _ = write!(
-                    prompt,
-                    "\n### After iteration {}\n{}\n",
-                    f.iteration,
-                    f.feedback.trim()
-                );
+        let kind = ReviewKind::parse(&job.kind).unwrap_or_default();
+        let prompt = if kind == ReviewKind::Answer {
+            let questions = db::questions(&self.db, task.id).await?;
+            let mut p = include_str!("../prompts/answerer.md").to_string();
+            let _ = write!(
+                p,
+                "\n\n## Task: {}\n{}\n\nAcceptance: {}",
+                task.title,
+                task.spec,
+                serde_json::to_string(&task.acceptance.0)?
+            );
+            let answered: Vec<_> = questions.iter().filter(|q| q.answer.is_some()).collect();
+            if !answered.is_empty() {
+                p.push_str("\n\n## Earlier questions and answers");
+                for q in answered {
+                    let by = q.answered_by.as_deref().unwrap_or("orchestrator");
+                    let _ = write!(
+                        p,
+                        "\n\n### Question (iteration {})\n{}\n\n**Answer ({by}):** {}",
+                        q.iteration,
+                        q.question.trim(),
+                        q.answer.as_deref().unwrap_or("").trim()
+                    );
+                }
             }
-        }
+            let question = questions
+                .iter()
+                .rev()
+                .find(|q| q.answer.is_none())
+                .map(|q| q.question.trim())
+                .unwrap_or("");
+            let _ = write!(p, "\n\n## The question\n{question}");
+            p
+        } else {
+            let mut prompt =
+                include_str!("../prompts/reviewer.md").replace("<base>", &task.base_branch);
+            if let Some(s) = sandbox
+                .as_ref()
+                .filter(|s| !s.review_checklist.trim().is_empty())
+            {
+                let _ = write!(prompt, "\n\n## Sandbox checklist\n{}", s.review_checklist);
+            }
+            let _ = write!(
+                prompt,
+                "\n\n## Task: {}\n{}\n\nAcceptance: {}\n\nCoder report (context only): {}\n\nChanged files: {}",
+                task.title,
+                task.spec,
+                serde_json::to_string(&task.acceptance.0)?,
+                coder_summary.as_deref().unwrap_or("—"),
+                serde_json::to_string(&files)?
+            );
+            // Earlier rounds, so a re-review checks them instead of starting over.
+            let earlier = db::feedback(&self.db, task.id).await?;
+            if !earlier.is_empty() {
+                prompt.push_str("\n\n## Earlier review rounds\n");
+                for f in &earlier {
+                    let _ = write!(
+                        prompt,
+                        "\n### After iteration {}\n{}\n",
+                        f.iteration,
+                        f.feedback.trim()
+                    );
+                }
+            }
+            prompt
+        };
         let run = Assignment {
             task_id: task.id,
             attempt: job.attempt,
@@ -130,6 +166,7 @@ impl AppState {
             coder_summary,
             files,
             run,
+            kind,
         })
     }
 
@@ -204,12 +241,14 @@ impl AppState {
         let diff = std::mem::take(&mut report.diff);
         let diff = (!diff.is_empty()).then_some(diff);
 
-        let settings = if report.outcome == Outcome::Pushed && task.review_enabled {
+        let settings = if matches!(report.outcome, Outcome::Pushed | Outcome::Question)
+            && task.review_enabled
+        {
             Some(review::settings(&self.db, &self.cfg.review).await?)
         } else {
             None
         };
-        let (status, reason): (TaskStatus, Option<String>) = match report.outcome {
+        let (mut status, reason): (TaskStatus, Option<String>) = match report.outcome {
             Outcome::Pushed if settings.as_ref().is_some_and(|s| s.enabled) => {
                 (TaskStatus::PreReview, None)
             }
@@ -233,11 +272,25 @@ impl AppState {
                 )),
             ),
         };
-        let question = (status == TaskStatus::NeedsInput)
+        let question = (report.outcome == Outcome::Question)
             .then_some(report.question.as_deref())
             .flatten();
-        let stored = db::store_report(
-            &self.db,
+        let mut tx = self.db.begin().await?;
+        let answer_cfg = if report.outcome == Outcome::Question && task.review_enabled {
+            let cfg = settings.as_ref().filter(|s| s.enabled && s.model.is_some());
+            if let Some(cfg) = cfg
+                && review::reviewer_online_tx(&mut tx, self.cfg.worker_offline_sec).await?
+            {
+                status = TaskStatus::PreReview;
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let stored = db::store_report_tx(
+            &mut tx,
             &report,
             diff.as_deref(),
             status,
@@ -246,6 +299,7 @@ impl AppState {
         )
         .await?;
         if !stored {
+            tx.rollback().await?;
             tracing::warn!(
                 task = report.task_id,
                 attempt = report.attempt,
@@ -253,6 +307,10 @@ impl AppState {
             );
             return Ok(());
         }
+        if let Some(cfg) = &answer_cfg {
+            review::queue_answer_tx(&mut tx, &task, &report, cfg).await?;
+        }
+        tx.commit().await?;
 
         let verify = match &report.verify {
             Some(v) if v.passed => " · проверка ✓",
@@ -260,6 +318,9 @@ impl AppState {
             None => "",
         };
         let msg = match (&status, &reason) {
+            (TaskStatus::PreReview, _) if report.outcome == Outcome::Question => {
+                format!("{}: вопрос агента, отвечает ревьюер", report.worker)
+            }
             (TaskStatus::PreReview, _) => {
                 format!("{}: передано на пред-ревью{verify}", report.worker)
             }

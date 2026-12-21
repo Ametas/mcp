@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use cluster_protocol::{
-    Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report, ReviewAssignment,
-    ReviewReport, ReviewResult, Usage, VerifyResult, WorkerRole,
+    AnswerResult, Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report,
+    ReviewAssignment, ReviewKind, ReviewReport, ReviewResult, Usage, VerifyResult, WorkerRole,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -49,6 +49,32 @@ fn question_stop(timed_out: bool, question: Option<&str>) -> QuestionStop {
     } else {
         QuestionStop::Continue
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CheckoutRef<'a> {
+    Detach(&'a str),
+    Base(&'a str),
+}
+
+fn checkout_ref<'a>(
+    kind: ReviewKind,
+    head_sha: &'a str,
+    base_branch: &'a str,
+) -> Result<CheckoutRef<'a>> {
+    if kind == ReviewKind::Answer && head_sha.is_empty() {
+        return Ok(CheckoutRef::Base(base_branch));
+    }
+    anyhow::ensure!(
+        matches!(head_sha.len(), 40 | 64) && head_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid review commit"
+    );
+    Ok(CheckoutRef::Detach(head_sha))
+}
+
+enum ReviewOutput {
+    Review(ReviewResult),
+    Answer(AnswerResult),
 }
 
 /// Why a run stopped early.
@@ -657,8 +683,18 @@ impl Runner<'_> {
                             .await
                             .is_ok_and(|m| m.is_dir())
                         {
-                            let text = read_review_file(&scratch.join("review.json")).await;
-                            parse_review(text.as_deref())
+                            match review.kind {
+                                ReviewKind::Answer => {
+                                    let text = read_review_file(&scratch.join("answer.json")).await;
+                                    parse_answer(text.as_deref()).map(ReviewOutput::Answer)
+                                }
+                                ReviewKind::Review => {
+                                    let text = read_review_file(&scratch.join("review.json")).await;
+                                    parse_review(text.as_deref()).map(ReviewOutput::Review)
+                                }
+                            }
+                        } else if review.kind == ReviewKind::Answer {
+                            Err(anyhow!("missing answer.json"))
                         } else {
                             Err(anyhow!("missing review.json"))
                         }
@@ -695,17 +731,22 @@ impl Runner<'_> {
                 *s = s.replace(&llm.api_key, "[redacted]");
             }
         };
-        let (result, error) = match result {
-            Ok(mut v) => {
+        let (result, answer, error) = match result {
+            Ok(ReviewOutput::Review(mut v)) => {
                 redact(&mut v.summary);
                 for f in &mut v.findings {
                     redact(&mut f.file);
                     redact(&mut f.issue);
                     redact(&mut f.fix);
                 }
-                (Some(v), None)
+                (Some(v), None, None)
             }
-            Err(e) => (None, Some(e.to_string())),
+            Ok(ReviewOutput::Answer(mut a)) => {
+                redact(&mut a.answer);
+                redact(&mut a.reason);
+                (None, Some(a), None)
+            }
+            Err(e) => (None, None, Some(e.to_string())),
         };
         let mut token_stats = self.token_stats.lock().unwrap().clone().finish();
         if let Some(stats) = &mut token_stats {
@@ -729,6 +770,7 @@ impl Runner<'_> {
             error,
             usage: (!usage.is_empty()).then_some(usage),
             token_stats,
+            answer,
         })
     }
 
@@ -741,11 +783,7 @@ impl Runner<'_> {
             self.cfg.agent.isolation == Isolation::Docker,
             "reviewers require Docker isolation"
         );
-        anyhow::ensure!(
-            matches!(review.head_sha.len(), 40 | 64)
-                && review.head_sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid review commit"
-        );
+        let checkout = checkout_ref(review.kind, &review.head_sha, &review.run.base_branch)?;
         let image = match &self.a.sandbox {
             Some(s) => self.images.ensure(s).await?.tag,
             None => self.cfg.agent.image.clone(),
@@ -782,8 +820,18 @@ impl Runner<'_> {
             }
         };
         let repo = ws.join("repo");
-        git.run(&repo, &["checkout", "--detach", &review.head_sha])
-            .await?;
+        match checkout {
+            CheckoutRef::Detach(sha) => {
+                git.run(&repo, &["checkout", "--detach", sha]).await?;
+            }
+            CheckoutRef::Base(branch) => {
+                git.run(
+                    &repo,
+                    &["checkout", "--detach", &format!("origin/{branch}")],
+                )
+                .await?;
+            }
+        }
         git.run(
             &repo,
             &["remote", "set-url", "origin", "no-remote://review"],
@@ -1449,6 +1497,17 @@ fn parse_review(text: Option<&str>) -> Result<ReviewResult> {
     })
 }
 
+fn parse_answer(text: Option<&str>) -> Result<AnswerResult> {
+    let text = text.context("missing answer.json")?;
+    serde_json::from_str(text).map_err(|e| {
+        anyhow!(
+            "invalid answer.json at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })
+}
+
 async fn read_review_file(path: &Path) -> Option<String> {
     const LIMIT: u64 = 64 * 1024;
     let meta = tokio::fs::symlink_metadata(path).await.ok()?;
@@ -1471,10 +1530,10 @@ async fn read_review_file(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod review_tests {
-    use super::parse_review;
+    use super::{CheckoutRef, checkout_ref, parse_answer, parse_review};
 
     use super::RunGuard;
-    use cluster_protocol::Usage;
+    use cluster_protocol::{ReviewKind, Usage};
     use serde_json::json;
 
     fn tool_call(tool: &str, input: serde_json::Value) -> serde_json::Value {
@@ -1614,6 +1673,49 @@ mod review_tests {
         assert!(parse_review(Some("not json")).is_err());
         assert!(parse_review(Some(r#"{"verdict":"approve"}"#)).is_err());
         assert!(parse_review(None).is_err());
+    }
+
+    #[test]
+    fn answer_json_parses_answered_and_not_answered() {
+        let yes = parse_answer(Some(
+            r#"{"answered":true,"answer":"Use A","reason":"spec says A"}"#,
+        ))
+        .unwrap();
+        assert!(yes.answered);
+        assert_eq!(yes.answer, "Use A");
+        assert_eq!(yes.reason, "spec says A");
+        let no = parse_answer(Some(
+            r#"{"answered":false,"answer":"","reason":"needs the user"}"#,
+        ))
+        .unwrap();
+        assert!(!no.answered);
+        assert_eq!(no.reason, "needs the user");
+    }
+
+    #[test]
+    fn answer_json_rejects_missing_fields_and_invalid_input() {
+        assert!(parse_answer(None).is_err());
+        assert!(parse_answer(Some("not json")).is_err());
+        assert!(parse_answer(Some(r#"{"answered":true,"answer":"A"}"#)).is_err());
+    }
+
+    #[test]
+    fn checkout_ref_uses_base_branch_for_empty_answer_sha() {
+        assert_eq!(
+            checkout_ref(ReviewKind::Answer, "", "main").unwrap(),
+            CheckoutRef::Base("main")
+        );
+        let sha = "a".repeat(40);
+        assert_eq!(
+            checkout_ref(ReviewKind::Answer, &sha, "main").unwrap(),
+            CheckoutRef::Detach(&sha)
+        );
+        assert_eq!(
+            checkout_ref(ReviewKind::Review, &sha, "main").unwrap(),
+            CheckoutRef::Detach(&sha)
+        );
+        assert!(checkout_ref(ReviewKind::Review, "", "main").is_err());
+        assert!(checkout_ref(ReviewKind::Answer, "abc", "main").is_err());
     }
 }
 
