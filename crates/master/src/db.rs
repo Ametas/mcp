@@ -1326,7 +1326,7 @@ mod tests {
 }
 
 /// Summed cost and tokens.
-#[derive(Debug, Clone, Default, FromRow, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, FromRow, Serialize)]
 pub struct UsageTotals {
     pub cost_micro_usd: i64,
     pub input_tokens: i64,
@@ -1463,9 +1463,180 @@ pub async fn usage_groups_since(
     .await
 }
 
+/// A day of the usage chart, serialised as section 12 of the design:
+/// `{ day, cost_usd, tokens, runs }`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct UsageDayOut {
+    pub day: String,
+    pub cost_usd: f64,
+    pub tokens: i64,
+    pub runs: i64,
+}
+
+/// 14 ascending UTC days ending at `today`; days missing from `rows` are zero.
+pub fn fill_days(
+    rows: &[(chrono::NaiveDate, UsageTotals)],
+    today: chrono::NaiveDate,
+) -> Vec<UsageDayOut> {
+    let first = today - chrono::Duration::days(13);
+    (0..14)
+        .map(|i| {
+            let day = first + chrono::Duration::days(i);
+            let totals = rows
+                .iter()
+                .find(|(d, _)| *d == day)
+                .map(|(_, t)| t)
+                .cloned()
+                .unwrap_or_default();
+            UsageDayOut {
+                day: day.format("%Y-%m-%d").to_string(),
+                cost_usd: totals.cost_usd(),
+                tokens: totals.tokens(),
+                runs: totals.runs,
+            }
+        })
+        .collect()
+}
+
+/// One UTC day of usage.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct UsageDay {
+    pub day: chrono::NaiveDate,
+    #[sqlx(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// Totals per UTC day since a moment (`None`: all time), ascending by day.
+/// Days without runs are absent.
+pub async fn usage_by_day(db: &Db, since: Option<DateTime<Utc>>) -> sqlx::Result<Vec<UsageDay>> {
+    sqlx::query_as(&format!(
+        "SELECT (at AT TIME ZONE 'UTC')::date AS day, {USAGE_SUMS} \
+         FROM usage WHERE $1::timestamptz IS NULL OR at >= $1 \
+         GROUP BY 1 ORDER BY 1"
+    ))
+    .bind(since)
+    .fetch_all(db)
+    .await
+}
+
 #[cfg(test)]
 mod usage_tests {
-    use super::UsageTotals;
+    use super::{UsageTotals, fill_days};
+    use chrono::NaiveDate;
+
+    fn day(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    fn row(text: &str, cost: f64, runs: i64) -> (NaiveDate, UsageTotals) {
+        (
+            day(text),
+            UsageTotals {
+                cost_micro_usd: (cost * 1e6).round() as i64,
+                runs,
+                ..UsageTotals::default()
+            },
+        )
+    }
+
+    #[test]
+    fn fill_days_has_fourteen_ascending_days_ending_today() {
+        let out = fill_days(&[], day("2026-12-21"));
+        assert_eq!(out.len(), 14);
+        assert_eq!(out.first().unwrap().day, "2026-12-08");
+        assert_eq!(out.last().unwrap().day, "2026-12-21");
+        for (i, d) in out.iter().enumerate() {
+            let expected = (day("2026-12-08") + chrono::Duration::days(i as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            assert_eq!(d.day, expected);
+            assert_eq!(d.cost_usd, 0.0);
+            assert_eq!(d.tokens, 0);
+            assert_eq!(d.runs, 0);
+        }
+    }
+
+    #[test]
+    fn fill_days_keeps_values_and_zeros_the_gaps() {
+        let rows = vec![row("2026-12-08", 1.5, 2), row("2026-12-21", 0.25, 1)];
+        let out = fill_days(&rows, day("2026-12-21"));
+        assert_eq!(out.len(), 14);
+        assert_eq!(out[0].day, "2026-12-08");
+        assert_eq!(out[0].cost_usd, 1.5);
+        assert_eq!(out[0].runs, 2);
+        assert_eq!(out[13].day, "2026-12-21");
+        assert_eq!(out[13].cost_usd, 0.25);
+        assert_eq!(out[13].runs, 1);
+        for d in &out[1..13] {
+            assert_eq!(d.cost_usd, 0.0, "{}", d.day);
+            assert_eq!(d.runs, 0, "{}", d.day);
+        }
+    }
+
+    #[test]
+    fn fill_days_drops_days_outside_the_window() {
+        let rows = vec![row("2026-12-01", 1.0, 1), row("2026-12-14", 2.0, 3)];
+        let out = fill_days(&rows, day("2026-12-21"));
+        assert_eq!(out.len(), 14);
+        assert_eq!(out[6].day, "2026-12-14");
+        assert_eq!(out[6].runs, 3);
+        assert_eq!(out.iter().map(|d| d.runs).sum::<i64>(), 3);
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master usage_by_day_splits_on_utc_midnight -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn usage_by_day_splits_on_utc_midnight(db: crate::db::Db) -> sqlx::Result<()> {
+        use super::usage_by_day;
+
+        let task_id: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec) \
+             VALUES ('t','a/b','main','feature','spec',120) RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+        for (at, cost, iteration) in [
+            ("2026-12-19 23:59:59+00", 1_000_000_i64, 1),
+            ("2026-12-20 00:00:00+00", 2_000_000, 2),
+            ("2026-12-20 23:59:59+00", 3_000_000, 3),
+            ("2026-12-21 00:00:00+00", 4_000_000, 4),
+        ] {
+            sqlx::query(
+                "INSERT INTO usage (task_id, attempt, iteration, worker, model, at, cost_micro_usd, \
+                     input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) \
+                 VALUES ($1, 1, $2, 'w', 'm', $3::timestamptz, $4, 10, 0, 0, 0, 0)",
+            )
+            .bind(task_id)
+            .bind(iteration)
+            .bind(at)
+            .bind(cost)
+            .execute(&db)
+            .await?;
+        }
+
+        let rows = usage_by_day(&db, None).await?;
+        let days: Vec<_> = rows
+            .iter()
+            .map(|r| (r.day.to_string(), r.totals.cost_micro_usd, r.totals.runs))
+            .collect();
+        assert_eq!(
+            days,
+            vec![
+                ("2026-12-19".to_string(), 1_000_000, 1),
+                ("2026-12-20".to_string(), 5_000_000, 2),
+                ("2026-12-21".to_string(), 4_000_000, 1),
+            ]
+        );
+
+        let since = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let rows = usage_by_day(&db, Some(since)).await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].day.to_string(), "2026-12-20");
+        assert_eq!(rows[1].day.to_string(), "2026-12-21");
+        Ok(())
+    }
 
     #[test]
     fn totals_compute_output_and_cache_hit_without_changing_cost() {

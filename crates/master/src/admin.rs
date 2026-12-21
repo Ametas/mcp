@@ -430,6 +430,13 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         period["groups"] = json!(groups);
         usage.insert(name.to_string(), period);
     }
+    let day_rows = db::usage_by_day(&st.db, Some(today - chrono::Duration::days(13)))
+        .await?
+        .into_iter()
+        .map(|d| (d.day, d.totals))
+        .collect::<Vec<_>>();
+    let days = db::fill_days(&day_rows, today.date_naive());
+    usage.insert("days".to_string(), json!(days));
     let usage = Value::Object(usage);
     let events: Vec<Value> = db::recent_events(&st.db, 30)
         .await?
@@ -730,7 +737,8 @@ async fn rebuild_sandbox(State(st): State<AppState>, Path(name): Path<String>) -
 
 #[cfg(test)]
 mod tests {
-    use super::{ASSETS, PAGE, activity_json, asset_entry, origin_matches};
+    use super::{ASSETS, PAGE, activity_json, asset_entry, origin_matches, usage_json};
+    use crate::db;
     use axum::http::{HeaderMap, HeaderValue, header};
     use chrono::Utc;
     use cluster_protocol::{Activity, StepUsage, Usage};
@@ -764,6 +772,24 @@ mod tests {
         assert_eq!(value["last_step"]["input_tokens"], json!(60));
         assert_eq!(value["last_step"]["cache_read_tokens"], json!(400));
         assert_eq!(value["last_step"]["output_tokens"], json!(20));
+    }
+
+    #[test]
+    fn usage_json_keeps_the_shape_the_usage_view_reads() {
+        let totals = db::UsageTotals {
+            cost_micro_usd: 2_500_000,
+            input_tokens: 100,
+            output_tokens: 50,
+            reasoning_tokens: 10,
+            cache_read_tokens: 400,
+            cache_write_tokens: 20,
+            runs: 3,
+        };
+        let value = usage_json(&totals);
+        assert_eq!(value["cost_usd"], json!(2.5));
+        assert_eq!(value["tokens"], json!(580));
+        assert_eq!(value["runs"], json!(3));
+        assert_eq!(value["cache_hit_percent"], json!(400.0 * 100.0 / 520.0));
     }
 
     /// The admin runs behind our own proxy and must not fetch anything external.
