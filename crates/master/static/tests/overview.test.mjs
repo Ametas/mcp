@@ -20,7 +20,7 @@ test("attentionItems reports needs_input with task title and link", () => {
   assert.equal(items[0].text, "Агент задал вопрос");
   assert.equal(items[0].detail, "Вопрос");
   assert.equal(items[0].at, recent);
-  assert.equal(items[0].href, "#/tasks?task=7");
+  assert.equal(items[0].href, "#/overview?task=7");
 });
 
 test("attentionItems reports failed tasks from the last 24 hours with reason", () => {
@@ -32,7 +32,7 @@ test("attentionItems reports failed tasks from the last 24 hours with reason", (
   assert.equal(items[0].kind, "failed");
   assert.equal(items[0].text, "Упала");
   assert.equal(items[0].detail, "тест не прошёл");
-  assert.equal(items[0].href, "#/tasks?task=8");
+  assert.equal(items[0].href, "#/overview?task=8");
 });
 
 test("attentionItems skips failed tasks older than 24 hours", () => {
@@ -57,7 +57,7 @@ test("attentionItems reports review and stalled activity", () => {
   assert.equal(items[0].detail, "Ревью");
   assert.equal(items[1].text, "Агент молчит");
   assert.equal(items[1].detail, "Молчит");
-  assert.equal(items[1].href, "#/tasks?task=11");
+  assert.equal(items[1].href, "#/overview?task=11");
 });
 
 test("attentionItems reports offline workers and online workers with a conflict", () => {
@@ -121,12 +121,12 @@ test("attentionItems keeps the order of section 9.1 across rules", () => {
     "worker_offline", "worker_conflict", "model_no_key", "github",
   ]);
   assert.deepEqual(items.slice(0, 4).map(i => i.href), [
-    "#/tasks?task=1", "#/tasks?task=2", "#/tasks?task=4", "#/tasks?task=3",
+    "#/overview?task=1", "#/overview?task=2", "#/overview?task=4", "#/overview?task=3",
   ]);
 });
 
 test("eventKeys are stable when a new event is prepended", async () => {
-  const { eventKeys } = await import("../js/overview.mjs");
+  const { eventKeys } = await import("../js/core.mjs");
   const a = { task_id: 1, at: "2026-12-21T11:00:00Z", kind: "merged", message: "ok" };
   const b = { task_id: 2, at: "2026-12-21T10:00:00Z", kind: "running", message: "go" };
   const before = eventKeys([b, a]);

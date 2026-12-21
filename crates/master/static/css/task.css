@@ -8,11 +8,12 @@
   position: fixed; top: 0; right: 0; bottom: 0; width: min(880px, 100vw);
   background: var(--bg); border-left: 1px solid var(--line-2);
   box-shadow: var(--shadow); z-index: 41;
-  transform: translateX(102%);
+  transform: translateX(102%); visibility: hidden;
   display: flex; flex-direction: column;
 }
-html[data-motion="on"] .drawer { transition: transform var(--d-3) var(--ease); }
-.drawer.open { transform: none; }
+html[data-motion="on"] .drawer { transition: transform var(--d-3) var(--ease), visibility var(--d-3); }
+html[data-motion="on"] .drawer.open { transition: transform var(--d-3) var(--ease); }
+.drawer.open { transform: none; visibility: visible; }
 .drawer-head {
   display: flex; align-items: flex-start; gap: var(--s-3); padding: var(--s-3) var(--s-4);
   border-bottom: 1px solid var(--line); background: var(--surface);
@@ -72,6 +73,9 @@ html[data-motion="on"] .drawer { transition: transform var(--d-3) var(--ease); }
 .task-step.st-question .step-mark { color: var(--ask); border-color: var(--ask); font-weight: 650; }
 .task-step.st-skipped { color: var(--muted); border-style: dashed; }
 .task-step.st-skipped .step-mark { border-style: dashed; }
+
+.task-live-usage { font-size: var(--t-s); color: var(--fg-2); }
+.task-live-line { font-size: var(--t-xs); color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---- important block ---- */
 .task-important { display: flex; flex-direction: column; gap: var(--s-2); }
@@ -308,6 +312,13 @@ html[data-motion="on"] .drawer { transition: transform var(--d-3) var(--ease); }
   .drawer-body { padding: var(--s-3) var(--s-3) var(--s-5); }
   .d-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .file-bar { width: 48px; }
+  /* The path is one row: marks, with a label only on the step the task is at. */
+  .task-steps { flex-wrap: nowrap; gap: var(--s-1); }
+  .task-step { flex: 0 1 auto; padding: var(--s-1) var(--s-2); min-height: 36px; }
+  .task-step:is(.st-done, .st-todo, .st-skipped) { flex: 1 1 0; justify-content: center; }
+  .task-step:is(.st-done, .st-todo, .st-skipped) .step-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
   .d-events::before { left: 82px; }
   .d-ev { grid-template-columns: 66px 16px minmax(0, 1fr); }
 }

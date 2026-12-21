@@ -1,6 +1,6 @@
 import { confirmDialog } from "./ui.mjs";
 import {
-  $, esc, tok, money, secs, gb, time, dateTime, cacheHit, usageSplit, liveUsage, idleSec,
+  $, esc, tok, money, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
   LABEL, ICON, state, toast, send, scanTimes, copyText,
 } from "./core.mjs";
 import { md } from "./md.mjs";
@@ -98,10 +98,9 @@ export function openDrawer(id, fromHash) {
     }
   }
   const active = document.activeElement;
-  const row = document.querySelector(`#tasks-body tr[data-task="${id}"]`);
+  const row = document.querySelector(`#tasks-body [data-task="${id}"]`);
   drawerOpener = active && active !== document.body ? active : row;
   state.selectedTaskId = id;
-  document.querySelectorAll("#tasks-body tr").forEach(tr => tr.classList.toggle("selected", Number(tr.dataset.task) === id));
   drawer.classList.add("open");
   drawer.setAttribute("aria-hidden", "false");
   $("drawer-backdrop").classList.add("open");
@@ -121,7 +120,6 @@ export function closeDrawer(fromHash) {
   drawer.classList.remove("open");
   drawer.setAttribute("aria-hidden", "true");
   $("drawer-backdrop").classList.remove("open");
-  document.querySelectorAll("#tasks-body tr.selected").forEach(tr => tr.classList.remove("selected"));
   const opener = drawerOpener;
   drawerOpener = null;
   if (opener && opener.isConnected) {
@@ -302,13 +300,13 @@ function overviewHtml(t) {
       <div class="task-block-head"><span class="live-dot pulsing"></span>Живая активность<span class="grow"></span>
         <span class="muted">шаг ${esc(a.steps)} · ${esc(tok(a.tokens))} ток.</span></div>
       <div class="task-block-body">
-        ${liveUsage(a) ? mdHtml(liveUsage(a)) : ""}
+        ${liveUsage(a) ? `<div class="task-live-usage">${esc(liveUsage(a))}</div>` : ""}
         <div class="task-live-meta">
           ${a.phase ? `<span class="badge s-running">${esc(a.phase)}</span>` : ""}
           ${idle != null ? `<span class="muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">событие ${esc(secs(idle))} назад</span>` : ""}
           ${a.stalled ? `<span class="warn">${ICON.alert} ${esc(a.stalled)}</span>` : ""}
         </div>
-        ${a.last_line ? mdHtml(a.last_line) : ""}
+        ${a.last_line ? `<div class="task-live-line mono">${esc(a.last_line)}</div>` : ""}
         ${(a.tail && a.tail.length) ? logHtml(a.tail.join("\n"), "live-tail") : '<div class="muted">Лог пока пуст</div>'}
       </div>
     </section>`;
@@ -316,22 +314,20 @@ function overviewHtml(t) {
 
   const cur = state.currency;
   const u = t.usage || {};
-  const costValue = u.runs
-    ? `${esc(money(u.cost_usd, cur))} · ${esc(usageSplit(u))} · прогонов ${esc(u.runs)}`
-    : '<span class="muted">—</span>';
   const ts = t.report && t.report.token_stats;
-  let tokensValue = '<span class="muted">—</span>';
-  if (ts) {
-    tokensValue = `шагов ${esc(ts.steps)} · база ${esc(tok(ts.base_context))} · в среднем ${esc(tok(ts.avg_context))} · макс ${esc(tok(ts.max_context))}`;
-  } else if (u.runs) {
-    tokensValue = `вход ${esc(tok(u.input_tokens))} · из кэша ${esc(tok(u.cache_read_tokens))} (${esc(cacheHit(u))}) · выход ${esc(tok((u.output_tokens || 0) + (u.reasoning_tokens || 0)))}`;
-  }
+  const costs = u.runs ? [
+    kv("Потрачено", esc(money(u.cost_usd, cur))),
+    kv("Прогонов", esc(u.runs)),
+    kv("Вход", esc(tok(u.input_tokens))),
+    kv("Из кэша", `${esc(tok(u.cache_read_tokens))} <span class="muted">(${esc(cacheHit(u))})</span>`),
+    u.cache_write_tokens ? kv("Запись в кэш", esc(tok(u.cache_write_tokens))) : "",
+    kv("Выход", `${esc(tok((u.output_tokens || 0) + (u.reasoning_tokens || 0)))}${u.reasoning_tokens ? ` <span class="muted">(reasoning ${esc(tok(u.reasoning_tokens))})</span>` : ""}`),
+    ts ? kv("Шагов", esc(ts.steps)) : "",
+    ts ? kv("Контекст", `${esc(tok(ts.avg_context))} <span class="muted">в среднем, до ${esc(tok(ts.max_context))}</span>`) : "",
+  ].join("") : "";
   html += `<section class="task-block" data-key="costs">
     <div class="task-block-head">Затраты и токены</div>
-    <div class="task-block-body"><div class="d-meta">
-      ${kv("Затраты", costValue)}
-      ${kv("Токены", tokensValue)}
-    </div></div>
+    <div class="task-block-body">${costs ? `<div class="d-meta">${costs}</div>` : '<span class="muted">Прогонов ещё не было</span>'}</div>
   </section>`;
 
   const modelBits = [];
@@ -769,27 +765,16 @@ export function mount() {
       return;
     }
     if (e.target.closest("[data-stop]")) return;
-    const row = e.target.closest("tr[data-task], .ev .id[data-task]");
+    const row = e.target.closest(".ev .id[data-task]");
     if (row) { openDrawer(Number(row.dataset.task)); return; }
   });
 
-  document.addEventListener("toggle", e => {
-    const menu = e.target;
-    if (!menu || menu.id !== "task-menu" || e.newState !== "open") return;
-    const btn = drawer.querySelector(".menu-btn");
-    if (!btn) return;
-    const r = btn.getBoundingClientRect();
-    const w = menu.getBoundingClientRect().width || 200;
-    menu.style.top = (r.bottom + 6) + "px";
-    menu.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w)) + "px";
-  }, true);
-
   document.addEventListener("keydown", e => {
-    if (drawer.classList.contains("open") && e.key === "Tab") {
+    if (drawer.classList.contains("open") && e.key === "Tab" && !document.querySelector("dialog[open]")) {
       trapFocus(e);
       return;
     }
-    const tablist = e.target.closest && e.target.closest('[role="tablist"]');
+    const tablist = e.target.closest && e.target.closest('#drawer [role="tablist"]');
     if (tablist && drawerData && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
       e.preventDefault();
       const ids = taskTabs(drawerData, selectedTab).tabs.map(x => x.id);
@@ -805,8 +790,6 @@ export function mount() {
       if (next) next.focus();
       return;
     }
-    const row = e.target.closest && e.target.closest("tr[data-task]");
-    if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); row.click(); }
   });
 
   window.addEventListener("resize", positionTabUnderline);

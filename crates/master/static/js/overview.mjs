@@ -1,5 +1,5 @@
 import {
-  $, esc, LABEL, state, money, tok, gb, secs, ago, dateTime, idleSec, time, ICON,
+  $, esc, LABEL, state, money, tok, gb, secs, ago, dateTime, idleSec, time, ICON, eventKeys,
 } from "./core.mjs";
 import { formatHash } from "./route.mjs";
 import { morph } from "./morph.mjs";
@@ -18,7 +18,7 @@ function parseNow(value) {
 
 function taskHref(id) {
   const n = Number(id);
-  return formatHash({ view: "tasks", task: Number.isSafeInteger(n) && n > 0 ? n : undefined });
+  return formatHash({ view: "overview", task: Number.isSafeInteger(n) && n > 0 ? n : undefined });
 }
 
 export function attentionItems(d = {}) {
@@ -318,16 +318,6 @@ function tilesHtml(d) {
       </a>
     </div>
   </section>`;
-}
-
-export function eventKeys(events = []) {
-  const seen = new Map();
-  return events.map(e => {
-    const base = `ev-${e.task_id ?? ""}-${e.at ?? ""}-${e.kind ?? ""}-${e.message ?? ""}`;
-    const n = (seen.get(base) || 0) + 1;
-    seen.set(base, n);
-    return n === 1 ? base : `${base}~${n}`;
-  });
 }
 
 function eventsHtml(d) {
