@@ -40,8 +40,10 @@ crates/master/static/
   index.html            каркас: меню, шапка, пустые <section class="view" id="view-…">, панель задачи, тосты
   css/base.css          токены, сброс, типографика, каркас, меню, шапка
   css/ui.css            общие компоненты: кнопки, бейджи, карточки, таблицы, поля, диалоги, тосты, скелетоны
-  css/overview.css      css/tasks.css  css/task.css  css/usage.css  css/infra.css  css/settings.css
+  css/overview.css      css/tasks.css  css/task.css  css/usage.css
+  css/workers.css  css/sandboxes.css  css/keys.css  css/settings.css
   js/main.mjs           запуск, опрос API, роутер, горячие клавиши
+  js/route.mjs          адрес ↔ раздел и задача, без DOM
   js/core.mjs           state, esc, форматирование, send, toast, icon, confirmDialog, morph
   js/overview.mjs       Обзор
   js/tasks.mjs          Задачи и события
