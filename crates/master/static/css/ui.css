@@ -169,7 +169,7 @@ input[type=checkbox].switch, .switch {
   border-radius: var(--r-full); background: var(--fg-2);
   transition: transform var(--d-2) var(--ease), background var(--d-1) var(--ease);
 }
-.switch:checked { background: var(--accent); border-color: var(--accent); }
+input[type=checkbox].switch:checked, .switch:checked { background: var(--accent); border-color: var(--accent); }
 .switch:checked::after { transform: translateX(16px); background: var(--fg); }
 .switch:disabled { opacity: .5; cursor: default; }
 
