@@ -1,0 +1,12 @@
+/* ---- keys ---- */
+.key-check { font-size: 12px; margin-top: 3px; }
+.key-check.ok { color: var(--ok); }
+.key-check.bad { color: var(--bad); }
+.key-spin { display: inline-block; width: 10px; height: 10px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; }
+.bar { display: flex; gap: 3px; margin-top: 5px; }
+.bar i { width: 8px; height: 5px; border-radius: 2px; background: var(--line-2); }
+.bar i.on { background: var(--info); }
+.field-hint { font-size: 11px; color: var(--muted); }
+.model-prices { margin-bottom: 6px; }
+.model-prices th, .model-prices td { padding: 5px 8px; font-size: 12px; }
+.model-prices input { width: 100%; box-sizing: border-box; }
