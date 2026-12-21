@@ -677,9 +677,19 @@ function renderTasks(d) {
     const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" data-stop>#${t.pr_number}</a>` : '<span class="muted">—</span>';
     const it = t.iteration > 1 ? ` <span class="tag">итерация ${t.iteration}</span>` : "";
     const reason = t.failure_reason || t.review_note ? `<div class="cell-sub">${esc(t.failure_reason || t.review_note)}</div>` : "";
+    const modelParts = [];
+    if (t.model) {
+      let m = `<span class="model-name" title="${esc(t.model)}">${esc(t.model)}</span>`;
+      if (t.status !== "queued" && t.key_name) m += ` @ ${esc(t.key_name)}`;
+      modelParts.push(m);
+    } else if (t.status !== "queued" && t.key_name) {
+      modelParts.push(`@ ${esc(t.key_name)}`);
+    }
+    if (t.effort) modelParts.push(esc(t.effort));
+    const modelMeta = modelParts.length ? ` · ${modelParts.join(" · ")}` : "";
     const meta = t.files != null
-      ? `<div class="cell-sub">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
-      : `<div class="cell-sub">${esc(t.repo)}</div>`;
+      ? `<div class="cell-sub">${esc(t.repo)}${modelMeta} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
+      : `<div class="cell-sub">${esc(t.repo)}${modelMeta}</div>`;
     const act = renderTaskActivity(t);
     const worker = t.status === "pre_review" && t.review_worker ? t.review_worker : t.worker;
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
@@ -824,6 +834,11 @@ function renderDrawer(t) {
   const u = t.usage || {};
   const r = t.report;
   const kv = (k, v) => `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`;
+  const modelBits = [];
+  if (t.model) modelBits.push(esc(t.model));
+  if (t.key_name) modelBits.push("@ " + esc(t.key_name));
+  if (t.effort) modelBits.push(esc(t.effort));
+  const modelValue = modelBits.length ? modelBits.join(" · ") : '<span class="muted">—</span>';
   let html = "";
 
   if (t.failure_reason) {
@@ -841,8 +856,7 @@ function renderDrawer(t) {
     ${kv("Ветка", `<span class="mono">${esc(t.branch)}</span> → <span class="mono">${esc(t.base_branch)}</span>`)}
     ${kv("Воркер", t.worker ? esc(t.worker) : '<span class="muted">—</span>')}
     ${kv("Песочница", t.sandbox ? esc(t.sandbox) : '<span class="muted">—</span>')}
-    ${kv("Модель", t.model ? esc(t.model) : '<span class="muted">—</span>')}
-    ${t.effort ? kv("Effort", esc(t.effort)) : ""}
+    ${kv("Модель", modelValue)}
     ${kv("Затраты", u.runs ? `${esc(money(u.cost_usd, cur))} · ${esc(usageSplit(u))} · прогонов ${esc(u.runs)}` : '<span class="muted">—</span>')}
     ${t.memory_mb != null ? kv("Память", memDetail(t)) : ""}
     ${kv("Создана", `<span data-ago="${esc(t.created_at)}"></span>`)}
@@ -929,7 +943,7 @@ function renderDrawer(t) {
 
   if (t.reviews?.length) {
     html += `<div class="d-block"><div class="d-bhead">Пред-ревью</div><div class="d-bbody">${t.reviews.map(r => `<div class="fb-item">
-      <strong>Итерация ${esc(r.iteration)} · ${esc(r.verdict || r.status)}${r.worker ? ` · ${esc(r.worker)}` : ""}</strong>
+      <strong>Итерация ${esc(r.iteration)} · ${esc(r.verdict || r.status)}${r.worker ? ` · ${esc(r.worker)}` : ""}${r.model ? ` · ${esc(r.model)}` : ""}${r.key_name ? `${r.model ? " @" : " · ключ"} ${esc(r.key_name)}` : ""}</strong>
       ${reviewActivity(r, t.now)}
       <div class="md">${esc(r.summary || "")}</div>${r.findings.map(f => `<div class="md">
         <strong>${esc(f.severity)} · ${esc(f.file)}:${esc(f.line)}</strong> — ${esc(f.issue)}<br>Исправление: ${esc(f.fix)}</div>`).join("")}
