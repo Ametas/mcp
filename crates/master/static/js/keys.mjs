@@ -1,4 +1,5 @@
 import { $, esc, tok, money, listOf, numOrNull, state, toast, send } from "./core.mjs";
+import { openDialog, confirmDialog } from "./ui.mjs";
 
 /* ---------- keys ---------- */
 let editingKey = null;
@@ -42,10 +43,10 @@ function editKey(id) {
     modelPricesDraft = new Map(Object.entries(k.model_prices || {}).map(([m, p]) => [m, { input: String(p.input), output: String(p.output) }]));
   }
   renderModelPrices();
-  $("keyDialog").showModal();
+  openDialog($("keyDialog"));
 }
 async function removeKey(id, name) {
-  if (confirm(`Удалить ключ ${name}?`)) {
+  if (await confirmDialog({ title: `Удалить ключ ${name}?`, action: "Удалить ключ", danger: true })) {
     const ok = await send("DELETE", "api/keys/" + id, null, null, "Ключ удалён");
     if (ok) {
       keyChecks.delete(id);

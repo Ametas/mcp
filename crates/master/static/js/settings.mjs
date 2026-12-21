@@ -1,4 +1,5 @@
 import { $, esc, gb, state, send } from "./core.mjs";
+import { openDialog } from "./ui.mjs";
 
 export function renderGithub(g) {
   const el = $("github-box");
@@ -64,7 +65,7 @@ export function mount() {
     fillCheckModels(f.model, r);
     for (const key of ["max_rounds", "timeout_min", "memory_mb", "cpus"]) f[key].value = r[key];
     $("reviewErr").textContent = "";
-    $("reviewDialog").showModal();
+    openDialog($("reviewDialog"));
   });
   $("review-close").addEventListener("click", () => $("reviewDialog").close());
   $("currencyForm").addEventListener("submit", async e => {
@@ -87,7 +88,7 @@ export function mount() {
     if (!s) return;
     fillCheckModels($("specCheckForm").elements.model, s);
     $("specCheckErr").textContent = "";
-    $("specCheckDialog").showModal();
+    openDialog($("specCheckDialog"));
   });
   $("spec-check-close").addEventListener("click", () => $("specCheckDialog").close());
   $("specCheckForm").addEventListener("submit", async e => {
