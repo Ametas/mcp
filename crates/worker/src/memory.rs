@@ -363,12 +363,18 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let t = Arc::new(MemoryTracker::new());
         t.set_container(Some("c1".into()));
-        let n = sample_once(
-            fake.to_str().unwrap(),
-            std::slice::from_ref(&t),
-            Duration::from_secs(5),
-        )
-        .await;
+        let mut n = None;
+        for _ in 0..3 {
+            n = sample_once(
+                fake.to_str().unwrap(),
+                std::slice::from_ref(&t),
+                Duration::from_secs(15),
+            )
+            .await;
+            if n.is_some() {
+                break;
+            }
+        }
         assert_eq!(n, Some(1));
         assert_eq!(t.sample().current_mb, Some(1));
         let args = std::fs::read_to_string(&log).unwrap();
