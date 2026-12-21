@@ -29,6 +29,9 @@ pub struct Config {
     pub default_timeout_min: u64,
     #[serde(default = "default_max_timeout_min")]
     pub max_timeout_min: u64,
+    /// Token budget of a coder run in millions (input + cache + output); 0 disables.
+    #[serde(default = "default_agent_token_budget_m")]
+    pub agent_token_budget_m: f64,
     /// How many times a run is retried when its worker disappears.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: i32,
@@ -126,6 +129,9 @@ fn default_branch_prefix() -> String {
 }
 fn default_timeout_min() -> u64 {
     30
+}
+fn default_agent_token_budget_m() -> f64 {
+    10.0
 }
 fn default_max_timeout_min() -> u64 {
     120

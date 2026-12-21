@@ -271,6 +271,10 @@ pub struct Assignment {
     /// Container limits; `None`: the worker's own `agent.memory_mb` / `agent.cpus`.
     #[serde(default)]
     pub resources: Option<Resources>,
+    /// Stop the agent run once input + cache read + cache write + output tokens
+    /// exceed this; `None`: no limit.
+    #[serde(default)]
+    pub token_budget: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,6 +647,17 @@ mod tests {
         .unwrap();
         assert_eq!(activity.usage, None);
         assert_eq!(activity.last_step, None);
+    }
+
+    #[test]
+    fn assignment_without_token_budget_parses_as_none() {
+        let old = r#"{
+            "task_id":1,"attempt":1,"iteration":1,"title":"t","repo":"o/r",
+            "base_branch":"main","branch":"b","branch_exists":false,"prompt":"p",
+            "verify_cmd":null,"model":null,"timeout_sec":600
+        }"#;
+        let a: Assignment = serde_json::from_str(old).unwrap();
+        assert_eq!(a.token_budget, None);
     }
 
     #[test]
