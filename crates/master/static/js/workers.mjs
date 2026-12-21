@@ -19,7 +19,7 @@ function workerData(w, d) {
   const reserved = Number.isFinite(w.memory_reserved_mb) ? w.memory_reserved_mb : 0;
   const hasCapacity = Number.isFinite(capacity) && capacity > 0;
   const measured = hasCapacity && Number.isFinite(used);
-  const pct = value => measured ? Math.max(0, Math.min(100, Math.round(value / capacity * 100))) : 0;
+  const pct = value => hasCapacity ? Math.max(0, Math.min(100, Math.round(value / capacity * 100))) : 0;
   const slotsTotal = Math.max(0, Number(w.slots_total) || 0);
   const slotsBusy = Math.max(0, Math.min(slotsTotal, Number(w.slots_busy) || 0));
 
@@ -69,15 +69,24 @@ export function sortWorkers(workers) {
 }
 
 function memoryHtml(memory) {
-  if (!memory.measured) return `<div class="w-mem-missing">${esc(memory.text)}</div>`;
+  if (!memory.measured && !memory.capacityMb) {
+    return `<div class="w-mem-missing">${esc(memory.text)}</div>`;
+  }
+  const capacity = memory.capacityMb ? gb(memory.capacityMb) : "";
+  const reservedText = memory.measured
+    ? memory.reservedText
+    : `${memory.reservedText} из ${capacity}`;
+  const aria = memory.measured
+    ? `используется ${memory.text}, ${memory.reservedText}`
+    : `${memory.text}, ${reservedText}`;
   return `<div class="w-mem">
     <div class="w-mem-label">
       <span>${esc(memory.text)}</span>
-      <span>${esc(memory.reservedText)}</span>
+      <span>${esc(reservedText)}</span>
     </div>
-    <div class="w-mem-bar" role="img" aria-label="используется ${esc(memory.text)}, ${esc(memory.reservedText)}">
+    <div class="w-mem-bar" role="img" aria-label="${esc(aria)}">
       <i class="w-mem-reserved" style="transform:scaleX(${memory.reservedPct / 100})"></i>
-      <i class="w-mem-used" style="transform:scaleX(${memory.usedPct / 100})"></i>
+      ${memory.measured ? `<i class="w-mem-used" style="transform:scaleX(${memory.usedPct / 100})"></i>` : ""}
     </div>
   </div>`;
 }

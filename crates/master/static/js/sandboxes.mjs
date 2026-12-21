@@ -99,7 +99,7 @@ function updateFitsHint() {
   if (!el) return;
   const memEl = $("sbForm")?.elements.memory_mb;
   const mem = Number(memEl ? memEl.value : NaN);
-  const d = lastData || state.lastOverview;
+  const d = state.lastOverview || lastData;
   const workers = ((d && d.workers) || []).filter(w => w.online && w.role !== "reviewer");
   if (!workers.length) {
     el.textContent = "Нет онлайн-кодеров, чтобы проверить размещение";
@@ -348,6 +348,13 @@ function placeMenu(pop) {
   pop.style.top = `${top}px`;
 }
 
+function repositionMenus(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const pop of root.querySelectorAll(".sb-menu[popover]")) {
+    if (typeof pop.matches === "function" && pop.matches(":popover-open")) placeMenu(pop);
+  }
+}
+
 function buildHtml(b, now) {
   const cls = b.state === "ready" ? "s-merged" : b.state === "building" ? "s-running" : "s-failed";
   const mark = b.state === "ready" ? ICON.check : b.state === "building" ? ICON.hammer : ICON.x;
@@ -438,6 +445,7 @@ export function renderSandboxes(d) {
     ? d.sandboxes.map((s, i) => sandboxCard(s, d, i, now)).join("")
     : `<div class="empty-state" data-key="sandboxes-empty">${ICON.alert}<p>Песочниц нет. Добавь хотя бы одну: образ агента и модели, которые в нём доступны.</p></div>`;
   morph(el, html);
+  repositionMenus(el);
   if ($("sbDialog")?.open) updateFitsHint();
 }
 

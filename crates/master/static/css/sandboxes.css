@@ -48,17 +48,19 @@
 .sb-card .sb-model {
   max-width: 100%;
   min-width: 0;
+  align-items: flex-start;
+  white-space: normal;
 }
 .sb-card .sb-model .m-name {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 .sb-card .sb-model .c-meta {
   color: var(--muted);
   font-size: var(--t-xs);
   flex: none;
+  white-space: nowrap;
 }
 .sb-card .sb-model.def {
   border-color: var(--accent);

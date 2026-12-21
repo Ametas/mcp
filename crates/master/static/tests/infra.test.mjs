@@ -87,6 +87,19 @@ test("workerView shows that memory is not measured when numbers are missing", ()
   assert.doesNotMatch(html, /w-mem-bar/);
 });
 
+test("workerView keeps capacity and reservation when usage is not measured", () => {
+  const worker = {
+    name: "worker-04", role: "coder", version: "1", online: true, conflict: false,
+    last_seen_sec: 1, slots_total: 4, slots_busy: 1,
+    memory_capacity_mb: 8192, memory_used_mb: null, memory_reserved_mb: 2048,
+  };
+  const html = workerView(worker, { sandboxes: [] });
+  assert.match(html, /память не измеряется/);
+  assert.match(html, /зарезервировано 2 ГБ из 8 ГБ/);
+  assert.match(html, /w-mem-reserved/);
+  assert.doesNotMatch(html, /w-mem-used/);
+});
+
 test("sortWorkers orders coders, then reviewers, then offline workers", () => {
   const list = [
     { name: "off-coder", role: "coder", online: false },
