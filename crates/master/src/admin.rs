@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::auth;
 use crate::catalog::{self, KeyInput, SandboxInput};
 use crate::db;
+use crate::github::CiStatus;
 use crate::github_setup;
 use crate::key_check;
 use crate::review;
@@ -377,6 +378,18 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
             })
         })
         .collect();
+    let ci = if matches!(
+        t.status(),
+        TaskStatus::Review | TaskStatus::PreReview | TaskStatus::Merged
+    ) && let Some(sha) = t.head_sha.as_deref()
+    {
+        Some(match st.gh.ci_status(&t.repo, sha).await {
+            Ok(ci) => ci,
+            Err(e) => CiStatus::unknown(e.to_string()),
+        })
+    } else {
+        None
+    };
     Ok(Some(json!({
         "id": t.id,
         "title": t.title,
@@ -400,6 +413,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "iteration": t.iteration,
         "lease_until": t.lease_until,
         "head_sha": t.head_sha,
+        "ci": ci,
         "pr_number": t.pr_number,
         "pr_url": t.pr_url,
         "merge_sha": t.merge_sha,

@@ -837,6 +837,22 @@ function reviewActivity(r, now) {
     ${chips.length ? `<div class="act-chips">${chips.join("")}</div>` : ""}</div>`;
 }
 
+function ciHtml(ci) {
+  const labels = { success: "✓ успешно", failure: "✗ упало", pending: "… идёт", none: "нет проверок", unknown: "неизвестно" };
+  let html = esc(labels[ci.overall] || ci.overall);
+  if (ci.overall === "unknown" && ci.hint) html += ` (${esc(ci.hint)})`;
+  const shown = (ci.checks || []).filter(c => c.state === "failure" || c.state === "pending");
+  if (shown.length) {
+    html += `<div style="margin-top:4px;font-size:12px">` + shown.map(c => {
+      const mark = c.state === "failure" ? "✗" : "…";
+      const name = esc(c.name);
+      const link = c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">${name}</a>` : name;
+      return `<div>${mark} ${link}</div>`;
+    }).join("") + `</div>`;
+  }
+  return html;
+}
+
 function renderDrawer(t) {
   $("drawer-id").textContent = `#${t.id} · ${t.repo}`;
   $("drawer-title").textContent = t.title;
@@ -880,6 +896,7 @@ function renderDrawer(t) {
     ${t.started_at ? kv("Начата", esc(dateTime(t.started_at))) : ""}
     ${t.finished_at ? kv("Завершена", esc(dateTime(t.finished_at))) : ""}
     ${t.head_sha ? kv("Head", `<span class="mono">${esc(t.head_sha.slice(0, 12))}</span>`) : ""}
+    ${t.ci ? kv("CI", ciHtml(t.ci)) : ""}
     ${t.merge_sha ? kv("Merge", `<span class="mono">${esc(t.merge_sha.slice(0, 12))}</span>`) : ""}
   </div>`;
 
