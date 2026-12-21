@@ -159,7 +159,7 @@ function renderView(view, d) {
   if (view === "overview") {
     renderPart("counts", [d.counts, d.tasks.length, state.taskFilter, cur], () => renderCounts(d));
   } else if (view === "tasks") {
-    renderPart("tasks", [d.tasks, cur, state.taskFilter, state.taskSearch, state.showActivity, state.selectedTaskId], () => renderTasks(d));
+    renderPart("tasks", [d.tasks, d.counts, cur, state.taskFilter, state.taskSearch, state.showActivity, state.selectedTaskId], () => renderTasks(d));
     renderPart("events", [d.events, state.eventsLimit], () => renderEvents(d));
   } else if (view === "usage") {
     renderPart("usage", [d.usage, cur], () => renderUsage(d));
