@@ -103,3 +103,10 @@ test("zero counts and empty counts", () => {
   assert.deepEqual(visibleChips({}, "active", 0).map(c => c.key), ["active"]);
   assert.deepEqual(visibleChips(undefined, "failed", 0).map(c => c.key), ["failed"]);
 });
+
+test("all chip sums all task counts instead of the capped task list", () => {
+  const counts = { queued: 30, running: 25, merged: 10, failed: 5 };
+  const chips = filterChips(counts, 50);
+  assert.equal(chips.find(c => c.key === "all").count, 70);
+  assert.equal(chips.find(c => c.key === "active").count, 55);
+});

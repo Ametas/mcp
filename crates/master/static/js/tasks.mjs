@@ -46,11 +46,10 @@ export function filterTasks(tasks, { filter = "active", query = "" } = {}) {
   });
 }
 
-export function filterChips(counts = {}, total = null) {
+export function filterChips(counts = {}) {
   const c = counts || {};
   const activeCount = ACTIVE_STATUSES.reduce((sum, k) => sum + (Number(c[k]) || 0), 0);
-  const statusSum = STATUSES.reduce((sum, [k]) => sum + (Number(c[k]) || 0), 0);
-  const allCount = Number.isFinite(total) ? total : statusSum;
+  const allCount = STATUSES.reduce((sum, [k]) => sum + (Number(c[k]) || 0), 0);
   return [
     { key: "active", label: "Активные", count: activeCount },
     { key: "all", label: "Все", count: allCount },
@@ -60,9 +59,9 @@ export function filterChips(counts = {}, total = null) {
 
 /* Chips shown for a stored/current filter: zero-count statuses are hidden
    unless they are the selected one. */
-export function visibleChips(counts = {}, filter = "active", total = null) {
+export function visibleChips(counts = {}, filter = "active") {
   const current = normalizeFilter(filter);
-  return filterChips(counts, total).filter(chip => chip.key === current || chip.count > 0);
+  return filterChips(counts).filter(chip => chip.key === current || chip.count > 0);
 }
 
 function storedFilter() {
@@ -83,11 +82,8 @@ function storedActivity() {
 
 function initialFilter() {
   const value = storedFilter();
-  if (value != null) return normalizeFilter(value);
-  const fallback = state.taskFilter;
-  return fallback && fallback !== "all" ? normalizeFilter(fallback) : "active";
+  return value == null ? "active" : normalizeFilter(value);
 }
-if (typeof window !== "undefined") state.taskFilter = initialFilter();
 
 /* ---------- helpers ---------- */
 function modelMeta(t) {
@@ -150,8 +146,9 @@ function activityHtml(t) {
 
 /* Card markup: a separate link carries ?task=N so the card itself contains no
    nested interactive elements; the PR link stays a sibling. */
-export function taskCardHtml(t, d = state) {
-  const selected = state.selectedTaskId === t.id;
+export function taskCardHtml(t, d = state, activeKey = null) {
+  const key = `task-${t.id}`;
+  const selected = activeKey != null ? activeKey === key : state.selectedTaskId === t.id;
   const href = formatHash({ view: "tasks", task: t.id });
   const it = t.iteration > 1 ? ` <span class="tag">итерация ${esc(t.iteration)}</span>` : "";
   const metaParts = [];
@@ -170,9 +167,11 @@ export function taskCardHtml(t, d = state) {
     ? `<div class="tc-note err clamp2" title="${esc(t.failure_reason)}">${esc(t.failure_reason)}</div>`
     : t.review_note
       ? `<div class="tc-note clamp2" title="${esc(t.review_note)}">${esc(t.review_note)}</div>` : "";
-  return `<article class="card clickable task-card${selected ? " selected" : ""} ${esc(t.status)}" data-key="task-${esc(t.id)}" data-task="${esc(t.id)}" data-status="${esc(t.status)}" data-iteration="${esc(t.iteration || 1)}" tabindex="${selected ? "0" : "-1"}">
+  const running = t.status === "running";
+  return `<article class="card clickable task-card${selected ? " selected" : ""} ${esc(t.status)}" data-key="${esc(key)}" data-task="${esc(t.id)}" data-status="${esc(t.status)}" data-iteration="${esc(t.iteration || 1)}" tabindex="${selected ? "0" : "-1"}">
     <a class="tc-link" href="${esc(href)}" tabindex="-1" aria-label="#${esc(t.id)} ${esc(t.title)}"></a>
-    <span class="dot s-${esc(t.status)}" aria-hidden="true"></span>
+    ${running ? '<span class="run-line" aria-hidden="true"></span>' : ""}
+    <span class="dot${running ? " pulse-dot" : ""} s-${esc(t.status)}" aria-hidden="true"></span>
     <span class="tc-main">
         <span class="tc-title"><span class="tc-num">#${esc(t.id)}</span> ${esc(t.title)}${it}</span>
         <span class="tc-meta muted">${metaParts.join(" · ")}</span>
@@ -192,8 +191,9 @@ export function taskCardHtml(t, d = state) {
 }
 
 /* ---------- rendering ---------- */
-let lastList = { filter: null, query: null, tasks: null, selected: null };
+let lastList = { filter: null, query: null, keys: new Set() };
 let pendingFocusKey = null;
+let activeKey = null;
 let known = new Map();
 
 function ensureList() {
@@ -213,7 +213,7 @@ export function renderTaskFilters(d) {
   if (!el) return;
   const counts = d.counts || {};
   const filter = normalizeFilter(state.taskFilter);
-  const chips = visibleChips(counts, filter, Array.isArray(d.tasks) ? d.tasks.length : null);
+  const chips = visibleChips(counts, filter);
   const html = chips.map(({ key, label, count }) =>
     `<button class="filter${filter === key ? " on" : ""}" type="button" data-filter="${esc(key)}" aria-pressed="${filter === key ? "true" : "false"}">${esc(label)}<span class="cnt">${esc(count)}</span></button>`).join("");
   morph(el, html);
@@ -234,25 +234,31 @@ export function renderTasks(d) {
   const list = filterTasks(tasks, { filter, query });
   const hint = $("recent-hint");
   if (hint) hint.textContent = `показаны последние 50 задач · ${list.length} из ${tasks.length}`;
+  const visibleKeys = new Set(list.map(t => `task-${t.id}`));
+  let preferred = activeKey && visibleKeys.has(activeKey) ? activeKey : null;
+  if (!preferred && activeKey == null && state.selectedTaskId != null) {
+    const selectedKey = `task-${state.selectedTaskId}`;
+    if (visibleKeys.has(selectedKey)) preferred = selectedKey;
+  }
+  if (!preferred && list.length) preferred = `task-${list[0].id}`;
+  activeKey = preferred;
   const html = list.length
-    ? list.map(t => taskCardHtml(t, d)).join("")
+    ? list.map(t => taskCardHtml(t, d, activeKey)).join("")
     : `<div class="empty-state"><div class="empty">${tasks.length ? "Ничего не найдено" : "Задач пока нет"}</div></div>`;
   const filterChanged = lastList.filter !== null && (lastList.filter !== filter || lastList.query !== query);
-  const prevIds = new Set(Array.from(el.children).map(c => c.getAttribute("data-key")).filter(Boolean));
+  const prevVisible = lastList.keys || new Set();
   const res = morph(el, html);
   for (const key of res.added) {
     const node = el.querySelector(`[data-key="${CSS.escape(key)}"]`);
     if (!node || !node.classList.contains("task-card")) continue;
-    const id = node.dataset.task;
-    const task = tasks.find(t => String(t.id) === id);
-    if (task && filterChanged && !prevIds.has(key) && known.has(key)) node.classList.remove("is-enter");
+    if (filterChanged && known.has(key)) node.classList.remove("is-enter");
   }
   el.querySelectorAll(".task-card").forEach(node => {
     const key = node.getAttribute("data-key");
     const task = tasks.find(t => String(t.id) === node.dataset.task);
     const prev = known.get(key);
     if (!task || !prev) return;
-    if (prev.status !== task.status && prev.iteration === (task.iteration || 1)) {
+    if (prev.status !== task.status && prevVisible.has(key) && prev.iteration === (task.iteration || 1)) {
       const badge = node.querySelector(".badge");
       if (badge) {
         badge.classList.remove("is-pop");
@@ -265,14 +271,14 @@ export function renderTasks(d) {
       countTo(cost, task.cost_usd, v => money(v, d.currency));
     }
   });
-  if (state.selectedTaskId !== lastList.selected) syncSelected(el);
+  reconcileActive(el, activeKey);
   if (pendingFocusKey) {
     const target = el.querySelector(`[data-key="${CSS.escape(pendingFocusKey)}"]`);
     pendingFocusKey = null;
-    if (target) { target.focus(); return; }
+    if (target) target.focus();
   }
   known = new Map(tasks.map(t => [`task-${t.id}`, { status: t.status, iteration: t.iteration || 1, cost: t.cost_usd }]));
-  lastList = { filter, query, tasks, selected: state.selectedTaskId };
+  lastList = { filter, query, keys: visibleKeys };
   scanTimes(el);
 }
 
@@ -297,7 +303,7 @@ export function renderEvents(d) {
 }
 
 export function mount(root) {
-  mountedRoot = root;
+  state.taskFilter = initialFilter();
   root.innerHTML = `
     <div class="tasks-grid">
       <section class="sec" id="recent">
@@ -368,21 +374,35 @@ export function mount(root) {
   root.addEventListener("keydown", e => {
     const card = e.target.closest && e.target.closest(".task-card");
     if (card && e.target === card) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); moveFocus(card, e.key === "ArrowDown" ? 1 : -1); }
-      else if (e.key === "Enter") {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
+        e.stopPropagation();
+        moveFocus(card, e.key === "ArrowDown" ? 1 : -1);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
         const id = Number(card.dataset.task);
         if (Number.isFinite(id)) openTask(id);
       }
       return;
     }
   });
+  const drawer = $("drawer");
+  if (drawer && typeof MutationObserver === "function") {
+    new MutationObserver(() => {
+      if (!drawer.classList.contains("open")) {
+        const list = $("tasks-body");
+        if (list) reconcileActive(list, activeKey);
+      }
+    }).observe(drawer, { attributes: true, attributeFilter: ["class"] });
+  }
 }
 
-function syncSelected(list = document) {
+function reconcileActive(list = document, preferred = activeKey) {
   const cards = Array.from(list.querySelectorAll(".task-card"));
-  const want = cards.find(c => Number(c.dataset.task) === state.selectedTaskId);
-  const target = want || cards[0];
+  if (!cards.length) { activeKey = null; return; }
+  const target = (preferred && cards.find(c => c.getAttribute("data-key") === preferred)) || cards[0];
+  activeKey = target.getAttribute("data-key");
   cards.forEach(c => {
     const on = c === target;
     c.classList.toggle("selected", on);
@@ -398,7 +418,8 @@ async function openTask(id) {
     } else location.hash = hash;
   }
   state.selectedTaskId = id;
-  pendingFocusKey = `task-${id}`;
+  activeKey = `task-${id}`;
+  pendingFocusKey = activeKey;
   try {
     const mod = await import("./task.mjs");
     mod.openDrawer(id, true);
@@ -407,6 +428,7 @@ async function openTask(id) {
 
 function setRoving(card) {
   const list = card.closest("#tasks-body") || document;
+  activeKey = card.getAttribute("data-key");
   list.querySelectorAll(".task-card").forEach(c => {
     const on = c === card;
     c.classList.toggle("selected", on);

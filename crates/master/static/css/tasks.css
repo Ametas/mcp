@@ -33,21 +33,11 @@
 }
 .task-card:hover { background: var(--surface-2); border-color: var(--line-2); }
 .task-card.selected { background: var(--accent-soft); border-color: var(--accent); }
-.task-card.running::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
-  background: var(--accent); opacity: .18;
-}
-html[data-motion="on"] .task-card.running::after { animation: task-run 1.8s linear infinite; }
-@keyframes task-run {
-  from { transform: translateX(-100%); }
-  to { transform: translateX(100%); }
-}
+.task-card > .run-line { position: absolute; left: 0; right: 0; bottom: 0; }
 
 .tc-link { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
 .tc-side { position: relative; z-index: 2; }
-.task-card > .dot { margin-top: 7px; width: 8px; height: 8px; }
-.task-card.running > .dot { background: currentColor; }
-html[data-motion="on"] .task-card.running > .dot { animation: pulse-dot 1.8s ease-in-out infinite; }
+.task-card > .dot { margin-top: 7px; width: 8px; height: 8px; background: currentColor; }
 .tc-main { display: flex; flex-direction: column; gap: var(--s-1); min-width: 0; }
 .tc-title { font-weight: 560; font-size: var(--t-m); display: block; min-width: 0; overflow-wrap: anywhere; }
 .tc-title .tag { margin-left: var(--s-1); vertical-align: baseline; }
