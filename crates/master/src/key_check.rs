@@ -31,29 +31,40 @@ pub struct CheckResult {
     pub models_missing: Vec<String>,
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent("ai-cluster-master")
-            .timeout(Duration::from_secs(TIMEOUT_SECS))
-            .build()
-            .expect("failed to build HTTP client")
-    })
+pub(crate) fn http_client_with_timeout(timeout_secs: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("ai-cluster-master")
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .expect("failed to build HTTP client")
 }
 
-fn bearer_headers(api_key: &str) -> Vec<(&'static str, String)> {
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| http_client_with_timeout(TIMEOUT_SECS))
+}
+
+pub(crate) fn bearer_headers(api_key: &str) -> Vec<(&'static str, String)> {
     vec![("authorization", format!("Bearer {api_key}"))]
 }
 
-fn json_bearer_headers(api_key: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn json_bearer_headers(api_key: &str) -> Vec<(&'static str, String)> {
     vec![
         ("authorization", format!("Bearer {api_key}")),
         ("content-type", "application/json".to_string()),
     ]
 }
 
-fn anthropic_base(base_url: &str) -> String {
+pub(crate) fn anthropic_headers(api_key: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("content-type", "application/json".to_string()),
+        ("x-api-key", api_key.to_string()),
+        ("anthropic-version", "2023-06-01".to_string()),
+        ("authorization", format!("Bearer {api_key}")),
+    ]
+}
+
+pub(crate) fn anthropic_base(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     if base.ends_with("/v1") {
         base.to_string()
@@ -97,12 +108,7 @@ pub fn build_request(
             Some(CheckRequest {
                 method: Method::POST,
                 url: format!("{}/messages", anthropic_base(base)),
-                headers: vec![
-                    ("content-type", "application/json".to_string()),
-                    ("x-api-key", api_key.to_string()),
-                    ("anthropic-version", "2023-06-01".to_string()),
-                    ("authorization", format!("Bearer {api_key}")),
-                ],
+                headers: anthropic_headers(api_key),
                 body: Some(json!({
                     "model": model,
                     "max_tokens": 1,
@@ -127,12 +133,12 @@ pub fn chat_fallback_request(base_url: &str, api_key: &str, model: &str) -> Chec
     }
 }
 
-struct Answer {
-    status: reqwest::StatusCode,
-    body: String,
+pub(crate) struct Answer {
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) body: String,
 }
 
-async fn send(
+pub(crate) async fn send(
     client: &reqwest::Client,
     req: &CheckRequest,
     api_key: &str,
@@ -147,8 +153,13 @@ async fn send(
     match builder.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            Ok(Answer { status, body })
+            match resp.text().await {
+                Ok(body) => Ok(Answer { status, body }),
+                Err(e) => Err(truncate(&sanitize(
+                    &format!("ошибка запроса: {e}"),
+                    api_key,
+                ))),
+            }
         }
         Err(e) => Err(truncate(&sanitize(
             &format!("ошибка запроса: {e}"),
@@ -157,7 +168,7 @@ async fn send(
     }
 }
 
-fn sanitize(text: &str, api_key: &str) -> String {
+pub(crate) fn sanitize(text: &str, api_key: &str) -> String {
     if api_key.is_empty() {
         text.to_string()
     } else {
@@ -169,7 +180,7 @@ fn truncate(text: &str) -> String {
     text.chars().take(MAX_MESSAGE_CHARS).collect()
 }
 
-fn provider_error(answer: &Answer, api_key: &str) -> String {
+pub(crate) fn provider_error(answer: &Answer, api_key: &str) -> String {
     let raw = if let Ok(v) = serde_json::from_str::<Value>(&answer.body) {
         [
             v.pointer("/error/message"),

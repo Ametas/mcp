@@ -37,6 +37,7 @@ use crate::service::{
     fmt_tokens, memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
     task_memory_suffix, totals_split,
 };
+use crate::spec_check::{self, CheckOutcome, SpecInput};
 use crate::ui;
 
 const INSTRUCTIONS: &str = "\
@@ -138,14 +139,20 @@ fn check_sandbox_memory_fits(
 pub struct SubmitTask {
     /// Short title, becomes the PR title and part of the branch name.
     pub title: String,
-    /// Full task description for the agent: what to change, where, constraints.
-    /// The agent sees only this and the repository, so include the context it needs.
+    /// Full task for the agent, which sees only this text and the repository.
+    /// Write markdown sections: ## Goal (what and why), ## Context (files,
+    /// functions, tables to change or reuse; external API facts verbatim),
+    /// ## What to do (numbered steps; behaviour on errors and edge cases),
+    /// ## Constraints (what not to touch, compatibility), ## Tests (what to
+    /// test). One focused change per task: split bundles. The master checks the
+    /// structure with a cheap model and rejects a spec that fails.
     pub spec: String,
-    /// Concrete, checkable conditions for "done".
+    /// Checkable results that define done, one per item (not prohibitions).
     #[serde(default)]
     pub acceptance: Vec<String>,
-    /// Shell command run in the repository after the agent finishes, e.g. `cargo test`.
-    /// Its result is part of the report.
+    /// Command run after the agent finishes, at least as strict as CI for the
+    /// touched part (build, lint, tests), e.g.
+    /// `cargo clippy -p NAME --all-targets -- -D warnings && cargo test -p NAME`.
     pub verify_cmd: Option<String>,
     /// Repository as owner/name (see list_repos). May be omitted when only one is available.
     pub repo: Option<String>,
@@ -174,6 +181,9 @@ pub struct SubmitTask {
     /// Run the optional automatic pre-review (default true when omitted).
     #[serde(default = "default_review")]
     pub review: bool,
+    /// Skip the spec check. Only for trivial edits or when the user asked; the
+    /// skip is recorded.
+    pub skip_spec_check: Option<bool>,
 }
 
 fn default_review() -> bool {
@@ -710,6 +720,59 @@ impl ClusterMcp {
             .timeout_min
             .unwrap_or(cfg.default_timeout_min)
             .clamp(1, cfg.max_timeout_min);
+        let verify_cmd = p.verify_cmd.filter(|c| !c.trim().is_empty());
+        let spec_input = SpecInput {
+            title: p.title.trim().to_string(),
+            spec: p.spec.clone(),
+            acceptance: p.acceptance.clone(),
+            verify_cmd: verify_cmd.clone(),
+            repo: repo.full_name.clone(),
+        };
+        let existing_idem = match p.idempotency_key.as_deref() {
+            Some(key) => db::task_id_by_idempotency_key(&self.st.db, key)
+                .await
+                .map_err(err)?,
+            None => None,
+        };
+        let mut check_id = None;
+        let mut check_outcome = None;
+        let mut check_model = None;
+        if existing_idem.is_none() {
+            if p.skip_spec_check == Some(true) {
+                check_id =
+                    spec_check::record_skip(&self.st.db, &spec_input, "orchestrator", None).await;
+                check_outcome = Some(CheckOutcome::Skipped {
+                    reason: "orchestrator".to_string(),
+                });
+            } else {
+                match spec_check::settings(&self.st.db).await {
+                    Ok(settings) => {
+                        check_model = settings.model.clone();
+                        let recorded =
+                            spec_check::run_check(&self.st.db, &settings, &spec_input).await;
+                        check_id = recorded.check_id;
+                        check_outcome = Some(recorded.outcome);
+                    }
+                    Err(e) => {
+                        tracing::warn!("spec_check: failed to load settings: {e}");
+                        check_id = spec_check::record_skip(
+                            &self.st.db,
+                            &spec_input,
+                            "settings unavailable",
+                            None,
+                        )
+                        .await;
+                        check_outcome = Some(CheckOutcome::Skipped {
+                            reason: "settings unavailable".to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some(CheckOutcome::Fail { problems }) = check_outcome.as_ref() {
+                let model = check_model.as_deref().unwrap_or("");
+                return Err(spec_check::failure_message(model, problems));
+            }
+        }
         let (task, created) = db::insert_task(
             &self.st.db,
             NewTask {
@@ -719,7 +782,7 @@ impl ClusterMcp {
                 branch_prefix: cfg.branch_prefix.clone(),
                 spec: p.spec,
                 acceptance: p.acceptance,
-                verify_cmd: p.verify_cmd.filter(|c| !c.trim().is_empty()),
+                verify_cmd,
                 model,
                 effort,
                 sandbox,
@@ -735,11 +798,50 @@ impl ClusterMcp {
         .await
         .map_err(err)?;
         if created {
+            if let Some(id) = check_id
+                && let Err(e) = spec_check::set_task_id(&self.st.db, id, task.id).await
+            {
+                tracing::warn!("spec_check: failed to attach task {}: {e}", task.id);
+            }
+            if let Some(outcome) = &check_outcome {
+                let message = match outcome {
+                    CheckOutcome::Pass { notes } if !notes.is_empty() => format!(
+                        "проверка постановки пройдена с замечаниями: {}",
+                        spec_check::problem_lines(notes)
+                    ),
+                    CheckOutcome::Pass { .. } => "проверка постановки пройдена".to_string(),
+                    CheckOutcome::Skipped { reason } => {
+                        format!("проверка постановки пропущена: {reason}")
+                    }
+                    CheckOutcome::Fail { .. } => String::new(),
+                };
+                if !message.is_empty()
+                    && let Err(e) =
+                        db::add_event(&self.st.db, task.id, "spec_check", &message).await
+                {
+                    tracing::warn!("spec_check: failed to add event: {e}");
+                }
+            }
             self.st.queued.notify_waiters();
-            Ok(format!(
+            let mut text = format!(
                 "Задача #{} создана, ветка {}. Жди через wait_tasks.",
                 task.id, task.branch
-            ))
+            );
+            if let Some(outcome) = &check_outcome {
+                match outcome {
+                    CheckOutcome::Pass { notes } if !notes.is_empty() => {
+                        text.push_str(&format!(
+                            "\n\nПроверка постановки: замечания\n{}",
+                            spec_check::problem_lines(notes)
+                        ));
+                    }
+                    CheckOutcome::Skipped { reason } if reason != "disabled" => {
+                        text.push_str(&format!("\n\nПроверка постановки не выполнена: {reason}"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(text)
         } else {
             Ok(format!(
                 "Задача с таким idempotency_key уже есть: #{} ({})",

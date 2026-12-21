@@ -387,6 +387,26 @@ $("reviewForm").addEventListener("submit", async e => {
   if (await send("PUT", "api/review-settings", body, $("reviewErr"), "Настройки сохранены")) $("reviewDialog").close();
 });
 
+$("spec-check-settings-btn").addEventListener("click", () => {
+  const s = state.spec_check;
+  if (!s) return;
+  const f = $("specCheckForm").elements;
+  const models = new Set(state.keys.filter(k => k.enabled).flatMap(k => k.models));
+  if (s.model) models.add(s.model);
+  f.model.replaceChildren(new Option("—", ""), ...[...models].sort().map(m => new Option(m, m)));
+  f.model.value = s.model || "";
+  f.enabled.checked = s.enabled;
+  $("specCheckErr").textContent = "";
+  $("specCheckDialog").showModal();
+});
+$("spec-check-close").addEventListener("click", () => $("specCheckDialog").close());
+$("specCheckForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target.elements;
+  const body = { enabled: f.enabled.checked, model: f.model.value || null };
+  if (await send("POST", "api/spec-check", body, $("specCheckErr"), "Настройки сохранены")) $("specCheckDialog").close();
+});
+
 /* ---------- rendering: small functions per section ---------- */
 function renderCounts(d) {
   const c = d.counts || {};
@@ -1071,6 +1091,7 @@ async function tick() {
     // keep catalog state fresh for dialogs
     state.keys = d.keys; state.sandboxes = d.sandboxes; state.currency = d.currency;
     state.review = d.review;
+    state.spec_check = d.spec_check;
     state.models = d.models; state.builds = d.builds;
     lastOverview = d;
     render(d);

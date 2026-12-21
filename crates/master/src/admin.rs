@@ -24,6 +24,7 @@ use crate::github_setup;
 use crate::key_check;
 use crate::review;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
+use crate::spec_check;
 use crate::ui;
 
 fn usage_json(u: &db::UsageTotals) -> Value {
@@ -92,6 +93,7 @@ pub fn router(st: AppState) -> Router<AppState> {
             Router::new()
                 .route("/api/keys", post(create_key))
                 .route("/api/review-settings", put(update_review_settings))
+                .route("/api/spec-check", post(update_spec_check_settings))
                 .route("/api/currency", post(update_currency))
                 .route("/api/keys/{id}", put(update_key).delete(delete_key))
                 .route("/api/keys/{id}/check", post(check_key))
@@ -117,6 +119,16 @@ async fn update_review_settings(
     Json(cfg): Json<crate::config::ReviewConfig>,
 ) -> Response {
     match review::save_settings(&st.db, &cfg).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn update_spec_check_settings(
+    State(st): State<AppState>,
+    Json(cfg): Json<spec_check::SpecCheckSettings>,
+) -> Response {
+    match spec_check::save_settings(&st.db, &cfg).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -280,6 +292,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                "telegram_login": auth::telegram_enabled(st), "usage": usage,
                "currency": ui::currency(&st.db, &st.cfg.currency).await?,
                "review": review::settings(&st.db, &st.cfg.review).await?,
+               "spec_check": spec_check::settings(&st.db).await?,
                "keys": catalog::key_views(&st.db).await?,
                "sandboxes": catalog::sandboxes(&st.db).await?,
                "models": catalog::model_capacity(&st.db).await?,
