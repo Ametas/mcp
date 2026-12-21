@@ -166,7 +166,7 @@ function renderView(view, d) {
   } else if (view === "workers") {
     renderPart("workers", [d.workers, d.sandboxes, d.review], () => renderWorkers(d));
   } else if (view === "sandboxes") {
-    renderPart("sandboxes", [d.sandboxes, d.models, d.builds, cur, d.builds.some(b => b.state === "building") ? Math.floor(Date.now() / 1000) : 0], () => renderSandboxes(d));
+    renderPart("sandboxes", [d.sandboxes, d.models, d.builds, d.workers, cur, d.builds.some(b => b.state === "building") ? Math.floor(Date.now() / 1000) : 0], () => renderSandboxes(d));
   } else if (view === "keys") {
     renderPart("keys", [d.keys, cur], () => renderKeys(d));
   } else if (view === "settings") {
