@@ -184,7 +184,6 @@
 }
 .sb-dialog .sb-panel .wide { grid-column: 1 / -1; }
 .sb-dialog .sb-panel .hint { margin: 0; }
-.sb-dialog .sb-fits-hint { font-size: var(--t-xs); }
 .sb-dialog .sb-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 560px) {
   .sb-dialog .sb-panel { grid-template-columns: 1fr; }

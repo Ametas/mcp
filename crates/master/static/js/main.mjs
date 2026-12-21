@@ -56,6 +56,7 @@ const VIEW_MOUNTS = {
   settings: mountSettings,
 };
 const mounted = new Set();
+const shown = new Set();
 const scrollPositions = {};
 let currentView = null;
 let firstRoute = true;
@@ -156,6 +157,12 @@ function renderShell(d) {
 
 function renderView(view, d) {
   const cur = d.currency;
+  if (!shown.has(view)) {
+    shown.add(view);
+    const root = $("view-" + view);
+    root.classList.add("is-first");
+    setTimeout(() => root.classList.remove("is-first"), 700);
+  }
   if (view === "overview") {
     renderPart("overview", [d], () => renderOverview(d));
   } else if (view === "tasks") {

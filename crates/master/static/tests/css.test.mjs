@@ -37,22 +37,6 @@ test("base.css defines every token of section 5.1 with its documented value", ()
   }
 });
 
-test("legacy aliases exist in a second :root block", () => {
-  const roots = [...base.matchAll(/:root\s*\{([^}]*)\}/g)].map((m) => m[1]);
-  assert.ok(roots.length >= 2, "second :root block");
-  assert.match(base, /\/\* legacy: removed with the last section \*\//);
-  const aliases = roots.slice(1).join("\n");
-  for (const [name, value] of [
-    ["--info", "var(--accent)"],
-    ["--violet", "var(--ask)"],
-    ["--hover", "var(--surface-3)"],
-    ["--radius", "var(--r-m)"],
-    ["--radius-sm", "var(--r-s)"],
-  ]) {
-    assert.match(aliases, new RegExp(`${name}\\s*:\\s*${value.replace(/[()]/g, "\\$&")}\\s*;`));
-  }
-});
-
 test("every var(--x) without a fallback is defined in base.css", () => {
   const defined = new Set(
     [...base.matchAll(/(--[a-z0-9-]+)\s*:/g)].map((m) => m[1]),

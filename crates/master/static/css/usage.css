@@ -1,10 +1,5 @@
 /* Usage view: see docs/design/admin-ui.md, section 12. */
 
-/* The currency form in Settings still uses this class, which used to live here. */
-.currency-form { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
-.currency-form input { width: 76px; height: 28px; padding: 0 var(--s-2); font-size: var(--t-xs); }
-.currency-form .err { font-size: var(--t-xs); }
-
 /* ---- period tiles as a segmented radio group ---- */
 .usage-period {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-2);

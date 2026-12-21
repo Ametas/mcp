@@ -71,7 +71,6 @@
   background: var(--surface-2); color: var(--fg-2);
 }
 .badge .dot { margin: 0; width: 6px; height: 6px; }
-.badge.soft { background: var(--surface-2); }
 .badge[data-status="queued"], .badge.s-queued { background: var(--idle-soft); color: var(--idle); }
 .badge[data-status="running"], .badge.s-running { background: var(--accent-soft); color: var(--accent); }
 .badge[data-status="pre_review"], .badge.s-pre_review { background: var(--warn-soft); color: var(--warn); }
@@ -104,10 +103,8 @@ tbody tr:hover { background: var(--surface-2); }
 tbody tr.clickable { cursor: pointer; }
 tbody tr.selected { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; color: var(--fg-2); white-space: nowrap; }
-td.worker-cell { white-space: nowrap; }
-td.status-cell .badge, td .badge { white-space: nowrap; }
+td .badge { white-space: nowrap; }
 td .actions { display: flex; gap: var(--s-2); justify-content: flex-end; }
-.cell-title { font-weight: 560; }
 .cell-sub { color: var(--muted); font-size: var(--t-xs); margin-top: 2px; }
 button:disabled { opacity: .55; cursor: default; }
 .empty { padding: var(--s-4); color: var(--muted); font-size: var(--t-s); }
@@ -354,11 +351,7 @@ html[data-motion="on"] .toast { animation: toast-in var(--d-2) var(--ease); }
   th, td { padding: var(--s-2) var(--s-3); }
 }
 
-/* compact tables on phones: hide low-priority columns */
-.show-sm { display: none; }
 @media (max-width: 700px) {
-  .hide-sm { display: none; }
-  .show-sm { display: block; }
   input[type=text], input[type=number], input[type=password], input[type=search], input:not([type]), select, textarea, .chip-input input {
     font-size: 16px;
   }

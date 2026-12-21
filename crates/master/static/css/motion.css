@@ -12,7 +12,7 @@
 .pulse-dot { display: inline-block; border-radius: 50%; }
 .skeleton {
   background: var(--surface-2);
-  border-radius: var(--radius-sm);
+  border-radius: var(--r-s);
 }
 .run-line { display: block; height: 2px; background: var(--line); position: relative; overflow: hidden; }
 .run-line::after { content: ""; position: absolute; inset: 0; background: var(--accent); opacity: .5; transform: none; }
@@ -22,10 +22,26 @@ html[data-motion="on"] .is-enter {
     enter-in var(--d-2, 220ms) var(--ease, cubic-bezier(.2, .8, .2, 1)) both,
     enter-bg 1.2s var(--ease, cubic-bezier(.2, .8, .2, 1));
 }
-html[data-motion="on"] .is-leave { animation: leave-out var(--d-1, 120ms) var(--ease, cubic-bezier(.2, .8, .2, 1)) both; }
+html[data-motion="on"] .is-leave { animation: leave-out var(--d-1, 120ms) var(--ease-in) both; }
+/* Another tab of the task panel is not news: no highlight, and the old tab goes at once. */
+html[data-motion="on"] .drawer .is-enter { animation: enter-in var(--d-2) var(--ease) both; }
+.drawer .is-leave { display: none; }
+/* First show of a view: its cards rise one after another; nothing in it counts as "new". */
+html[data-motion="on"] .is-first .is-enter { animation: none; }
+html[data-motion="on"] .is-first .card { animation: rise var(--d-2) var(--ease) both; }
+html[data-motion="on"] .is-first .card:nth-child(2) { animation-delay: 30ms; }
+html[data-motion="on"] .is-first .card:nth-child(3) { animation-delay: 60ms; }
+html[data-motion="on"] .is-first .card:nth-child(4) { animation-delay: 90ms; }
+html[data-motion="on"] .is-first .card:nth-child(5) { animation-delay: 120ms; }
+html[data-motion="on"] .is-first .card:nth-child(6) { animation-delay: 150ms; }
+html[data-motion="on"] .is-first .card:nth-child(7) { animation-delay: 180ms; }
+html[data-motion="on"] .is-first .card:nth-child(n+8) { animation-delay: 210ms; }
+/* Without motion these jump to the final state. */
+html:not([data-motion="on"]) :is(.tab-underline, .share-track > i, .ov-meter > i, .w-mem-bar i),
+html:not([data-motion="on"]) .switch::after { transition: none; }
 html[data-motion="on"] .is-pop { animation: pop var(--d-3, 380ms) var(--ease, cubic-bezier(.2, .8, .2, 1)); }
 html[data-motion="on"] .skeleton {
-  background: linear-gradient(90deg, var(--surface-2) 0%, var(--hover) 50%, var(--surface-2) 100%);
+  background: linear-gradient(90deg, var(--surface-2) 0%, var(--surface-3) 50%, var(--surface-2) 100%);
   background-size: 200% 100%;
   animation: skeleton-shimmer 1.4s linear infinite;
 }
@@ -34,7 +50,6 @@ html[data-motion="on"] .pulse-dot { animation: pulse-dot 1.8s ease-in-out infini
 html[data-motion="on"] .dot.pulsing,
 html[data-motion="on"] .live-dot.pulsing { animation: dot-ring 1.8s ease-in-out infinite; }
 html[data-motion="on"] .spin { animation: spin 1.2s linear infinite; }
-html[data-motion="on"] .key-spin,
 html[data-motion="on"] [aria-busy="true"]::after { animation: spin .8s linear infinite; }
 
 @keyframes enter-in {
@@ -43,6 +58,9 @@ html[data-motion="on"] [aria-busy="true"]::after { animation: spin .8s linear in
 }
 @keyframes enter-bg {
   from { background-color: rgba(76, 141, 255, .14); }
+}
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
 }
 @keyframes leave-out {
   from { opacity: 1; transform: none; }
