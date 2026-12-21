@@ -153,8 +153,13 @@ pub(crate) async fn send(
     match builder.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            Ok(Answer { status, body })
+            match resp.text().await {
+                Ok(body) => Ok(Answer { status, body }),
+                Err(e) => Err(truncate(&sanitize(
+                    &format!("ошибка запроса: {e}"),
+                    api_key,
+                ))),
+            }
         }
         Err(e) => Err(truncate(&sanitize(
             &format!("ошибка запроса: {e}"),
@@ -163,7 +168,7 @@ pub(crate) async fn send(
     }
 }
 
-fn sanitize(text: &str, api_key: &str) -> String {
+pub(crate) fn sanitize(text: &str, api_key: &str) -> String {
     if api_key.is_empty() {
         text.to_string()
     } else {

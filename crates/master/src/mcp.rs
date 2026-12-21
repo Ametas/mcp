@@ -723,28 +723,37 @@ impl ClusterMcp {
         };
         let mut check_id = None;
         let mut check_outcome = None;
+        let mut check_model = None;
         if existing_idem.is_none() {
-            let settings = spec_check::settings(&self.st.db).await.ok();
-            let check_model = settings.as_ref().and_then(|s| s.model.clone());
             if p.skip_spec_check == Some(true) {
-                check_id = spec_check::record_skip(
-                    &self.st.db,
-                    &spec_input,
-                    "orchestrator",
-                    check_model.as_deref(),
-                )
-                .await;
+                check_id =
+                    spec_check::record_skip(&self.st.db, &spec_input, "orchestrator", None).await;
                 check_outcome = Some(CheckOutcome::Skipped {
                     reason: "orchestrator".to_string(),
                 });
-            } else if let Some(settings) = settings.as_ref() {
-                let recorded = spec_check::run_check(&self.st.db, settings, &spec_input).await;
-                check_id = recorded.check_id;
-                check_outcome = Some(recorded.outcome);
             } else {
-                check_outcome = Some(CheckOutcome::Skipped {
-                    reason: "settings unavailable".to_string(),
-                });
+                match spec_check::settings(&self.st.db).await {
+                    Ok(settings) => {
+                        check_model = settings.model.clone();
+                        let recorded =
+                            spec_check::run_check(&self.st.db, &settings, &spec_input).await;
+                        check_id = recorded.check_id;
+                        check_outcome = Some(recorded.outcome);
+                    }
+                    Err(e) => {
+                        tracing::warn!("spec_check: failed to load settings: {e}");
+                        check_id = spec_check::record_skip(
+                            &self.st.db,
+                            &spec_input,
+                            "settings unavailable",
+                            None,
+                        )
+                        .await;
+                        check_outcome = Some(CheckOutcome::Skipped {
+                            reason: "settings unavailable".to_string(),
+                        });
+                    }
+                }
             }
             if let Some(CheckOutcome::Fail { problems }) = check_outcome.as_ref() {
                 let model = check_model.as_deref().unwrap_or("");

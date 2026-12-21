@@ -51,11 +51,8 @@ pub struct SpecInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Problem {
-    #[serde(default)]
     pub rule: String,
-    #[serde(default)]
     pub issue: String,
-    #[serde(default)]
     pub fix: String,
 }
 
@@ -254,7 +251,6 @@ fn strip_fences(text: &str) -> &str {
 #[derive(Deserialize)]
 struct RawAnswer {
     verdict: String,
-    #[serde(default)]
     problems: Vec<Problem>,
 }
 
@@ -266,10 +262,17 @@ pub(crate) fn outcome_from_text(text: &str) -> Option<CheckOutcome> {
         return None;
     }
     let raw: RawAnswer = serde_json::from_str(&stripped[start..=end]).ok()?;
+    if raw
+        .problems
+        .iter()
+        .any(|p| p.rule.trim().is_empty() || p.issue.trim().is_empty() || p.fix.trim().is_empty())
+    {
+        return None;
+    }
     let problems: Vec<Problem> = raw.problems.into_iter().take(MAX_PROBLEMS).collect();
     match raw.verdict.trim().to_ascii_lowercase().as_str() {
         "pass" => Some(CheckOutcome::Pass { notes: problems }),
-        "fail" => Some(CheckOutcome::Fail { problems }),
+        "fail" if !problems.is_empty() => Some(CheckOutcome::Fail { problems }),
         _ => None,
     }
 }
@@ -315,6 +318,26 @@ pub fn failure_message(model: &str, problems: &[Problem]) -> String {
         "Постановка не прошла проверку (модель {model}):\n{}\nПерепиши spec по разделам (см. описание поля spec или guide) и отправь снова.",
         problem_lines(problems)
     )
+}
+
+fn redact_outcome(outcome: CheckOutcome, api_key: &str) -> CheckOutcome {
+    let redact = |mut p: Problem| {
+        p.rule = key_check::sanitize(&p.rule, api_key);
+        p.issue = key_check::sanitize(&p.issue, api_key);
+        p.fix = key_check::sanitize(&p.fix, api_key);
+        p
+    };
+    match outcome {
+        CheckOutcome::Pass { notes } => CheckOutcome::Pass {
+            notes: notes.into_iter().map(redact).collect(),
+        },
+        CheckOutcome::Fail { problems } => CheckOutcome::Fail {
+            problems: problems.into_iter().map(redact).collect(),
+        },
+        CheckOutcome::Skipped { reason } => CheckOutcome::Skipped {
+            reason: key_check::sanitize(&reason, api_key),
+        },
+    }
 }
 
 fn request_reason(error: &str) -> String {
@@ -391,7 +414,7 @@ async fn evaluate(db: &Db, settings: &SpecCheckSettings, input: &SpecInput) -> E
     let cost = compute_cost(&key, &model, input_tokens, output_tokens);
     match parse_provider_answer(format, &body) {
         Some(outcome) => Eval {
-            outcome,
+            outcome: redact_outcome(outcome, &key.api_key),
             key_id: Some(key.id),
             model: Some(model),
             input_tokens: Some(input_tokens),
@@ -651,8 +674,37 @@ mod tests {
         assert_eq!(pass, CheckOutcome::Pass { notes: Vec::new() });
         assert!(outcome_from_text("not json").is_none());
         assert!(outcome_from_text(r#"{"verdict":"maybe"}"#).is_none());
+        assert!(outcome_from_text(r#"{"verdict":"pass"}"#).is_none());
+        assert!(outcome_from_text(r#"{"verdict":"fail"}"#).is_none());
+        assert!(outcome_from_text(r#"{"verdict":"fail","problems":[]}"#).is_none());
+        assert!(outcome_from_text(r#"{"verdict":"fail","problems":[{}]}"#).is_none());
+        assert!(
+            outcome_from_text(
+                r#"{"verdict":"fail","problems":[{"rule":"scope","issue":"","fix":"split"}]}"#
+            )
+            .is_none()
+        );
         let invalid = json!({ "choices": [{ "message": { "content": "oops" } }] });
         assert!(parse_provider_answer(ApiFormat::OpenaiChat, &invalid).is_none());
+    }
+
+    #[test]
+    fn redacts_provider_key_from_problems() {
+        let outcome = CheckOutcome::Fail {
+            problems: vec![Problem {
+                rule: "scope".into(),
+                issue: "bad sk-secret here".into(),
+                fix: "remove sk-secret".into(),
+            }],
+        };
+        let redacted = super::redact_outcome(outcome, "sk-secret");
+        match redacted {
+            CheckOutcome::Fail { problems } => {
+                assert_eq!(problems[0].issue, "bad *** here");
+                assert_eq!(problems[0].fix, "remove ***");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]
