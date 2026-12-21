@@ -25,9 +25,9 @@ Rules, each with an id:
 - structure: the spec is split into sections (markdown headings or clearly labelled parts) covering goal, context/locations, what to do, constraints, tests; a single wall of text fails.
 - scope: one focused change; several independent features or subsystems bundled together fail (say how to split).
 - locations: names concrete files, modules, functions, tables or endpoints to change or reuse; "find where X happens" alone fails.
-- acceptance: at least one acceptance criterion, each a checkable result rather than a prohibition.
+- acceptance: at least one acceptance criterion, each a checkable result rather than a prohibition. Checkable means by the verify command, by reading the diff, or by using the result; it does not have to be covered by verify_cmd.
 - verify: verify_cmd is present and plausibly builds/lints/tests the touched part.
-- self_contained: no references to things the agent cannot see ("as discussed", "like the previous task", undefined external API details).
+- self_contained: no references to things the agent cannot see ("as discussed", "like the previous task", undefined external API details). A path to a file or document in the repository, with the section to read, is visible to the agent and passes.
 
 Verdict "fail" only for clear violations of structure, scope, locations, acceptance or verify; vague wording or small gaps are "pass" with problems as notes. Return at most 6 problems; each "fix" is one or two sentences.
 
