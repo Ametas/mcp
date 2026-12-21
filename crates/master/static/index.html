@@ -30,6 +30,7 @@
       <a href="#github" data-nav="github"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 19c-4 1.5-4-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg>GitHub</a>
       <a href="#keys" data-nav="keys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>Ключи моделей<span class="count" id="nav-keys"></span></a>
       <a href="#sandboxes" data-nav="sandboxes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8 12 3 3 8l9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg>Песочницы<span class="count" id="nav-sandboxes"></span></a>
+      <a href="#checks" data-nav="checks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>Проверки задач</a>
     </nav>
     <div class="side-foot">
       <div class="pulse" id="pulse"><span class="dot" id="pulse-dot" style="background:var(--idle)"></span><span id="pulse-text">загрузка…</span></div>
@@ -123,11 +124,33 @@
           <span class="hint" id="sandboxes-hint"></span>
           <span class="grow"></span>
           <button class="btn-ghost sm" type="button" id="add-sb-btn">+ песочница</button>
-          <button class="btn-ghost sm" type="button" id="review-settings-btn">Настройки пред-ревью</button>
-          <button class="btn-ghost sm" type="button" id="spec-check-settings-btn">Проверка постановки</button>
         </div>
         <div class="sec-body">
           <div id="sandboxes-box"></div>
+        </div>
+      </section>
+
+      <section class="sec" id="checks">
+        <div class="sec-head">
+          <button class="collapse-btn" type="button" data-collapse="checks" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
+          <h2 data-collapse="checks">Проверки задач</h2>
+          <span class="hint">для всех репозиториев</span>
+        </div>
+        <div class="sec-body">
+          <div class="card checks">
+            <div class="check-row">
+              <div class="check-text"><b>Проверка постановки</b>
+                <div class="cell-sub">До создания задачи дешёвая модель читает ТЗ и возвращает оркестратору замечания, если оно плохое.</div></div>
+              <div class="check-state" id="spec-check-state"></div>
+              <button class="btn-ghost sm" type="button" id="spec-check-settings-btn">Настроить</button>
+            </div>
+            <div class="check-row">
+              <div class="check-text"><b>Пред-ревью</b>
+                <div class="cell-sub">После работы агента вторая модель проверяет изменения и сама возвращает их на доработку.</div></div>
+              <div class="check-state" id="review-state"></div>
+              <button class="btn-ghost sm" type="button" id="review-settings-btn">Настроить</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -243,8 +266,7 @@
 <dialog id="reviewDialog">
   <div class="dlg-head"><h3>Пред-ревью</h3></div>
   <form id="reviewForm">
-    <label class="check wide"><input name="enabled" type="checkbox"> Включено</label>
-    <label class="wide">Модель<select name="model"></select></label>
+    <label class="wide">Кто проверяет<select name="model"></select></label>
     <label>Максимум раундов<input name="max_rounds" type="number" min="0" max="20" required></label>
     <label>Тайм-аут, мин<input name="timeout_min" type="number" min="1" max="1440" required></label>
     <label>Память, МБ<input name="memory_mb" type="number" min="64" required></label>
@@ -257,8 +279,7 @@
 <dialog id="specCheckDialog">
   <div class="dlg-head"><h3>Проверка постановки</h3></div>
   <form id="specCheckForm">
-    <label class="check wide"><input name="enabled" type="checkbox"> Проверять постановку перед созданием задачи</label>
-    <label class="wide">Модель<select name="model"></select></label>
+    <label class="wide">Кто проверяет<select name="model"></select></label>
     <div class="buttons"><span class="err" id="specCheckErr"></span>
       <button class="btn-ghost" type="button" id="spec-check-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
   </form>

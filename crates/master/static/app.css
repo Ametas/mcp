@@ -157,6 +157,11 @@ section.sec { scroll-margin-top: 70px; min-width: 0; }
 
 /* ---- cards & stats ---- */
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.check-row { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; padding: 14px 16px; }
+.check-row + .check-row { border-top: 1px solid var(--line); }
+.check-text { flex: 1 1 320px; min-width: 0; }
+.check-state { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.check-state .cell-sub { margin: 0; }
 .card.pad { padding: 14px 16px; }
 .stat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
 .stat-grid.usage { grid-template-columns: repeat(3, minmax(0, 1fr)); }
