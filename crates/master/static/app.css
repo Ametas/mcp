@@ -300,7 +300,8 @@ input[type=number] { font-variant-numeric: tabular-nums; }
 .live-dot.off { background: var(--bad); }
 
 /* task row activity */
-.act { color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0; font-variant-numeric: tabular-nums; }
+.tasks-table td.task-cell { width: 100%; max-width: 0; }
+.act { color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 100%; font-variant-numeric: tabular-nums; }
 .act-line { display: flex; align-items: center; gap: 4px; white-space: nowrap; min-width: 0; }
 .act-line > * { flex: none; }
 .act-line .act-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

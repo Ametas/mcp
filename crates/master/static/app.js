@@ -625,7 +625,7 @@ function renderTasks(d) {
     const act = actParts.length ? `<div class="act">${actParts.join("")}</div>` : "";
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
-      <td><div class="cell-title">${esc(t.title)}${it}</div>${meta}${act}${reason}</td>
+      <td class="task-cell"><div class="cell-title">${esc(t.title)}${it}</div>${meta}${act}${reason}</td>
       <td class="status-cell"><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
       <td class="hide-sm worker-cell">${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
       <td class="hide-sm">${v}</td><td>${cost}</td><td class="hide-sm">${pr}</td>
