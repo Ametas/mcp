@@ -32,6 +32,20 @@ pub struct AppState {
     pub oauth_states: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
 }
 
+fn task_resources(
+    sandbox: Option<&catalog::Sandbox>,
+    memory_request_mb: Option<i64>,
+    cpus_request: Option<f64>,
+) -> Option<cluster_protocol::Resources> {
+    let base = sandbox.map(catalog::Sandbox::resources);
+    let memory_mb = memory_request_mb
+        .and_then(|m| u64::try_from(m).ok())
+        .or_else(|| base.as_ref().and_then(|r| r.memory_mb));
+    let cpus = cpus_request.or_else(|| base.as_ref().and_then(|r| r.cpus));
+    (memory_mb.is_some() || cpus.is_some())
+        .then_some(cluster_protocol::Resources { memory_mb, cpus })
+}
+
 impl AppState {
     pub async fn review_assignment(&self, job: review::ClaimedReview) -> Result<ReviewAssignment> {
         let task = db::get_task(&self.db, job.task_id)
@@ -130,19 +144,7 @@ impl AppState {
             }),
             _ => None,
         };
-        let mut resources = sandbox.as_ref().map(catalog::Sandbox::resources);
-        if task.memory_request_mb.is_some() || task.cpus_request.is_some() {
-            let memory_mb = task
-                .memory_request_mb
-                .map(|m| m as u64)
-                .or_else(|| resources.as_ref().map(|r| r.memory_mb));
-            let cpus = task
-                .cpus_request
-                .or_else(|| resources.as_ref().map(|r| r.cpus));
-            if let (Some(memory_mb), Some(cpus)) = (memory_mb, cpus) {
-                resources = Some(cluster_protocol::Resources { memory_mb, cpus });
-            }
-        }
+        let resources = task_resources(sandbox.as_ref(), task.memory_request_mb, task.cpus_request);
         Ok(Assignment {
             task_id: task.id,
             attempt: task.attempt,
@@ -709,6 +711,17 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use cluster_protocol::Activity;
+
+    #[test]
+    fn assignment_resources_keep_independent_overrides_without_sandbox() {
+        let memory_only = task_resources(None, Some(4096), None).unwrap();
+        assert_eq!(memory_only.memory_mb, Some(4096));
+        assert_eq!(memory_only.cpus, None);
+        let cpu_only = task_resources(None, None, Some(3.5)).unwrap();
+        assert_eq!(cpu_only.memory_mb, None);
+        assert_eq!(cpu_only.cpus, Some(3.5));
+        assert!(task_resources(None, None, None).is_none());
+    }
 
     #[test]
     fn formats_token_split_hit_rate_and_last_step() {

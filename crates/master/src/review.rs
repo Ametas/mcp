@@ -178,8 +178,8 @@ impl ClaimedReview {
     }
     pub fn resources(&self) -> Resources {
         Resources {
-            memory_mb: self.memory_mb as u64,
-            cpus: self.cpus,
+            memory_mb: Some(self.memory_mb as u64),
+            cpus: Some(self.cpus),
         }
     }
 }
