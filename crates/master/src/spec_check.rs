@@ -13,7 +13,8 @@ use crate::db::Db;
 use crate::key_check::{self, CheckRequest};
 
 const TIMEOUT_SECS: u64 = 60;
-const MAX_TOKENS: u32 = 1200;
+// Reasoning models spend part of this on thinking before the JSON answer.
+const MAX_TOKENS: u32 = 4000;
 const MAX_PROBLEMS: usize = 6;
 
 /// The system prompt for the spec checker. It is a const so tests can check
@@ -169,7 +170,6 @@ pub(crate) fn build_spec_request(
                 "instructions": SYSTEM_PROMPT,
                 "input": user,
                 "max_output_tokens": MAX_TOKENS,
-                "temperature": 0,
             })),
         },
         ApiFormat::Anthropic => CheckRequest {
@@ -568,7 +568,7 @@ mod tests {
         let chat_user = chat_body["messages"][1]["content"].as_str().unwrap();
         assert!(user_has_all(chat_body, chat_user));
         assert_eq!(chat_body["model"], "cheap");
-        assert_eq!(chat_body["max_tokens"], 1200);
+        assert_eq!(chat_body["max_tokens"], super::MAX_TOKENS);
         assert_eq!(chat_body["temperature"], 0);
         assert_eq!(chat_body["messages"][0]["role"], "system");
         assert_eq!(chat_body["messages"][0]["content"], SYSTEM_PROMPT);
@@ -592,8 +592,8 @@ mod tests {
         let responses_user = responses_body["input"].as_str().unwrap();
         assert!(user_has_all(responses_body, responses_user));
         assert_eq!(responses_body["instructions"], SYSTEM_PROMPT);
-        assert_eq!(responses_body["max_output_tokens"], 1200);
-        assert_eq!(responses_body["temperature"], 0);
+        assert_eq!(responses_body["max_output_tokens"], super::MAX_TOKENS);
+        assert!(responses_body.get("temperature").is_none());
         assert!(responses_body.get("response_format").is_none());
 
         let anthropic = build_spec_request(
@@ -615,7 +615,7 @@ mod tests {
         let anthropic_user = anthropic_body["messages"][0]["content"].as_str().unwrap();
         assert!(user_has_all(anthropic_body, anthropic_user));
         assert_eq!(anthropic_body["system"], SYSTEM_PROMPT);
-        assert_eq!(anthropic_body["max_tokens"], 1200);
+        assert_eq!(anthropic_body["max_tokens"], super::MAX_TOKENS);
         assert_eq!(anthropic_body["temperature"], 0);
         assert!(anthropic_body.get("response_format").is_none());
     }
