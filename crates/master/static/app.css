@@ -235,6 +235,7 @@ td.status-cell .badge, td .badge { white-space: nowrap; }
 td .actions { display: flex; gap: 6px; justify-content: flex-end; }
 .cell-title { font-weight: 560; }
 .cell-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.cell-sub .model-name { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .key-check { font-size: 12px; margin-top: 3px; }
 .key-check.ok { color: var(--ok); }
 .key-check.bad { color: var(--bad); }
