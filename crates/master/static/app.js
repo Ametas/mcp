@@ -372,7 +372,9 @@ $("review-close").addEventListener("click", () => $("reviewDialog").close());
 $("currencyForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target.elements;
-  await send("POST", "api/currency", { currency: f.currency.value }, $("currencyErr"), "Валюта сохранена");
+  const value = f.currency.value;
+  // Saved: let the next refresh show the server's (trimmed) value.
+  if (await send("POST", "api/currency", { currency: value }, $("currencyErr"), "Валюта сохранена")) f.currency.defaultValue = value;
 });
 $("reviewForm").addEventListener("submit", async e => {
   e.preventDefault();
@@ -424,7 +426,7 @@ function renderSummary(d) {
   const busy = online.reduce((a, w) => a + w.slots_busy, 0);
   const total = online.reduce((a, w) => a + w.slots_total, 0);
   $("summary").textContent =
-    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total} · сегодня ${esc(money(u.today.cost_usd, d.currency))}`;
+    `${online.length}/${d.workers.length} воркеров онлайн · агентов занято ${busy}/${total} · сегодня ${money(u.today.cost_usd, d.currency)}`;
   $("nav-workers").textContent = `${online.length}/${d.workers.length}`;
 }
 
@@ -986,7 +988,9 @@ function render(d) {
   // inputs keep focus, scroll position stays put).
   const cur = d.currency;
   const curInput = $("currency-input");
-  if (curInput && document.activeElement !== curInput) curInput.value = cur;
+  // Keep an unsaved edit: refresh the field only while it holds the saved value.
+  if (curInput && document.activeElement !== curInput && curInput.value === curInput.defaultValue) curInput.value = cur;
+  if (curInput) curInput.defaultValue = cur;
   const sections = {
     counts: [d.counts, d.tasks.length, state.taskFilter, cur],
     usage: [d.usage, cur],
