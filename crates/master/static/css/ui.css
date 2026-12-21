@@ -11,7 +11,7 @@
     color var(--d-1) var(--ease), filter var(--d-1) var(--ease), transform var(--d-1) var(--ease);
 }
 .btn { background: var(--accent); color: var(--fg-on-accent); }
-.btn:hover { background: var(--accent-strong); color: var(--fg); text-decoration: none; }
+.btn:hover { background: var(--accent-strong); text-decoration: none; }
 .btn-ghost { background: var(--surface-2); color: var(--fg); border-color: var(--line-2); }
 .btn-ghost:hover { background: var(--surface-3); border-color: var(--line-2); text-decoration: none; }
 .btn-ghost.danger { color: var(--bad); }
@@ -30,7 +30,7 @@
 .btn[aria-busy="true"]::after, .btn-ghost[aria-busy="true"]::after, .btn-danger[aria-busy="true"]::after {
   content: ""; position: absolute; width: 14px; height: 14px;
   border: 2px solid var(--fg); border-top-color: transparent;
-  border-radius: var(--r-full); animation: spin 0.8s linear infinite;
+  border-radius: var(--r-full);
 }
 .btn[aria-busy="true"]::after { border-color: var(--fg-on-accent); border-top-color: transparent; }
 .btn:disabled, .btn-ghost:disabled, .btn-danger:disabled { opacity: .55; cursor: default; transform: none; }
@@ -85,8 +85,6 @@
   background: currentColor;
 }
 .dot, .live-dot { display: inline-block; width: var(--s-2); height: var(--s-2); min-width: var(--s-2); flex: none; border-radius: var(--r-full); }
-@keyframes spin { to { transform: rotate(360deg); } }
-.spin { animation: spin 1.2s linear infinite; }
 
 /* ---- tables ---- */
 .table-wrap {
@@ -261,7 +259,7 @@ html[data-motion="on"] dialog[open] { transform: none; }
   html[data-motion="on"] dialog[open] { transform: scale(.96); }
 }
 dialog::backdrop {
-  background: var(--bg); backdrop-filter: blur(3px);
+  background: rgba(0, 0, 0, .65); backdrop-filter: blur(3px);
   opacity: 0;
   transition: opacity var(--d-2) var(--ease), overlay var(--d-2) allow-discrete, display var(--d-2) allow-discrete;
   transition-behavior: allow-discrete;
@@ -309,7 +307,6 @@ dialog .buttons .err { margin-right: auto; font-size: var(--t-xs); }
   padding: var(--s-2) var(--s-4); border-radius: var(--r-full); font-size: var(--t-s);
   box-shadow: var(--shadow); display: flex; align-items: center; gap: var(--s-2);
   max-width: calc(100vw - var(--s-5)); pointer-events: auto;
-  animation: toast-in var(--d-2) var(--ease);
 }
 .toast.ok { border-color: var(--ok); }
 .toast.bad { border-color: var(--bad); color: var(--fg); background: var(--surface-2); box-shadow: inset 3px 0 0 var(--bad), var(--shadow); border-radius: var(--r-m); }
@@ -320,6 +317,7 @@ dialog .buttons .err { margin-right: auto; font-size: var(--t-xs); }
 }
 .toast > button:hover { color: var(--fg); background: var(--surface-3); }
 .toast > button svg { width: 14px; height: 14px; }
+html[data-motion="on"] .toast { animation: toast-in var(--d-2) var(--ease); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 
 /* ---- empty states ---- */

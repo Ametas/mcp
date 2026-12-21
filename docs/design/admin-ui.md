@@ -114,6 +114,8 @@ export function render(d) {}     // на каждый ответ /api/overview, 
   --muted: #85858f;            /* не темнее: 4.5:1 на --surface */
   --accent: #4c8dff;
   --accent-soft: rgba(76, 141, 255, .14);
+  --accent-strong: #74a7ff;    /* наведение на акцентную кнопку */
+  --fg-on-accent: #000;
   --ok: #34d17a;    --ok-soft: rgba(52, 209, 122, .13);
   --warn: #f5b83d;  --warn-soft: rgba(245, 184, 61, .13);
   --bad: #ff5c5c;   --bad-soft: rgba(255, 92, 92, .13);

@@ -34,7 +34,8 @@ html[data-motion="on"] .pulse-dot { animation: pulse-dot 1.8s ease-in-out infini
 html[data-motion="on"] .dot.pulsing,
 html[data-motion="on"] .live-dot.pulsing { animation: dot-ring 1.8s ease-in-out infinite; }
 html[data-motion="on"] .spin { animation: spin 1.2s linear infinite; }
-html[data-motion="on"] .key-spin { animation: spin .8s linear infinite; }
+html[data-motion="on"] .key-spin,
+html[data-motion="on"] [aria-busy="true"]::after { animation: spin .8s linear infinite; }
 
 @keyframes enter-in {
   from { opacity: 0; transform: translateY(-6px); }
