@@ -49,7 +49,8 @@ crates/master/static/
   js/core.mjs           state, esc, форматирование, send, toast, иконки
   js/morph.mjs          morph: обновление DOM без перерисовки
   js/motion.mjs         режим анимаций, countTo, withTransition
-  js/ui.mjs             confirmDialog, openDialog, chipInput
+  js/ui.mjs             confirmDialog, openDialog
+  js/chips.mjs          chipInput
   js/overview.mjs       Обзор
   js/tasks.mjs          Задачи и события
   js/task.mjs           панель задачи
@@ -158,7 +159,7 @@ export function render(d) {}     // на каждый ответ /api/overview, 
 - **Карточка** `.card`: `--surface`, рамка 1 px `--line`, `--r-l`, отступ `--s-4`. Кликабельная при наведении получает фон `--surface-2` и рамку `--line-2`.
 - **Кнопки**: `.btn` (акцент), `.btn.ghost`, `.btn.danger`, размер `.sm`. Высота 36 px, у `.sm` 28 px, на касании зона нажатия не меньше 44 px. При нажатии `scale(.97)`. Пока идёт запрос — `aria-busy="true"`, кольцо вместо иконки, повторное нажатие не работает.
 - **Поле**: фон `--surface-2`, рамка `--line-2`, высота 38 px, `--r-s`. Подпись сверху, подсказка снизу `--muted`, ошибка снизу `--bad` вместо подсказки. Размер шрифта на телефоне 16 px, чтобы iOS не увеличивал страницу.
-- **Поле-чипы** `chipInput(el, {value, suggestions, placeholder, label})` в `ui.mjs`: значения показаны чипами с крестиком. Enter, запятая и вставка списка добавляют, Backspace в пустом поле удаляет последнее, подсказки берутся из `<datalist>`. Заменяет «модели через запятую».
+- **Поле-чипы** `chipInput(el, {value, suggestions, placeholder, label})` в `chips.mjs`: значения показаны чипами с крестиком. Enter, запятая и вставка списка добавляют, Backspace в пустом поле удаляет последнее, подсказки берутся из `<datalist>`. Заменяет «модели через запятую».
 - **Переключатель** `.switch`: `<input type="checkbox" role="switch">`, 40×24 px.
 - **Сегменты** `.segmented`: группа радиокнопок в одной капсуле, подложка выбранного пункта переезжает.
 - **Таблица** `.table`: без вертикальных линий, шапка `--t-xs` `--muted`, числа по правому краю, `font-variant-numeric: tabular-nums`. На экране до 700 px строки становятся карточками: `td` получает подпись из `data-label`.

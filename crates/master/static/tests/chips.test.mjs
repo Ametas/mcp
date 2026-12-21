@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseChips } from "../js/ui.mjs";
+import { parseChips } from "../js/chips.mjs";
 
 test("parseChips splits every separator", () => {
   assert.deepEqual(parseChips("a,b;c\nd"), ["a", "b", "c", "d"]);
@@ -70,7 +70,7 @@ function makeDom() {
 }
 
 test("chipInput markup, getter includes unconfirmed text, Enter commits without submit", async () => {
-  const { chipInput } = await import("../js/ui.mjs");
+  const { chipInput } = await import("../js/chips.mjs");
   const { document } = makeDom();
   const host = document.createElement("div");
   globalThis.document = document;
@@ -102,7 +102,7 @@ test("chipInput markup, getter includes unconfirmed text, Enter commits without 
 });
 
 test("chipInput notifies on unconfirmed edits and keeps setter silent", async () => {
-  const { chipInput } = await import("../js/ui.mjs");
+  const { chipInput } = await import("../js/chips.mjs");
   const { document } = makeDom();
   const host = document.createElement("div");
   globalThis.document = document;
