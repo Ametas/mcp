@@ -332,29 +332,6 @@ function closePopover(node) {
   else pop.removeAttribute("open");
 }
 
-function placeMenu(pop) {
-  const btn = document.querySelector(`[popovertarget="${pop.id}"]`);
-  if (!btn) return;
-  const r = btn.getBoundingClientRect();
-  const width = pop.offsetWidth || 180;
-  const height = pop.offsetHeight || 0;
-  const margin = 8;
-  const left = Math.max(margin, Math.min(window.innerWidth - width - margin, r.right - width));
-  const below = r.bottom + 4;
-  const top = below + height > window.innerHeight - margin
-    ? Math.max(margin, r.top - height - 4)
-    : below;
-  pop.style.left = `${left}px`;
-  pop.style.top = `${top}px`;
-}
-
-function repositionMenus(root) {
-  if (!root || typeof root.querySelectorAll !== "function") return;
-  for (const pop of root.querySelectorAll(".sb-menu[popover]")) {
-    if (typeof pop.matches === "function" && pop.matches(":popover-open")) placeMenu(pop);
-  }
-}
-
 function buildHtml(b, now) {
   const cls = b.state === "ready" ? "s-merged" : b.state === "building" ? "s-running" : "s-failed";
   const mark = b.state === "ready" ? ICON.check : b.state === "building" ? ICON.hammer : ICON.x;
@@ -445,7 +422,6 @@ export function renderSandboxes(d) {
     ? d.sandboxes.map((s, i) => sandboxCard(s, d, i, now)).join("")
     : `<div class="empty-state" data-key="sandboxes-empty">${ICON.alert}<p>Песочниц нет. Добавь хотя бы одну: образ агента и модели, которые в нём доступны.</p></div>`;
   morph(el, html);
-  repositionMenus(el);
   if ($("sbDialog")?.open) updateFitsHint();
 }
 
@@ -595,12 +571,6 @@ export function mount(root) {
       return;
     }
   });
-  document.addEventListener("toggle", e => {
-    const el = e.target;
-    if (!el || !el.matches || !el.matches(".sb-menu[popover]")) return;
-    const open = e.newState ? e.newState === "open" : el.matches(":popover-open");
-    if (open) placeMenu(el);
-  }, true);
 }
 
 export function render(d) {

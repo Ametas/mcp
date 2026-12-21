@@ -148,7 +148,7 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
 input[type=number] { font-variant-numeric: tabular-nums; }
 
 /* ---- fields ---- */
-.field { display: grid; gap: var(--s-1); min-width: 0; }
+.field { display: grid; align-content: start; gap: var(--s-1); min-width: 0; }
 .field > label, .field > .label { font-size: var(--t-xs); color: var(--fg-2); font-weight: 560; }
 .field input, .field select, .field textarea { width: 100%; }
 .field .hint { font-size: var(--t-xs); color: var(--muted); margin: 0; }
