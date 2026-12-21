@@ -1,3 +1,4 @@
+import { confirmDialog } from "./ui.mjs";
 import {
   $, esc, tok, money, secs, gb, time, dateTime, cacheHit, usageSplit, liveUsage, idleSec,
   LABEL, ICON, state, toast, send, scanTimes, copyText,
@@ -277,7 +278,13 @@ export function renderDrawer(t) {
   scanTimes($("drawer-body"));
   const cancel = $("cancel-task");
   if (cancel) cancel.addEventListener("click", async () => {
-    if (!confirm(`Отменить задачу #${t.id} «${t.title}»? Агент будет остановлен, PR закроется.`)) return;
+    const okConfirm = await confirmDialog({
+      title: `Отменить задачу #${t.id}?`,
+      text: `«${t.title}». Агент будет остановлен, PR закроется.`,
+      action: "Отменить задачу",
+      danger: true,
+    });
+    if (!okConfirm) return;
     const ok = await send("POST", `api/tasks/${t.id}/cancel`, null, null, `Задача #${t.id} отменена`);
     if (ok) loadDrawer(t.id, true);
   });

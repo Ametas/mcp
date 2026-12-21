@@ -143,6 +143,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../static/js/ui.mjs"),
     ),
     (
+        "js/chips.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/chips.mjs"),
+    ),
+    (
         "css/base.css",
         "text/css; charset=utf-8",
         include_str!("../static/css/base.css"),

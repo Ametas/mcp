@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { esc, secs, tok, money, cacheHit, idleSec } from "../js/core.mjs";
+import { esc, secs, tok, money, cacheHit, idleSec, errorText } from "../js/core.mjs";
 
 test("esc escapes HTML special characters", () => {
   assert.equal(esc(`<a href="x">&'`), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
@@ -55,4 +55,14 @@ test("idleSec normalizes idle seconds and last event time", () => {
   assert.equal(idleSec({ last_event_unix: 200 }, 130), 0);
   assert.equal(idleSec({}), null);
   assert.equal(idleSec({ last_event_unix: 100 }, "not a date"), null);
+});
+
+test("errorText reads server errors", () => {
+  assert.equal(errorText(400, "Bad Request", '{"error": "плохой ключ"}'), "плохой ключ");
+  assert.equal(errorText(400, "Bad Request", '{"detail": "нет"}'), '{"detail": "нет"}');
+  assert.equal(errorText(422, "Unprocessable Entity", "  модель не найдена  "), "модель не найдена");
+  assert.equal(errorText(500, "Internal Server Error", "<html><body>oops</body></html>"), "500 Internal Server Error");
+  assert.equal(errorText(404, "Not Found", ""), "404 Not Found");
+  assert.equal(errorText(400, "Bad Request", "   \n "), "400 Bad Request");
+  assert.equal(errorText(400, "Bad Request", "x".repeat(1000)).length, 300);
 });

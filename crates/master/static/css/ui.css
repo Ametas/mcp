@@ -44,10 +44,6 @@
 .badge .dot { margin: 0; width: 6px; height: 6px; }
 .badge.soft { background: rgba(255, 255, 255, .04); }
 .dot, .live-dot { display: inline-block; width: 8px; height: 8px; min-width: 8px; flex: none; border-radius: 50%; }
-.dot.pulsing, .live-dot.pulsing { animation: dot-ring 1.8s ease-in-out infinite; }
-@keyframes dot-ring { 0%, 100% { box-shadow: 0 0 0 0 rgba(48, 209, 88, 0); } 50% { box-shadow: 0 0 0 3px rgba(48, 209, 88, .35); } }
-@keyframes spin { to { transform: rotate(360deg); } }
-.spin { animation: spin 1.2s linear infinite; }
 
 /* ---- tables ---- */
 .table-wrap { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
