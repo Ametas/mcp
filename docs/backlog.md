@@ -327,6 +327,82 @@ tasks without a sandbox; nothing in the UI says so.
 
 ---
 
+## 8. Пред-ревью отдельной моделью на сервере мастера
+
+Чтобы оркестратор (дорогая квота) смотрел только задачи, которые уже прошли дешёвое ревью.
+Ревьюер — отдельный воркер на сервере мастера (8 ГБ, из них 3–4 заняты постоянно):
+`role = "reviewer"`, 1 слот, `reserve_mb ≈ 5000`, контейнер 1.5 ГБ / 1 CPU, та же песочница
+(образ), сборок не запускает. Модель ревьюера другой семьи, чем у кодера (например GPT 6.2 Sol).
+
+**title:** Pre-review: a cheaper reviewer model checks each finished task before the orchestrator
+
+**spec:**
+
+Today every finished task goes straight to `review` and the orchestrator reviews it, often
+sending it back for issues a checklist would catch. Add an automatic pre-review stage run by a
+separate reviewer worker with its own model.
+
+Flow (master, `db.rs`/`service.rs`/`worker_api.rs`):
+- When a coder run reports `Pushed` with verification passed (or no verify_cmd), the task goes to
+  a new status `pre_review` instead of `review`, and a review job is queued for
+  (task, iteration, head_sha). New table `reviews` (migration): id, task_id, iteration,
+  head_sha, status (queued/running/done/failed), worker, lease_until, attempt, verdict,
+  summary, findings JSONB, model, usage JSONB, created/started/finished.
+- When the verification failed: no reviewer; the task is sent back automatically once with the
+  verify output as feedback (like `request_changes`), and only a second failure goes to `review`.
+- Verdict `approve` → status `review`. Verdict `changes` with at least one finding of severity
+  `blocker` or `major` → automatic `request_changes` with the findings as feedback (iteration+1),
+  at most `review.max_rounds` times (setting, default 2); after that → `review` with a note
+  "ревьюер не одобрил после N кругов". Minor findings never send the task back; they are shown to
+  the orchestrator.
+- No reviewer worker online, or the review job not finished within `review.timeout_min`
+  (default 20) → `review` with a note "пред-ревью пропущено: …". Reviews are optional: the
+  setting `review.enabled` (default false) and a per-task `submit_task(review: false)` skip it.
+- `wait_tasks` and `list_tasks` treat `pre_review` as still in progress; `get_task` and the admin
+  drawer show the reviewer's verdict, summary and findings for each iteration.
+- Settings (admin, like currency): enabled, max_rounds, timeout_min, the reviewer model (one of
+  the keys' models; it uses that key and its concurrency limit), memory_mb (default 1536) and
+  cpus (default 1) of the reviewer container.
+
+Claiming (protocol + `worker_api.rs`): the worker config gets `role = "coder" | "reviewer"`
+(default coder), sent in the heartbeat and the claim. Coders never get review jobs; reviewers only
+get review jobs (`ReviewAssignment`: repo, branch, base_branch, head_sha, task title/spec/
+acceptance, the coder's report and diff stat, model endpoint, sandbox image, resources). Leases,
+the reaper and cancellation work as for tasks.
+
+Reviewer run (worker, `runner.rs`): clone, check out `head_sha`, run the agent in the sandbox image
+with the review prompt and the reviewer's resources; no commit, no push, no verify; the workspace
+is deleted afterwards. The agent writes `.cluster/review.json`:
+`{"verdict":"approve|changes","summary":"…","findings":[{"severity":"blocker|major|minor","file":"…","line":0,"issue":"…","fix":"…"}]}`.
+Missing or invalid JSON → the job fails once and is retried; a second failure skips pre-review
+(note in the task). Usage and token stats are recorded like for coder runs.
+
+Review prompt (`crates/master/prompts/reviewer.md`, plus an optional per-sandbox
+"чек-лист ревью" field in the admin, appended to it): review only the diff
+`git diff origin/<base>...HEAD` against the spec and acceptance; read files in parts; do not
+build or run tests (they already ran; memory is tight); report concrete, verifiable problems with
+file and line, no style nitpicks; approve when nothing blocking is found. Built-in checklist:
+the heartbeat and other periodic loops never await Docker, network or git without a timeout;
+new protocol fields have `#[serde(default)]`; everything rendered in the admin goes through
+`esc`; git that may fetch from the remote (partial clone) runs with credentials; containers
+started by the worker are labelled and cleaned up; no secrets in logs or reports; tests cover the
+acceptance criteria and are deterministic.
+
+**acceptance:**
+
+- Tests for the state machine: approve → review; changes(major) → automatic request_changes and
+  back to pre_review after the next run; minor-only → review; max_rounds reached → review with
+  note; verify failed → one automatic retry; no reviewer / timeout → review with note; disabled →
+  review directly.
+- Claim tests: a coder never gets a review job and a reviewer never gets a task.
+- Unit tests for parsing review.json (valid, invalid, missing fields).
+- `get_task` and the admin show verdicts and findings; docs/INSTALL.md describes installing a
+  reviewer worker on the master server (role, reserve_mb, one slot).
+
+**verify_cmd:** the common check above, plus `node --check crates/master/static/app.js`.
+
+---
+
 ## Потом
 
 - (перенесено в задачу 6)
