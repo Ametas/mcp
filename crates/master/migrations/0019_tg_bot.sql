@@ -7,5 +7,16 @@ CREATE TABLE tg_chats (
 
 CREATE TABLE tg_task_status (
     task_id BIGINT PRIMARY KEY,
-    status TEXT NOT NULL
+    status TEXT NOT NULL,
+    iteration INT NOT NULL DEFAULT 1
+);
+
+CREATE TABLE tg_pending_notices (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    iteration INT NOT NULL,
+    status TEXT NOT NULL,
+    chat_id BIGINT NOT NULL,
+    html TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

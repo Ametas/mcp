@@ -26,6 +26,11 @@ const POLL_TIMEOUT_SEC: u64 = 30;
 const API_TIMEOUT_SEC: u64 = 15;
 const TICK_SEC: u64 = 10;
 const HIDE_OLD_TEXT: &str = "Сообщение старше 48 часов, удалите его вручную";
+const ANCHOR_FIELD_CAP: usize = 32;
+const NOTICE_TITLE_CAP: usize = 256;
+const NOTICE_REASON_CAP: usize = 3000;
+const NOTICE_SHORT_CAP: usize = 128;
+const NOTICE_URL_CAP: usize = 256;
 
 pub fn spawn(st: AppState, shutdown: CancellationToken) {
     let Some(tg) = &st.cfg.telegram else {
@@ -46,6 +51,7 @@ pub fn spawn(st: AppState, shutdown: CancellationToken) {
         offline_sec: st.cfg.worker_offline_sec,
         locks: StdMutex::new(HashMap::new()),
         rate_until: StdMutex::new(HashMap::new()),
+        last_edit_attempt: StdMutex::new(HashMap::new()),
     });
     tracing::info!("telegram bot: polling started");
     tokio::spawn(updates_loop(bot.clone(), shutdown.clone()));
@@ -53,10 +59,57 @@ pub fn spawn(st: AppState, shutdown: CancellationToken) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ApiErrorKind {
+    NotModified,
+    MessageNotFound,
+    MessageCantBeEdited,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ApiError {
+    method: String,
     error_code: i64,
-    description: String,
     retry_after: Option<i64>,
+    kind: ApiErrorKind,
+}
+
+impl ApiError {
+    fn from_response(method: &str, value: &Value) -> Self {
+        let description = value
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let kind = if description.contains("message is not modified") {
+            ApiErrorKind::NotModified
+        } else if description.contains("message to edit not found") {
+            ApiErrorKind::MessageNotFound
+        } else if description.contains("message can't be edited") {
+            ApiErrorKind::MessageCantBeEdited
+        } else {
+            ApiErrorKind::Other
+        };
+        Self {
+            method: method.to_string(),
+            error_code: value.get("error_code").and_then(Value::as_i64).unwrap_or(0),
+            retry_after: value
+                .pointer("/parameters/retry_after")
+                .and_then(Value::as_i64),
+            kind,
+        }
+    }
+
+    fn is_not_modified(&self) -> bool {
+        self.kind == ApiErrorKind::NotModified
+    }
+
+    fn is_anchor_gone(&self) -> bool {
+        matches!(
+            self.kind,
+            ApiErrorKind::MessageNotFound | ApiErrorKind::MessageCantBeEdited
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +124,7 @@ impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CallError::Api(e) => {
-                write!(f, "telegram API error {}: {}", e.error_code, e.description)
+                write!(f, "telegram API error in {}: {}", e.method, e.error_code)
             }
             CallError::Transport(s) | CallError::Protocol(s) => f.write_str(s),
             CallError::RateLimited => f.write_str("rate limited"),
@@ -79,12 +132,17 @@ impl fmt::Display for CallError {
     }
 }
 
-fn format_transport_error(err: reqwest::Error) -> String {
-    err.without_url().to_string()
+fn parse_api_response(method: &str, value: Value) -> Result<Value, CallError> {
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if ok {
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(CallError::Api(ApiError::from_response(method, &value)))
+    }
 }
 
-fn is_rate_error(err: &CallError) -> bool {
-    matches!(err, CallError::Api(e) if e.error_code == 429)
+fn format_transport_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
 }
 
 struct TelegramApi {
@@ -127,25 +185,7 @@ impl TelegramApi {
             .map_err(|e| CallError::Transport(format_transport_error(e)))?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|e| CallError::Protocol(format!("{method}: bad JSON response: {e}")))?;
-        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        if ok {
-            Ok(value.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            let error_code = value.get("error_code").and_then(Value::as_i64).unwrap_or(0);
-            let description = value
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let retry_after = value
-                .pointer("/parameters/retry_after")
-                .and_then(Value::as_i64);
-            Err(CallError::Api(ApiError {
-                error_code,
-                description,
-                retry_after,
-            }))
-        }
+        parse_api_response(method, value)
     }
 
     async fn get_updates(&self, offset: i64) -> Result<Vec<Update>, CallError> {
@@ -285,6 +325,7 @@ struct TransitionTask {
     id: i64,
     title: String,
     status: String,
+    iteration: i32,
     worker: Option<String>,
     model: Option<String>,
     key_name: Option<String>,
@@ -295,6 +336,13 @@ struct TransitionTask {
     review_note: Option<String>,
 }
 
+#[derive(Debug, FromRow)]
+struct PendingNotice {
+    id: i64,
+    chat_id: i64,
+    html: String,
+}
+
 struct Bot {
     db: Db,
     api: TelegramApi,
@@ -303,6 +351,7 @@ struct Bot {
     offline_sec: i64,
     locks: StdMutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
     rate_until: StdMutex<HashMap<i64, Instant>>,
+    last_edit_attempt: StdMutex<HashMap<i64, Instant>>,
 }
 
 impl Bot {
@@ -345,6 +394,23 @@ impl Bot {
         }
     }
 
+    async fn wait_cooldown(&self, chat_id: i64) {
+        loop {
+            let until = self
+                .rate_until
+                .lock()
+                .expect("rate limit map poisoned")
+                .get(&chat_id)
+                .copied();
+            match until {
+                Some(until) if Instant::now() < until => {
+                    tokio::time::sleep(until - Instant::now()).await;
+                }
+                _ => return,
+            }
+        }
+    }
+
     async fn send_rich(
         &self,
         chat_id: i64,
@@ -358,35 +424,89 @@ impl Bot {
             .send_rich_message(chat_id, html, disable_notification, reply_markup)
             .await;
         self.note_rate_limit(Some(chat_id), &res);
-        let value = res?;
+        let value = match res {
+            Ok(value) => value,
+            Err(CallError::Api(e)) if e.error_code == 429 => return Err(CallError::RateLimited),
+            Err(e) => return Err(e),
+        };
         value
             .get("message_id")
             .and_then(Value::as_i64)
             .ok_or_else(|| CallError::Protocol("sendRichMessage: no message_id".into()))
     }
 
+    async fn send_rich_retry(
+        &self,
+        chat_id: i64,
+        html: &str,
+        disable_notification: bool,
+        reply_markup: Option<Value>,
+    ) -> Result<i64, CallError> {
+        loop {
+            self.wait_cooldown(chat_id).await;
+            match self
+                .send_rich(chat_id, html, disable_notification, reply_markup.clone())
+                .await
+            {
+                Err(CallError::RateLimited) => continue,
+                other => return other,
+            }
+        }
+    }
+
     async fn edit_text(&self, chat_id: i64, message_id: i64, html: &str) -> Result<(), CallError> {
         self.check_rate(chat_id)?;
         let res = self.api.edit_message_text(chat_id, message_id, html).await;
         self.note_rate_limit(Some(chat_id), &res);
-        res.map(|_| ())
+        match res {
+            Ok(_) => Ok(()),
+            Err(CallError::Api(e)) if e.error_code == 429 => Err(CallError::RateLimited),
+            Err(e) => Err(e),
+        }
     }
 
     async fn delete_msg(&self, chat_id: i64, message_id: i64) -> Result<(), CallError> {
         self.check_rate(chat_id)?;
         let res = self.api.delete_message(chat_id, message_id).await;
         self.note_rate_limit(Some(chat_id), &res);
-        res.map(|_| ())
+        match res {
+            Ok(_) => Ok(()),
+            Err(CallError::Api(e)) if e.error_code == 429 => Err(CallError::RateLimited),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn delete_msg_retry(&self, chat_id: i64, message_id: i64) -> Result<(), CallError> {
+        loop {
+            self.wait_cooldown(chat_id).await;
+            match self.delete_msg(chat_id, message_id).await {
+                Err(CallError::RateLimited) => continue,
+                other => return other,
+            }
+        }
     }
 
     async fn answer_cb(&self, id: &str, text: Option<&str>, chat_id: Option<i64>) {
-        let res = self.api.answer_callback_query(id, text).await;
-        self.note_rate_limit(chat_id, &res);
-        if let Err(e) = res
-            && !matches!(e, CallError::RateLimited)
-            && !is_rate_error(&e)
-        {
-            tracing::warn!("telegram bot: answerCallbackQuery: {e}");
+        loop {
+            if let Some(chat_id) = chat_id {
+                self.wait_cooldown(chat_id).await;
+            }
+            let res = self.api.answer_callback_query(id, text).await;
+            self.note_rate_limit(chat_id, &res);
+            match res {
+                Ok(_) => return,
+                Err(CallError::Api(e)) if e.error_code == 429 => {
+                    if chat_id.is_none() {
+                        let wait = e.retry_after.unwrap_or(1).max(1) as u64;
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                }
+                Err(CallError::RateLimited) => {}
+                Err(e) => {
+                    tracing::warn!("telegram bot: answerCallbackQuery: {e}");
+                    return;
+                }
+            }
         }
     }
 
@@ -428,9 +548,7 @@ impl Bot {
     async fn handle_start(&self, chat_id: i64, message_id: i64) {
         let lock = self.chat_lock(chat_id);
         let _guard = lock.lock().await;
-        if let Err(e) = self.delete_msg(chat_id, message_id).await
-            && !matches!(e, CallError::RateLimited)
-        {
+        if let Err(e) = self.delete_msg_retry(chat_id, message_id).await {
             tracing::warn!("telegram bot: deleting /start in chat {chat_id}: {e}");
         }
         let old = match load_chat(&self.db, chat_id).await {
@@ -441,8 +559,7 @@ impl Bot {
             }
         };
         if let Some(old_id) = old
-            && let Err(e) = self.delete_msg(chat_id, old_id).await
-            && !matches!(e, CallError::RateLimited)
+            && let Err(e) = self.delete_msg_retry(chat_id, old_id).await
         {
             tracing::warn!("telegram bot: deleting old anchor in chat {chat_id}: {e}");
         }
@@ -454,16 +571,14 @@ impl Bot {
             }
         };
         let html = render_anchor(&data);
-        match self.send_rich(chat_id, &html, true, None).await {
+        match self.send_rich_retry(chat_id, &html, true, None).await {
             Ok(new_id) => {
                 if let Err(e) = set_anchor(&self.db, chat_id, new_id, &html).await {
                     tracing::warn!("telegram bot: saving anchor for chat {chat_id}: {e}");
                 }
             }
             Err(e) => {
-                if !matches!(e, CallError::RateLimited) && !is_rate_error(&e) {
-                    tracing::warn!("telegram bot: sending anchor in chat {chat_id}: {e}");
-                }
+                tracing::warn!("telegram bot: sending anchor in chat {chat_id}: {e}");
                 if let Err(e) = clear_anchor(&self.db, chat_id).await {
                     tracing::warn!("telegram bot: clearing anchor for chat {chat_id}: {e}");
                 }
@@ -474,9 +589,7 @@ impl Bot {
     async fn delete_incoming(&self, chat_id: i64, message_id: i64) {
         let lock = self.chat_lock(chat_id);
         let _guard = lock.lock().await;
-        if let Err(e) = self.delete_msg(chat_id, message_id).await
-            && !matches!(e, CallError::RateLimited)
-        {
+        if let Err(e) = self.delete_msg_retry(chat_id, message_id).await {
             tracing::warn!("telegram bot: deleting message in chat {chat_id}: {e}");
         }
     }
@@ -492,15 +605,32 @@ impl Bot {
             self.answer_cb(&cb.id, None, Some(chat_id)).await;
             return;
         }
-        let lock = self.chat_lock(chat_id);
-        let _guard = lock.lock().await;
-        match self.delete_msg(chat_id, message_id).await {
+        let res = {
+            let lock = self.chat_lock(chat_id);
+            let _guard = lock.lock().await;
+            self.delete_msg_retry(chat_id, message_id).await
+        };
+        match res {
             Ok(()) => self.answer_cb(&cb.id, None, Some(chat_id)).await,
-            Err(CallError::RateLimited) => self.answer_cb(&cb.id, None, Some(chat_id)).await,
             Err(e) => {
                 tracing::warn!("telegram bot: deleting notice in chat {chat_id}: {e}");
                 self.answer_cb(&cb.id, Some(HIDE_OLD_TEXT), Some(chat_id))
                     .await;
+            }
+        }
+    }
+
+    fn allow_edit(&self, chat_id: i64) -> bool {
+        let mut map = self
+            .last_edit_attempt
+            .lock()
+            .expect("edit attempt map poisoned");
+        let now = Instant::now();
+        match map.get(&chat_id) {
+            Some(last) if now.duration_since(*last) < Duration::from_secs(TICK_SEC) => false,
+            _ => {
+                map.insert(chat_id, now);
+                true
             }
         }
     }
@@ -511,6 +641,9 @@ impl Bot {
         }
         if let Err(e) = self.process_transitions().await {
             tracing::warn!("telegram bot: task transitions: {e}");
+        }
+        if let Err(e) = self.deliver_pending_notices().await {
+            tracing::warn!("telegram bot: delivering notices: {e}");
         }
     }
 
@@ -571,18 +704,19 @@ impl Bot {
             })
             .collect();
 
-        let mut recent = Vec::new();
-        for status in ["merged", "failed", "cancelled"] {
-            recent.extend(db::list_tasks(&self.db, Some(status), 5).await?);
-        }
-        recent.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
-        recent.truncate(5);
-        let recent = recent
+        let recent_rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT id, title, status FROM tasks \
+             WHERE status IN ('merged', 'failed', 'cancelled') \
+             ORDER BY finished_at DESC NULLS LAST, id DESC LIMIT 5",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        let recent = recent_rows
             .into_iter()
-            .map(|t| AnchorTask {
-                id: t.id,
-                title: t.title,
-                status: t.status,
+            .map(|(id, title, status)| AnchorTask {
+                id,
+                title,
+                status,
                 worker: None,
                 steps: None,
                 phase: None,
@@ -611,8 +745,11 @@ impl Bot {
         }
         let data = self.build_anchor_data().await?;
         let html = render_anchor(&data);
-        let new_key = anchor_key(&html);
+        let new_key = anchor_key(&html).to_string();
         for chat in chats {
+            if !self.allowed.contains(&chat.chat_id) {
+                continue;
+            }
             if chat.anchor_message_id.is_none() {
                 continue;
             }
@@ -629,44 +766,24 @@ impl Bot {
             if new_key == old_key {
                 continue;
             }
+            if !self.allow_edit(chat_id) {
+                continue;
+            }
             match self.edit_text(chat_id, message_id, &html).await {
                 Ok(()) => save_render(&self.db, chat_id, &html).await?,
                 Err(CallError::RateLimited) => {}
                 Err(CallError::Api(e)) => {
-                    let desc = e.description.to_ascii_lowercase();
-                    if desc.contains("message is not modified") {
+                    if e.is_not_modified() {
                         save_render(&self.db, chat_id, &html).await?;
-                    } else if desc.contains("message to edit not found")
-                        || desc.contains("message can't be edited")
-                    {
+                    } else if e.is_anchor_gone() {
                         clear_anchor(&self.db, chat_id).await?;
                     } else if e.error_code == 400 {
-                        if let Err(de) = self.delete_msg(chat_id, message_id).await
-                            && !matches!(de, CallError::RateLimited)
-                        {
-                            tracing::warn!(
-                                "telegram bot: deleting old anchor in chat {chat_id}: {de}"
-                            );
-                        }
-                        match self.send_rich(chat_id, &html, true, None).await {
-                            Ok(new_id) => {
-                                set_anchor(&self.db, chat_id, new_id, &html).await?;
-                            }
-                            Err(CallError::RateLimited) => {
-                                clear_anchor(&self.db, chat_id).await?;
-                            }
-                            Err(se) => {
-                                tracing::warn!(
-                                    "telegram bot: sending anchor in chat {chat_id}: {se}"
-                                );
-                                clear_anchor(&self.db, chat_id).await?;
-                            }
-                        }
+                        self.replace_anchor(chat_id, message_id, &html).await?;
                     } else {
                         tracing::warn!(
-                            "telegram bot: editing anchor in chat {chat_id}: telegram API error {}: {}",
-                            e.error_code,
-                            e.description
+                            "telegram bot: editing anchor in chat {chat_id}: telegram API error in {}: {}",
+                            e.method,
+                            e.error_code
                         );
                     }
                 }
@@ -678,57 +795,165 @@ impl Bot {
         Ok(())
     }
 
-    async fn process_transitions(&self) -> sqlx::Result<()> {
-        let has_statuses: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tg_task_status)")
-            .fetch_one(&self.db)
-            .await?;
-        if !has_statuses {
-            sqlx::query(
-                "INSERT INTO tg_task_status (task_id, status) SELECT id, status FROM tasks \
-                 ON CONFLICT (task_id) DO UPDATE SET status = EXCLUDED.status",
-            )
-            .execute(&self.db)
-            .await?;
+    async fn replace_anchor(&self, chat_id: i64, old_id: i64, html: &str) -> sqlx::Result<()> {
+        if self.check_rate(chat_id).is_err() {
             return Ok(());
         }
-        let tasks: Vec<TransitionTask> = sqlx::query_as(
-            "SELECT t.id, t.title, t.status, t.worker, t.model, \
-                (SELECT k.name FROM provider_keys k WHERE k.id = t.key_id) AS key_name, \
-                t.report, t.pr_url, t.pr_number, t.failure_reason, t.review_note \
-             FROM tasks t WHERE t.updated_at > now() - interval '24 hours' ORDER BY t.id",
-        )
-        .fetch_all(&self.db)
-        .await?;
-        if tasks.is_empty() {
-            return Ok(());
-        }
-        let stored_rows: Vec<(i64, String)> =
-            sqlx::query_as("SELECT task_id, status FROM tg_task_status")
-                .fetch_all(&self.db)
-                .await?;
-        let stored: HashMap<i64, String> = stored_rows.into_iter().collect();
-        let current: Vec<(i64, String)> = tasks.iter().map(|t| (t.id, t.status.clone())).collect();
-        let plan = plan_transitions(&current, &stored, false);
-        let by_id: HashMap<i64, &TransitionTask> = tasks.iter().map(|t| (t.id, t)).collect();
-        for (id, status) in plan.updates {
-            if notify_status(&status)
-                && let Some(task) = by_id.get(&id)
-            {
-                self.send_notice(task).await;
+        match self.delete_msg(chat_id, old_id).await {
+            Ok(()) => {}
+            Err(CallError::RateLimited) => return Ok(()),
+            Err(e) => {
+                tracing::warn!("telegram bot: deleting old anchor in chat {chat_id}: {e}");
             }
-            sqlx::query(
-                "INSERT INTO tg_task_status (task_id, status) VALUES ($1,$2) \
-                 ON CONFLICT (task_id) DO UPDATE SET status = EXCLUDED.status",
-            )
-            .bind(id)
-            .bind(&status)
-            .execute(&self.db)
-            .await?;
+        }
+        match self.send_rich_retry(chat_id, html, true, None).await {
+            Ok(new_id) => {
+                set_anchor(&self.db, chat_id, new_id, html).await?;
+            }
+            Err(e) => {
+                tracing::warn!("telegram bot: sending anchor in chat {chat_id}: {e}");
+                clear_anchor(&self.db, chat_id).await?;
+            }
         }
         Ok(())
     }
 
-    async fn send_notice(&self, task: &TransitionTask) {
+    async fn process_transitions(&self) -> sqlx::Result<()> {
+        let stored_rows: Vec<(i64, String, i32)> =
+            sqlx::query_as("SELECT task_id, status, iteration FROM tg_task_status")
+                .fetch_all(&self.db)
+                .await?;
+        let seed = stored_rows.is_empty();
+        let sql = if seed {
+            "SELECT t.id, t.title, t.status, t.iteration, t.worker, t.model, \
+                (SELECT k.name FROM provider_keys k WHERE k.id = t.key_id) AS key_name, \
+                t.report, t.pr_url, t.pr_number, t.failure_reason, t.review_note \
+             FROM tasks t ORDER BY t.id"
+        } else {
+            "SELECT t.id, t.title, t.status, t.iteration, t.worker, t.model, \
+                (SELECT k.name FROM provider_keys k WHERE k.id = t.key_id) AS key_name, \
+                t.report, t.pr_url, t.pr_number, t.failure_reason, t.review_note \
+             FROM tasks t WHERE t.updated_at > now() - interval '24 hours' ORDER BY t.id"
+        };
+        let tasks: Vec<TransitionTask> = sqlx::query_as(sql).fetch_all(&self.db).await?;
+        if tasks.is_empty() && seed {
+            return Ok(());
+        }
+        let stored: HashMap<i64, (String, i32)> = stored_rows
+            .into_iter()
+            .map(|(id, status, iteration)| (id, (status, iteration)))
+            .collect();
+        let current: Vec<(i64, String, i32)> = tasks
+            .iter()
+            .map(|t| (t.id, t.status.clone(), t.iteration))
+            .collect();
+        let plan = plan_transitions(&current, &stored, seed);
+        if plan.updates.is_empty() {
+            return Ok(());
+        }
+        let by_id: HashMap<i64, &TransitionTask> = tasks.iter().map(|t| (t.id, t)).collect();
+        let mut pending: Vec<(i64, i32, String, i64, String)> = Vec::new();
+        if !plan.notices.is_empty() {
+            let chats: Vec<i64> =
+                sqlx::query_scalar("SELECT chat_id FROM tg_chats ORDER BY chat_id")
+                    .fetch_all(&self.db)
+                    .await?;
+            let chats: Vec<i64> = chats
+                .into_iter()
+                .filter(|chat_id| self.allowed.contains(chat_id))
+                .collect();
+            if !chats.is_empty() {
+                for id in &plan.notices {
+                    if let Some(task) = by_id.get(id) {
+                        let html = self.build_notice_html(task).await;
+                        for &chat_id in &chats {
+                            pending.push((
+                                task.id,
+                                task.iteration,
+                                task.status.clone(),
+                                chat_id,
+                                html.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut tx = self.db.begin().await?;
+        for (id, status, iteration) in plan.updates {
+            sqlx::query(
+                "INSERT INTO tg_task_status (task_id, status, iteration) VALUES ($1,$2,$3) \
+                 ON CONFLICT (task_id) DO UPDATE SET status = EXCLUDED.status, \
+                 iteration = EXCLUDED.iteration",
+            )
+            .bind(id)
+            .bind(&status)
+            .bind(iteration)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (task_id, iteration, status, chat_id, html) in pending {
+            sqlx::query(
+                "INSERT INTO tg_pending_notices (task_id, iteration, status, chat_id, html) \
+                 VALUES ($1,$2,$3,$4,$5)",
+            )
+            .bind(task_id)
+            .bind(iteration)
+            .bind(&status)
+            .bind(chat_id)
+            .bind(&html)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn deliver_pending_notices(&self) -> sqlx::Result<()> {
+        let rows: Vec<PendingNotice> =
+            sqlx::query_as("SELECT id, chat_id, html FROM tg_pending_notices ORDER BY id")
+                .fetch_all(&self.db)
+                .await?;
+        for row in rows {
+            if !self.allowed.contains(&row.chat_id) {
+                sqlx::query("DELETE FROM tg_pending_notices WHERE id = $1")
+                    .bind(row.id)
+                    .execute(&self.db)
+                    .await?;
+                continue;
+            }
+            let res = {
+                let lock = self.chat_lock(row.chat_id);
+                let _guard = lock.lock().await;
+                if self.check_rate(row.chat_id).is_err() {
+                    continue;
+                }
+                self.send_rich(row.chat_id, &row.html, false, Some(hide_keyboard()))
+                    .await
+            };
+            match res {
+                Ok(_) => {
+                    sqlx::query("DELETE FROM tg_pending_notices WHERE id = $1")
+                        .bind(row.id)
+                        .execute(&self.db)
+                        .await?;
+                }
+                Err(CallError::RateLimited) => {}
+                Err(e) => {
+                    tracing::warn!("telegram bot: sending notice to chat {}: {e}", row.chat_id);
+                    if is_permanent_api_error(&e) {
+                        sqlx::query("DELETE FROM tg_pending_notices WHERE id = $1")
+                            .bind(row.id)
+                            .execute(&self.db)
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn build_notice_html(&self, task: &TransitionTask) -> String {
         let usage = match db::task_usage(&self.db, task.id).await {
             Ok(usage) => usage,
             Err(e) => {
@@ -773,32 +998,12 @@ impl Bot {
             pr_number: task.pr_number,
             reason,
         };
-        let html = render_notice(&data);
-        let markup = hide_keyboard();
-        let chats: Vec<i64> =
-            match sqlx::query_scalar("SELECT chat_id FROM tg_chats ORDER BY chat_id")
-                .fetch_all(&self.db)
-                .await
-            {
-                Ok(chats) => chats,
-                Err(e) => {
-                    tracing::warn!("telegram bot: listing chats for notice: {e}");
-                    return;
-                }
-            };
-        for chat_id in chats {
-            let lock = self.chat_lock(chat_id);
-            let _guard = lock.lock().await;
-            if let Err(e) = self
-                .send_rich(chat_id, &html, false, Some(markup.clone()))
-                .await
-                && !matches!(e, CallError::RateLimited)
-                && !is_rate_error(&e)
-            {
-                tracing::warn!("telegram bot: sending notice to chat {chat_id}: {e}");
-            }
-        }
+        render_notice(&data)
     }
+}
+
+fn is_permanent_api_error(e: &CallError) -> bool {
+    matches!(e, CallError::Api(api) if api.error_code != 429 && (400..500).contains(&api.error_code))
 }
 
 fn is_start_command(text: &str) -> bool {
@@ -880,8 +1085,8 @@ async fn updates_loop(bot: Arc<Bot>, shutdown: CancellationToken) {
             Err(CallError::Api(e)) if e.error_code == 409 => {
                 if !webhook_logged {
                     tracing::warn!(
-                        "telegram bot: getUpdates returned 409 (a webhook must not be set for this bot): {}",
-                        e.description
+                        "telegram bot: getUpdates returned {} (a webhook must not be set for this bot)",
+                        e.error_code
                     );
                     webhook_logged = true;
                 }
@@ -992,6 +1197,16 @@ fn cut_title(s: &str, max: usize) -> String {
     }
 }
 
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        s.to_string()
+    }
+}
+
 fn fmt_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs} с")
@@ -1015,7 +1230,12 @@ pub fn render_anchor(data: &AnchorData) -> String {
         s.push_str("<table bordered striped compact><tr><th>#</th><th>Задача</th><th>Статус</th><th>Воркер</th><th>Ход</th></tr>");
         for t in data.active.iter().take(25) {
             let progress = if t.status == "running" {
-                match (t.steps, t.phase.as_deref().filter(|p| !p.is_empty())) {
+                let phase = t
+                    .phase
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| truncate_chars(p, ANCHOR_FIELD_CAP));
+                match (t.steps, phase.as_deref()) {
                     (Some(steps), Some(phase)) => format!("шаг {steps} · {phase}"),
                     (Some(steps), None) => format!("шаг {steps}"),
                     (None, Some(phase)) => phase.to_string(),
@@ -1028,8 +1248,11 @@ pub fn render_anchor(data: &AnchorData) -> String {
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 t.id,
                 escape_html(&cut_title(&t.title, 40)),
-                escape_html(status_label(&t.status)),
-                escape_html(t.worker.as_deref().unwrap_or("—")),
+                escape_html(&truncate_chars(status_label(&t.status), ANCHOR_FIELD_CAP)),
+                escape_html(&truncate_chars(
+                    t.worker.as_deref().unwrap_or("—"),
+                    ANCHOR_FIELD_CAP
+                )),
                 escape_html(&progress),
             ));
         }
@@ -1042,7 +1265,7 @@ pub fn render_anchor(data: &AnchorData) -> String {
             "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
             t.id,
             escape_html(&cut_title(&t.title, 40)),
-            escape_html(status_label(&t.status)),
+            escape_html(&truncate_chars(status_label(&t.status), ANCHOR_FIELD_CAP)),
         ));
     }
     s.push_str("</table>\n");
@@ -1066,30 +1289,42 @@ pub fn render_notice(data: &NoticeData) -> String {
     s.push_str(&format!(
         "<h3>#{} {}</h3>\n",
         data.id,
-        escape_html(&data.title)
+        escape_html(&truncate_chars(&data.title, NOTICE_TITLE_CAP))
     ));
     s.push_str("<table compact>");
     let row = |s: &mut String, label: &str, value: &str| {
         s.push_str(&format!("<tr><td>{label}</td><td>{value}</td></tr>"));
     };
-    row(&mut s, "Статус", &escape_html(status_label(&data.status)));
+    row(
+        &mut s,
+        "Статус",
+        &escape_html(&truncate_chars(
+            status_label(&data.status),
+            NOTICE_SHORT_CAP,
+        )),
+    );
     row(
         &mut s,
         "Воркер",
-        &escape_html(
+        &escape_html(&truncate_chars(
             data.worker
                 .as_deref()
                 .filter(|w| !w.is_empty())
                 .unwrap_or("—"),
-        ),
+            NOTICE_SHORT_CAP,
+        )),
     );
     let model = match (
         data.model.as_deref().filter(|m| !m.is_empty()),
         data.key.as_deref().filter(|k| !k.is_empty()),
     ) {
-        (Some(model), Some(key)) => format!("{model} @ {key}"),
-        (Some(model), None) => model.to_string(),
-        (None, Some(key)) => format!("@ {key}"),
+        (Some(model), Some(key)) => format!(
+            "{} @ {}",
+            truncate_chars(model, NOTICE_SHORT_CAP),
+            truncate_chars(key, NOTICE_SHORT_CAP)
+        ),
+        (Some(model), None) => truncate_chars(model, NOTICE_SHORT_CAP),
+        (None, Some(key)) => format!("@ {}", truncate_chars(key, NOTICE_SHORT_CAP)),
         (None, None) => "—".into(),
     };
     row(&mut s, "Модель", &escape_html(&model));
@@ -1121,8 +1356,14 @@ pub fn render_notice(data: &NoticeData) -> String {
         data.pr_url.as_deref().filter(|u| !u.is_empty()),
         data.pr_number,
     ) {
-        (Some(url), Some(number)) => format!("<a href=\"{}\">#{}</a>", escape_html(url), number),
-        (Some(url), None) => format!("<a href=\"{}\">{}</a>", escape_html(url), escape_html(url)),
+        (Some(url), Some(number)) => {
+            let url = escape_html(&truncate_chars(url, NOTICE_URL_CAP));
+            format!("<a href=\"{url}\">#{number}</a>")
+        }
+        (Some(url), None) => {
+            let url = escape_html(&truncate_chars(url, NOTICE_URL_CAP));
+            format!("<a href=\"{url}\">{url}</a>")
+        }
         (None, Some(number)) => format!("#{number}"),
         (None, None) => "—".into(),
     };
@@ -1133,7 +1374,11 @@ pub fn render_notice(data: &NoticeData) -> String {
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        row(&mut s, "Причина", &escape_html(reason));
+        row(
+            &mut s,
+            "Причина",
+            &escape_html(&truncate_chars(reason, NOTICE_REASON_CAP)),
+        );
     }
     s.push_str("</table>");
     s
@@ -1141,21 +1386,21 @@ pub fn render_notice(data: &NoticeData) -> String {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TransitionPlan {
-    pub updates: Vec<(i64, String)>,
+    pub updates: Vec<(i64, String, i32)>,
     pub notices: Vec<i64>,
 }
 
 pub fn plan_transitions(
-    tasks: &[(i64, String)],
-    stored: &HashMap<i64, String>,
+    tasks: &[(i64, String, i32)],
+    stored: &HashMap<i64, (String, i32)>,
     seed: bool,
 ) -> TransitionPlan {
     let mut plan = TransitionPlan::default();
-    for (id, status) in tasks {
+    for (id, status, iteration) in tasks {
         if seed {
-            plan.updates.push((*id, status.clone()));
-        } else if stored.get(id).map(String::as_str) != Some(status.as_str()) {
-            plan.updates.push((*id, status.clone()));
+            plan.updates.push((*id, status.clone(), *iteration));
+        } else if stored.get(id) != Some(&(status.clone(), *iteration)) {
+            plan.updates.push((*id, status.clone(), *iteration));
             if notify_status(status) {
                 plan.notices.push(*id);
             }
@@ -1333,33 +1578,95 @@ mod tests {
 
     #[test]
     fn transitions_seed_and_notify_only_finish_states() {
-        let tasks = vec![(1, "review".to_string()), (2, "running".to_string())];
+        let tasks = vec![(1, "review".to_string(), 1), (2, "running".to_string(), 1)];
         let seed = plan_transitions(&tasks, &HashMap::new(), true);
         assert_eq!(seed.updates, tasks);
         assert!(seed.notices.is_empty());
 
         let mut stored = HashMap::new();
-        stored.insert(1, "running".to_string());
-        let plan = plan_transitions(&[(1, "review".to_string())], &stored, false);
-        assert_eq!(plan.updates, vec![(1, "review".to_string())]);
+        stored.insert(1, ("running".to_string(), 1));
+        let plan = plan_transitions(&[(1, "review".to_string(), 1)], &stored, false);
+        assert_eq!(plan.updates, vec![(1, "review".to_string(), 1)]);
         assert_eq!(plan.notices, vec![1]);
 
         let mut stored = HashMap::new();
-        stored.insert(1, "review".to_string());
-        let plan = plan_transitions(&[(1, "running".to_string())], &stored, false);
-        assert_eq!(plan.updates, vec![(1, "running".to_string())]);
+        stored.insert(1, ("review".to_string(), 1));
+        let plan = plan_transitions(&[(1, "running".to_string(), 1)], &stored, false);
+        assert_eq!(plan.updates, vec![(1, "running".to_string(), 1)]);
         assert!(plan.notices.is_empty());
 
         let mut stored = HashMap::new();
-        stored.insert(1, "running".to_string());
-        let plan = plan_transitions(&[(1, "merged".to_string())], &stored, false);
+        stored.insert(1, ("running".to_string(), 1));
+        let plan = plan_transitions(&[(1, "merged".to_string(), 1)], &stored, false);
         assert_eq!(plan.notices, vec![1]);
 
         let mut stored = HashMap::new();
-        stored.insert(1, "review".to_string());
-        let plan = plan_transitions(&[(1, "review".to_string())], &stored, false);
+        stored.insert(1, ("review".to_string(), 1));
+        let plan = plan_transitions(&[(1, "review".to_string(), 1)], &stored, false);
         assert!(plan.updates.is_empty());
         assert!(plan.notices.is_empty());
+
+        let mut stored = HashMap::new();
+        stored.insert(1, ("review".to_string(), 1));
+        let plan = plan_transitions(&[(1, "review".to_string(), 2)], &stored, false);
+        assert_eq!(plan.updates, vec![(1, "review".to_string(), 2)]);
+        assert_eq!(plan.notices, vec![1]);
+    }
+
+    #[test]
+    fn renderers_budget_oversized_dynamic_values() {
+        let anchor = AnchorData {
+            workers_online: 1,
+            workers_total: 1,
+            agents_busy: 1,
+            agents_total: 1,
+            active: (0..25)
+                .map(|i| AnchorTask {
+                    id: i,
+                    title: "\"".repeat(500),
+                    status: "running".into(),
+                    worker: Some("&".repeat(500)),
+                    steps: Some(1),
+                    phase: Some("<".repeat(500)),
+                })
+                .collect(),
+            recent: (0..5)
+                .map(|i| AnchorTask {
+                    id: i,
+                    title: "\"".repeat(500),
+                    status: "merged".into(),
+                    worker: None,
+                    steps: None,
+                    phase: None,
+                })
+                .collect(),
+            now: at(12, 34),
+        };
+        let html = render_anchor(&anchor);
+        assert!(html.len() <= 32768, "anchor is {} chars", html.len());
+        assert!(html.ends_with("</p>"));
+        assert!(html.contains("&quot;&quot;"));
+
+        let notice = NoticeData {
+            id: 1,
+            title: "\"".repeat(10_000),
+            status: "failed".into(),
+            worker: Some("&".repeat(10_000)),
+            model: Some("<".repeat(10_000)),
+            key: Some(">".repeat(10_000)),
+            verify: Some(false),
+            duration_sec: Some(1),
+            tokens: Some(1),
+            cost_usd: Some(0.01),
+            currency: "$".into(),
+            pr_url: Some("\"".repeat(10_000)),
+            pr_number: Some(1),
+            reason: Some("&".repeat(100_000)),
+        };
+        let html = render_notice(&notice);
+        assert!(html.len() <= 32768, "notice is {} chars", html.len());
+        assert!(html.ends_with("</table>"));
+        assert!(html.contains("&amp;&amp;"));
     }
 
     #[tokio::test]
@@ -1369,6 +1676,22 @@ mod tests {
         let err = reqwest::Client::new().get(url).send().await.unwrap_err();
         assert!(err.url().is_some_and(|u| u.as_str().contains(token)));
         let msg = format_transport_error(err);
+        assert!(!msg.contains(token));
+        assert!(!msg.contains("SECRET"));
+    }
+
+    #[test]
+    fn api_error_description_with_token_is_redacted() {
+        let token = "123456:SECRET-token";
+        let value = json!({
+            "ok": false,
+            "error_code": 400,
+            "description": format!("Bad Request: echo /bot{token}/editMessageText"),
+        });
+        let err = parse_api_response("editMessageText", value).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("editMessageText"));
+        assert!(msg.contains("400"));
         assert!(!msg.contains(token));
         assert!(!msg.contains("SECRET"));
     }
