@@ -31,3 +31,6 @@ delete_branch_on_merge = true
 bot_username = "my_cluster_bot"   # bot from @BotFather; /setdomain → cluster.example.com
 allowed_ids = [123456789]         # your Telegram user id (the login page shows it if it is missing)
 session_days = 7
+# The same bot keeps one live cluster anchor message and sends task notices.
+# Send /start to the bot in a private chat to create/recreate the anchor.
+bot = true

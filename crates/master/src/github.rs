@@ -86,6 +86,10 @@ pub struct PullRequest {
 }
 
 impl GitHub {
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.inner.http
+    }
+
     /// Loads the App's credentials from the database, if it was connected before.
     pub async fn load(db: Db, api: &str, web: &str) -> Result<Self> {
         let http = reqwest::Client::builder()
