@@ -32,7 +32,7 @@ export function taskSteps(t) {
     states = ["done", "failed", "todo", "todo", "todo"];
   } else if (status === "cancelled") {
     if (task.pr_number != null) {
-      states = ["done", "done", "done", "stopped", "todo"];
+      states = ["done", "done", hadPre ? "done" : "skipped", "stopped", "todo"];
     } else if (task.started_at != null) {
       states = ["done", "stopped", "todo", "todo", "todo"];
     } else {

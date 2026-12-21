@@ -105,8 +105,23 @@ test("taskSteps: cancelled started task stops at agent", () => {
 test("taskSteps: cancelled task with a PR stops at review", () => {
   const s = taskSteps({ status: "cancelled", started_at: "2026-12-21T10:00:00Z", pr_number: 12 });
   assert.deepEqual(states(s), {
+    queue: "done", agent: "done", prereview: "skipped", review: "stopped", merged: "todo",
+  });
+  assert.equal(labels(s).prereview, "Пред-ревью: пропущено");
+  assert.equal(labels(s).review, "Отменено");
+});
+
+test("taskSteps: cancelled task with a PR and pre-review keeps it done", () => {
+  const s = taskSteps({
+    status: "cancelled",
+    started_at: "2026-12-21T10:00:00Z",
+    pr_number: 12,
+    reviews: [{ kind: "review" }],
+  });
+  assert.deepEqual(states(s), {
     queue: "done", agent: "done", prereview: "done", review: "stopped", merged: "todo",
   });
+  assert.equal(labels(s).prereview, "Пред-ревью");
   assert.equal(labels(s).review, "Отменено");
 });
 
