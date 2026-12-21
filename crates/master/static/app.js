@@ -542,7 +542,8 @@ function filteredTasks(tasks = state.tasks) {
     return String(t.id).includes(q.replace(/^#/, "")) ||
       (t.title || "").toLowerCase().includes(q) ||
       (t.repo || "").toLowerCase().includes(q) ||
-      (t.worker || "").toLowerCase().includes(q);
+      (t.worker || "").toLowerCase().includes(q) ||
+      (t.review_worker || "").toLowerCase().includes(q);
   });
 }
 
@@ -552,6 +553,62 @@ function renderTaskFilters(d) {
   const items = [["all", "все", total], ...STATUSES.map(([k, l]) => [k, l, c[k] || 0])];
   $("task-filters").innerHTML = items.map(([k, l, n]) =>
     `<button class="filter ${state.taskFilter === k ? "on" : ""}" type="button" data-filter="${k}">${esc(l)}<span class="cnt">${n}</span></button>`).join("");
+}
+
+/* Live activity block of a task row; also used for a pre_review row whose
+   activity comes from the running review. */
+function renderTaskActivity(t) {
+  const actParts = [];
+  const a = t.activity || {};
+  const showAct = state.showActivity && t.activity;
+  if (showAct) {
+    const stall = a.stalled ? `<span class="stall">⚠ ${esc(a.stalled)}</span>` : "";
+    const step = a.steps ? `<span class="act-step">шаг ${esc(a.steps)}</span>` : "";
+    const idle = idleSec(a, t.now);
+    const idleEl = idle != null && idle > 0
+      ? `<span class="act-idle muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">${esc(secs(idle))} назад</span>` : "";
+    const cmd = a.last_line ? `<span class="act-text" title="${esc(a.last_line)}">${esc(a.last_line)}</span>` : "";
+    const prefix = t.status === "pre_review" ? '<span class="act-phase">пред-ревью</span>' : "";
+    const lineParts = [
+      prefix,
+      a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "",
+      step, idleEl, stall, cmd,
+    ].filter(Boolean);
+    if (lineParts.length) actParts.push(`<div class="act-line">${lineParts.join('<span class="act-sep">·</span>')}</div>`);
+  }
+  const chips = [];
+  if (t.status === "running" && t.memory_mb != null) {
+    const used = a.memory_used_mb;
+    const peak = a.memory_peak_mb ?? t.memory_peak_mb;
+    if (used != null) {
+      const ratio = t.memory_mb > 0 ? used / t.memory_mb * 100 : 0;
+      const pct = Number.isFinite(ratio) ? Math.max(0, Math.min(100, Math.round(ratio))) : 0;
+      const high = ratio > 85 ? " high" : "";
+      chips.push(`<span class="act-chip act-mem">${esc(gb(used))} / ${esc(gb(t.memory_mb))}<span class="meter${high}"><i style="width:${pct}%"></i></span></span>`);
+      if (peak != null) chips.push(`<span class="act-chip">пик ${esc(gb(peak))}</span>`);
+    } else {
+      chips.push(`<span class="act-chip act-mem">резерв ${esc(gb(t.memory_mb))}</span>`);
+    }
+  }
+  if (showAct) {
+    const u = a.usage;
+    const lastStep = a.last_step;
+    if (lastStep) {
+      const context = (lastStep.input_tokens || 0) + (lastStep.cache_read_tokens || 0) + (lastStep.cache_write_tokens || 0);
+      chips.push(`<span class="act-chip">контекст ${esc(tok(context))}</span>`);
+    }
+    if (u) {
+      const hit = cacheHit(u);
+      if (hit !== "—") chips.push(`<span class="act-chip">кэш ${esc(hit)}</span>`);
+      const reasoning = u.reasoning_tokens || 0;
+      const out = (u.output_tokens || 0) + reasoning;
+      chips.push(`<span class="act-chip">выход ${esc(tok(out))}${reasoning ? ` (r ${esc(tok(reasoning))})` : ""}</span>`);
+    }
+  }
+  if (chips.length) {
+    actParts.push(`<div class="act-chips" title="${esc(liveUsage(a))}">${chips.join("")}</div>`);
+  }
+  return actParts.length ? `<div class="act">${actParts.join("")}</div>` : "";
 }
 
 function renderTasks(d) {
@@ -574,60 +631,13 @@ function renderTasks(d) {
     const meta = t.files != null
       ? `<div class="cell-sub">${esc(t.repo)} · файлов ${t.files}${t.duration_sec != null ? " · " + Math.round(t.duration_sec / 60) + " мин" : ""}</div>`
       : `<div class="cell-sub">${esc(t.repo)}</div>`;
-    const actParts = [];
-    const a = t.activity || {};
-    const showAct = state.showActivity && t.activity;
-    if (showAct) {
-      const stall = a.stalled ? `<span class="stall">⚠ ${esc(a.stalled)}</span>` : "";
-      const step = a.steps ? `<span class="act-step">шаг ${esc(a.steps)}</span>` : "";
-      const idle = idleSec(a, t.now);
-      const idleEl = idle != null && idle > 0
-        ? `<span class="act-idle muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">${esc(secs(idle))} назад</span>` : "";
-      const cmd = a.last_line ? `<span class="act-text" title="${esc(a.last_line)}">${esc(a.last_line)}</span>` : "";
-      const lineParts = [
-        a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "",
-        step, idleEl, stall, cmd,
-      ].filter(Boolean);
-      if (lineParts.length) actParts.push(`<div class="act-line">${lineParts.join('<span class="act-sep">·</span>')}</div>`);
-    }
-    const chips = [];
-    if (t.status === "running" && t.memory_mb != null) {
-      const used = a.memory_used_mb;
-      const peak = a.memory_peak_mb ?? t.memory_peak_mb;
-      if (used != null) {
-        const ratio = t.memory_mb > 0 ? used / t.memory_mb * 100 : 0;
-        const pct = Number.isFinite(ratio) ? Math.max(0, Math.min(100, Math.round(ratio))) : 0;
-        const high = ratio > 85 ? " high" : "";
-        chips.push(`<span class="act-chip act-mem">${esc(gb(used))} / ${esc(gb(t.memory_mb))}<span class="meter${high}"><i style="width:${pct}%"></i></span></span>`);
-        if (peak != null) chips.push(`<span class="act-chip">пик ${esc(gb(peak))}</span>`);
-      } else {
-        chips.push(`<span class="act-chip act-mem">резерв ${esc(gb(t.memory_mb))}</span>`);
-      }
-    }
-    if (showAct) {
-      const u = a.usage;
-      const lastStep = a.last_step;
-      if (lastStep) {
-        const context = (lastStep.input_tokens || 0) + (lastStep.cache_read_tokens || 0) + (lastStep.cache_write_tokens || 0);
-        chips.push(`<span class="act-chip">контекст ${esc(tok(context))}</span>`);
-      }
-      if (u) {
-        const hit = cacheHit(u);
-        if (hit !== "—") chips.push(`<span class="act-chip">кэш ${esc(hit)}</span>`);
-        const reasoning = u.reasoning_tokens || 0;
-        const out = (u.output_tokens || 0) + reasoning;
-        chips.push(`<span class="act-chip">выход ${esc(tok(out))}${reasoning ? ` (r ${esc(tok(reasoning))})` : ""}</span>`);
-      }
-    }
-    if (chips.length) {
-      actParts.push(`<div class="act-chips" title="${esc(liveUsage(a))}">${chips.join("")}</div>`);
-    }
-    const act = actParts.length ? `<div class="act">${actParts.join("")}</div>` : "";
+    const act = renderTaskActivity(t);
+    const worker = t.status === "pre_review" && t.review_worker ? t.review_worker : t.worker;
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
       <td><div class="cell-title">${esc(t.title)}${it}</div>${meta}${act}${reason}</td>
       <td class="status-cell"><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
-      <td class="hide-sm worker-cell">${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
+      <td class="hide-sm worker-cell">${worker ? esc(worker) : '<span class="muted">—</span>'}</td>
       <td class="hide-sm">${v}</td><td>${cost}</td><td class="hide-sm">${pr}</td>
       <td class="num" data-ago="${esc(t.updated_at)}">${ago(t.updated_at)}</td></tr>`;
   }).join("");
@@ -721,6 +731,35 @@ function memDetail(t) {
   parts.push(`зарезервировано ${gb(t.memory_mb)}`);
   if (peak != null) parts.push(`пик ${gb(peak)}`);
   return esc(parts.join(" · "));
+}
+
+function reviewActivity(r, now) {
+  const a = r.activity;
+  if (!a) return "";
+  const idle = idleSec(a, now);
+  const line = [
+    a.phase ? `<span class="act-phase">${esc(a.phase)}</span>` : "",
+    `<span class="act-step">шаг ${esc(a.steps)}</span>`,
+    idle != null && idle > 0 ? `<span class="act-idle muted" data-idle="${esc(idle)}" data-idle-at="${Date.now()}">${esc(secs(idle))} назад</span>` : "",
+    a.last_line ? `<span class="act-text" title="${esc(a.last_line)}">${esc(a.last_line)}</span>` : "",
+  ].filter(Boolean);
+  const chips = [];
+  const u = a.usage;
+  if (u) {
+    const hit = cacheHit(u);
+    if (hit !== "—") chips.push(`<span class="act-chip">кэш ${esc(hit)}</span>`);
+    const reasoning = u.reasoning_tokens || 0;
+    const out = (u.output_tokens || 0) + reasoning;
+    chips.push(`<span class="act-chip">выход ${esc(tok(out))}${reasoning ? ` (r ${esc(tok(reasoning))})` : ""}</span>`);
+  }
+  const used = a.memory_used_mb;
+  const peak = r.memory_peak_mb ?? a.memory_peak_mb;
+  if (used != null) chips.push(`<span class="act-chip act-mem">используется ${esc(gb(used))}</span>`);
+  if (peak != null) chips.push(`<span class="act-chip">пик ${esc(gb(peak))}</span>`);
+  const usage = liveUsage(a);
+  return `<div class="act">${line.length ? `<div class="act-line">${line.join('<span class="act-sep">·</span>')}</div>` : ""}
+    ${usage ? `<div class="act-chips"><span class="act-chip">${esc(usage)}</span></div>` : ""}
+    ${chips.length ? `<div class="act-chips">${chips.join("")}</div>` : ""}</div>`;
 }
 
 function renderDrawer(t) {
@@ -841,7 +880,8 @@ function renderDrawer(t) {
 
   if (t.reviews?.length) {
     html += `<div class="d-block"><div class="d-bhead">Пред-ревью</div><div class="d-bbody">${t.reviews.map(r => `<div class="fb-item">
-      <strong>Итерация ${esc(r.iteration)} · ${esc(r.verdict || r.status)}</strong>
+      <strong>Итерация ${esc(r.iteration)} · ${esc(r.verdict || r.status)}${r.worker ? ` · ${esc(r.worker)}` : ""}</strong>
+      ${reviewActivity(r, t.now)}
       <div class="md">${esc(r.summary || "")}</div>${r.findings.map(f => `<div class="md">
         <strong>${esc(f.severity)} · ${esc(f.file)}:${esc(f.line)}</strong> — ${esc(f.issue)}<br>Исправление: ${esc(f.fix)}</div>`).join("")}
       </div>`).join("")}</div></div>`;

@@ -329,7 +329,7 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
                     .map(|v| v.summary.as_str())
                     .or(r.error.as_deref());
                 sqlx::query("UPDATE reviews SET status = $2, verdict = $3, summary = $4, findings = $5, usage = $6, token_stats = $7,
-                    finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL,
+                    finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL, activity = NULL,
                     queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
                     deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
                     .bind(r.review_id).bind(if retry { "queued" } else if verdict.is_some() { "done" } else { "failed" })
@@ -402,7 +402,7 @@ pub async fn reap(db: &Db, offline: i64, uptime: std::time::Duration) -> sqlx::R
                 ReapAction::Keep => {}
                 ReapAction::Retry => {
                     sqlx::query(
-                        "UPDATE reviews SET status = 'queued', lease_until = NULL, deadline = NULL,
+                        "UPDATE reviews SET status = 'queued', lease_until = NULL, deadline = NULL, activity = NULL,
                          queue_deadline = now() + make_interval(secs => timeout_sec) WHERE id = $1",
                     )
                     .bind(id)
@@ -410,7 +410,7 @@ pub async fn reap(db: &Db, offline: i64, uptime: std::time::Duration) -> sqlx::R
                     .await?;
                 }
                 ReapAction::Skip(reason) => {
-                    sqlx::query("UPDATE reviews SET status = 'failed', summary = $2, finished_at = now(), lease_until = NULL WHERE id = $1")
+                    sqlx::query("UPDATE reviews SET status = 'failed', summary = $2, finished_at = now(), lease_until = NULL, activity = NULL WHERE id = $1")
                         .bind(id).bind(reason).execute(&mut *tx).await?;
                     skip(&mut tx, task, reason).await?;
                 }

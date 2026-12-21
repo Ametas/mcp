@@ -171,6 +171,17 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
     let rows = db::list_tasks(&st.db, None, 50).await?;
     let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
     let per_task = db::usage_by_task(&st.db, &ids).await?;
+    let pre_review_ids: Vec<i64> = rows
+        .iter()
+        .filter(|t| t.status() == TaskStatus::PreReview)
+        .map(|t| t.id)
+        .collect();
+    let running_reviews: std::collections::HashMap<i64, db::ReviewRow> =
+        db::running_reviews(&st.db, &pre_review_ids)
+            .await?
+            .into_iter()
+            .map(|r| (r.task_id, r))
+            .collect();
     let tasks: Vec<Value> = rows
         .into_iter()
         .map(|t| {
@@ -182,12 +193,21 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 .map(|v| v.passed);
             let files = t.report.as_ref().map(|r| r.0.files.len());
             let duration = t.report.as_ref().map(|r| r.0.duration_sec);
-            let running = t.status() == cluster_protocol::TaskStatus::Running;
-            let activity = t
-                .activity
-                .as_ref()
-                .filter(|_| running)
-                .map(|a| activity_json(&a.0, now, st.cfg.stall_warn_min));
+            let running = t.status() == TaskStatus::Running;
+            let pre_review = t.status() == TaskStatus::PreReview;
+            let review = pre_review.then(|| running_reviews.get(&t.id)).flatten();
+            let activity = if running {
+                t.activity
+                    .as_ref()
+                    .map(|a| activity_json(&a.0, now, st.cfg.stall_warn_min))
+            } else if pre_review {
+                review
+                    .and_then(|r| r.activity.as_ref())
+                    .map(|a| activity_json(&a.0, now, st.cfg.stall_warn_min))
+            } else {
+                None
+            };
+            let review_worker = review.and_then(|r| r.worker.clone());
             json!({
                 "id": t.id,
                 "title": t.title,
@@ -196,6 +216,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "failure_reason": t.failure_reason,
                 "review_note": t.review_note,
                 "worker": t.worker,
+                "review_worker": review_worker,
                 "iteration": t.iteration,
                 "pr_url": t.pr_url,
                 "pr_number": t.pr_number,
@@ -304,6 +325,39 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         .into_iter()
         .map(|f| json!({ "iteration": f.iteration, "feedback": f.feedback, "created_at": f.created_at }))
         .collect();
+    let reviews: Vec<Value> = db::get_reviews(&st.db, id)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let running = r.status == "running";
+            let activity = r
+                .activity
+                .as_ref()
+                .filter(|_| running)
+                .map(|a| activity_json(&a.0, now, st.cfg.stall_warn_min));
+            json!({
+                "id": r.id,
+                "task_id": r.task_id,
+                "iteration": r.iteration,
+                "head_sha": r.head_sha,
+                "status": r.status,
+                "worker": r.worker,
+                "lease_until": r.lease_until,
+                "attempt": r.attempt,
+                "verdict": r.verdict,
+                "summary": r.summary,
+                "findings": r.findings,
+                "model": r.model,
+                "usage": r.usage,
+                "token_stats": r.token_stats,
+                "created_at": r.created_at,
+                "started_at": r.started_at,
+                "finished_at": r.finished_at,
+                "activity": activity,
+                "memory_peak_mb": r.memory_peak_mb,
+            })
+        })
+        .collect();
     Ok(Some(json!({
         "id": t.id,
         "title": t.title,
@@ -320,7 +374,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "status": t.status,
         "failure_reason": t.failure_reason,
         "review_note": t.review_note,
-        "reviews": db::get_reviews(&st.db, id).await?,
+        "reviews": reviews,
         "worker": t.worker,
         "attempt": t.attempt,
         "iteration": t.iteration,

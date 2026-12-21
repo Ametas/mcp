@@ -142,15 +142,29 @@ pub struct ReviewRow {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub activity: Option<Json<Activity>>,
+    pub memory_peak_mb: Option<i64>,
 }
 
-const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, status, worker, lease_until, attempt, verdict, summary, findings, model, usage, token_stats, created_at, started_at, finished_at";
+const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, status, worker, lease_until, attempt, verdict, summary, findings, model, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb";
 
 pub async fn get_reviews(db: &Db, task_id: i64) -> sqlx::Result<Vec<ReviewRow>> {
     sqlx::query_as(&format!(
         "SELECT {REVIEW_COLS} FROM reviews WHERE task_id = $1 ORDER BY iteration, id"
     ))
     .bind(task_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn running_reviews(db: &Db, task_ids: &[i64]) -> sqlx::Result<Vec<ReviewRow>> {
+    if task_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(&format!(
+        "SELECT {REVIEW_COLS} FROM reviews WHERE task_id = ANY($1) AND status = 'running' ORDER BY id"
+    ))
+    .bind(task_ids)
     .fetch_all(db)
     .await
 }
@@ -519,11 +533,19 @@ pub async fn heartbeat(
 
     let ids: Vec<i64> = hb.running.iter().map(|r| r.task_id).collect();
     let attempts: Vec<i32> = hb.running.iter().map(|r| r.attempt).collect();
+    let activities: Vec<Option<Json<Activity>>> = hb
+        .running
+        .iter()
+        .map(|r| r.activity.clone().map(Json))
+        .collect();
     if hb.role == cluster_protocol::WorkerRole::Reviewer {
         // For reviewers the heartbeat IDs are review IDs, not task IDs.
         let cancel = sqlx::query_scalar(
-            "WITH alive AS (UPDATE reviews j SET lease_until = now() + make_interval(secs => $3) \
-              FROM unnest($4::bigint[], $5::int[]) AS r(id, attempt) \
+            "WITH alive AS (UPDATE reviews j SET lease_until = now() + make_interval(secs => $3), \
+                 activity = COALESCE(r.activity, j.activity), \
+                 memory_peak_mb = GREATEST(j.memory_peak_mb, \
+                     NULLIF(r.activity->>'memory_peak_mb', '')::bigint) \
+              FROM unnest($4::bigint[], $5::int[], $6::jsonb[]) AS r(id, attempt, activity) \
               WHERE j.id = r.id AND j.attempt = r.attempt AND j.worker = $1 AND j.instance = $2 \
                 AND j.status = 'running' AND j.deadline > now() AND j.lease_until > now() \
                 AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = j.task_id AND t.status = 'pre_review') \
@@ -534,16 +556,12 @@ pub async fn heartbeat(
         .bind(lease_sec as f64)
         .bind(&ids)
         .bind(&attempts)
+        .bind(&activities)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
         return Ok(HeartbeatOutcome::Accepted(cancel));
     }
-    let activities: Vec<Option<Json<Activity>>> = hb
-        .running
-        .iter()
-        .map(|r| r.activity.clone().map(Json))
-        .collect();
     // Extend leases where the worker still owns the run, and store live
     // progress when the worker reports it (old workers send none). The peak
     // memory in the activity is kept on the task itself, so it survives the
@@ -636,9 +654,14 @@ pub async fn list_workers(db: &Db, offline_sec: i64) -> sqlx::Result<Vec<WorkerR
                 WHERE t.worker = w.name AND t.status = 'running')::bigint + \
               (SELECT COALESCE(SUM(r.memory_mb), 0)::bigint FROM reviews r \
                 WHERE r.worker = w.name AND r.status = 'running') AS memory_reserved_mb, \
-            (SELECT SUM(COALESCE((t.activity->>'memory_used_mb')::bigint, 0)) \
-               FROM tasks t WHERE t.worker = w.name AND t.status = 'running' \
-                  AND t.activity->>'memory_used_mb' IS NOT NULL)::bigint AS memory_used_mb \
+            (SELECT SUM(used)::bigint FROM ( \
+                SELECT COALESCE((t.activity->>'memory_used_mb')::bigint, 0) AS used \
+                  FROM tasks t WHERE t.worker = w.name AND t.status = 'running' \
+                     AND t.activity->>'memory_used_mb' IS NOT NULL \
+                UNION ALL \
+                SELECT COALESCE((r.activity->>'memory_used_mb')::bigint, 0) \
+                  FROM reviews r WHERE r.worker = w.name AND r.status = 'running' \
+                     AND r.activity->>'memory_used_mb' IS NOT NULL) u) AS memory_used_mb \
          FROM workers w ORDER BY w.name",
     )
     .bind(offline_sec as f64)
@@ -844,8 +867,8 @@ pub async fn cancel(db: &Db, id: i64, reason: &str) -> sqlx::Result<Option<TaskR
     if res.rows_affected() == 0 {
         return Ok(None);
     }
-    sqlx::query("UPDATE reviews SET status = 'failed', summary = $2, finished_at = now(), lease_until = NULL \
-                 WHERE task_id = $1 AND status IN ('queued', 'running')")
+    sqlx::query("UPDATE reviews SET status = 'failed', summary = $2, finished_at = now(), lease_until = NULL, \
+                     activity = NULL WHERE task_id = $1 AND status IN ('queued', 'running')")
         .bind(id).bind(reason).execute(&mut *tx).await?;
     add_event_tx(&mut tx, id, "cancelled", reason).await?;
     tx.commit().await?;
@@ -963,6 +986,94 @@ mod tests {
         assert_eq!(decide_instance("b", conflict), InstanceDecision::Refuse);
         let gone = inst(Some("a"), Some("b"), Some("b"), false);
         assert_eq!(decide_instance("b", gone), InstanceDecision::TakeOver);
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master reviewer_heartbeat -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn reviewer_heartbeat_stores_and_clears_activity(db: crate::db::Db) -> sqlx::Result<()> {
+        use super::{HeartbeatOutcome, get_reviews, heartbeat};
+        use cluster_protocol::{Activity, Heartbeat, ReviewReport, RunningTask, WorkerRole};
+
+        let task_id: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status,head_sha) \
+             VALUES ('test','a/b','main','feature','spec',120,'pre_review','aaaaaaaa') RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+        let review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (task_id,iteration,head_sha,status,worker,instance,attempt,timeout_sec, \
+                 queue_deadline,deadline,memory_mb,cpus,lease_until) \
+             VALUES ($1,1,'aaaaaaaa','running','reviewer','inst',1,120,now(),now() + interval '5 minutes', \
+                 512,1.0,now() + interval '5 minutes') RETURNING id",
+        )
+        .bind(task_id)
+        .fetch_one(&db)
+        .await?;
+        let activity = |used, peak| Activity {
+            phase: "agent".into(),
+            steps: 3,
+            memory_used_mb: Some(used),
+            memory_peak_mb: Some(peak),
+            ..Activity::default()
+        };
+        let hb = |a| Heartbeat {
+            worker: "reviewer".into(),
+            role: WorkerRole::Reviewer,
+            instance: "inst".into(),
+            version: "test".into(),
+            slots_total: 1,
+            running: vec![RunningTask {
+                task_id: review_id,
+                attempt: 1,
+                activity: Some(a),
+            }],
+            builds: vec![],
+            memory_capacity_mb: None,
+            default_memory_mb: None,
+        };
+        assert!(matches!(
+            heartbeat(&db, &hb(activity(200, 300)), 90, 45).await?,
+            HeartbeatOutcome::Accepted(_)
+        ));
+        let review = get_reviews(&db, task_id).await?.remove(0);
+        assert_eq!(
+            review.activity.as_ref().and_then(|a| a.0.memory_used_mb),
+            Some(200)
+        );
+        assert_eq!(review.memory_peak_mb, Some(300));
+
+        assert!(matches!(
+            heartbeat(&db, &hb(activity(250, 350)), 90, 45).await?,
+            HeartbeatOutcome::Accepted(_)
+        ));
+        let review = get_reviews(&db, task_id).await?.remove(0);
+        assert_eq!(
+            review.activity.as_ref().and_then(|a| a.0.memory_used_mb),
+            Some(250)
+        );
+        assert_eq!(review.memory_peak_mb, Some(350));
+
+        crate::review::finish(
+            &db,
+            &ReviewReport {
+                review_id,
+                worker: "reviewer".into(),
+                instance: "inst".into(),
+                attempt: 1,
+                result: None,
+                error: None,
+                usage: None,
+                token_stats: None,
+            },
+            2,
+        )
+        .await?;
+        let review = get_reviews(&db, task_id).await?.remove(0);
+        assert_eq!(review.status, "queued");
+        assert!(review.activity.is_none());
+        assert_eq!(review.memory_peak_mb, Some(350));
+        Ok(())
     }
 }
 

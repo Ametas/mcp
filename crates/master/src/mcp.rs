@@ -355,8 +355,25 @@ impl ClusterMcp {
                 .await
                 .map_err(err)?,
         );
+        let pre_ids: Vec<i64> = active
+            .iter()
+            .filter(|t| t.status() == TaskStatus::PreReview)
+            .map(|t| t.id)
+            .collect();
+        let reviews: std::collections::HashMap<i64, db::ReviewRow> =
+            db::running_reviews(&self.st.db, &pre_ids)
+                .await
+                .map_err(err)?
+                .into_iter()
+                .map(|r| (r.task_id, r))
+                .collect();
         for t in &active {
-            s.push_str(&task_line(t, now, self.st.cfg.stall_warn_min));
+            s.push_str(&task_line(
+                t,
+                reviews.get(&t.id),
+                now,
+                self.st.cfg.stall_warn_min,
+            ));
         }
         Ok(s)
     }
@@ -571,9 +588,21 @@ impl ClusterMcp {
             return Ok("Задач нет.".into());
         }
         let now = Utc::now();
+        let pre_ids: Vec<i64> = rows
+            .iter()
+            .filter(|t| t.status() == TaskStatus::PreReview)
+            .map(|t| t.id)
+            .collect();
+        let reviews: std::collections::HashMap<i64, db::ReviewRow> =
+            db::running_reviews(&self.st.db, &pre_ids)
+                .await
+                .map_err(err)?
+                .into_iter()
+                .map(|r| (r.task_id, r))
+                .collect();
         Ok(rows
             .iter()
-            .map(|t| task_line(t, now, self.st.cfg.stall_warn_min))
+            .map(|t| task_line(t, reviews.get(&t.id), now, self.st.cfg.stall_warn_min))
             .collect())
     }
 
@@ -612,6 +641,10 @@ impl ClusterMcp {
             .await
             .map_err(err)?
             .ok_or_else(|| err("задача не найдена"))?;
+        let reviews = db::get_reviews(&self.st.db, t.id).await.map_err(err)?;
+        let active_review = (t.status() == TaskStatus::PreReview)
+            .then(|| reviews.iter().find(|r| r.status == "running"))
+            .flatten();
         let mut s = String::new();
         let _ = writeln!(s, "#{} {} — {}", t.id, t.title, t.status);
         if let Some(r) = &t.failure_reason {
@@ -631,6 +664,11 @@ impl ClusterMcp {
         if let Some(w) = &t.worker {
             let _ = writeln!(s, "Воркер {w}, попытка {}", t.attempt);
         }
+        if let Some(r) = active_review
+            && let Some(w) = &r.worker
+        {
+            let _ = writeln!(s, "Ревьюер {w}, попытка {}", r.attempt);
+        }
         if let Some(url) = &t.pr_url {
             let _ = writeln!(s, "PR: {url}");
         }
@@ -641,10 +679,14 @@ impl ClusterMcp {
             let _ = writeln!(s, "Merge commit: {sha}");
         }
         let now = Utc::now();
-        if t.status() == TaskStatus::Running
-            && let Some(a) = &t.activity
-        {
-            let a = &a.0;
+        let current = if t.status() == TaskStatus::Running {
+            t.activity
+                .as_ref()
+                .map(|a| (&a.0, t.memory_mb.map(i64::from), t.memory_peak_mb))
+        } else {
+            active_review.and_then(|r| r.activity.as_ref().map(|a| (&a.0, None, r.memory_peak_mb)))
+        };
+        if let Some((a, reserved, memory_peak_mb)) = current {
             s.push_str("\nСейчас: ");
             let _ = write!(s, "{}", a.phase);
             if let Some(l) = &a.last_line {
@@ -660,13 +702,20 @@ impl ClusterMcp {
             if let Some(idle) = activity_idle_sec(a, now) {
                 let _ = write!(s, " · {idle} с назад");
             }
-            if let Some(reserved) = t.memory_mb {
+            if let Some(reserved) = reserved {
                 let _ = write!(
                     s,
                     " · {}",
-                    memory_used_reserved(a.memory_used_mb.map(|v| v as i64), reserved as i64)
+                    memory_used_reserved(a.memory_used_mb.map(|v| v as i64), reserved)
                 );
-                if let Some(peak) = a.memory_peak_mb.map(|v| v as i64).or(t.memory_peak_mb) {
+                if let Some(peak) = a.memory_peak_mb.map(|v| v as i64).or(memory_peak_mb) {
+                    let _ = write!(s, ", пик {peak} МБ");
+                }
+            } else {
+                if let Some(used) = a.memory_used_mb {
+                    let _ = write!(s, " · используется {used} МБ");
+                }
+                if let Some(peak) = memory_peak_mb.or(a.memory_peak_mb.map(|v| v as i64)) {
                     let _ = write!(s, ", пик {peak} МБ");
                 }
             }
@@ -720,7 +769,7 @@ impl ClusterMcp {
         } else if t.iteration == 1 {
             let _ = writeln!(s, "\nПостановка:\n{}", t.spec.trim());
         }
-        for r in db::get_reviews(&self.st.db, t.id).await.map_err(err)? {
+        for r in reviews {
             let _ = writeln!(
                 s,
                 "\n### Пред-ревью, итерация {} · {}",
@@ -1107,7 +1156,23 @@ async fn wait_for(
             }
             for id in ids {
                 match db::get_task(&st.db, *id).await.map_err(err)? {
-                    Some(t) => s.push_str(&task_line(&t, Utc::now(), st.cfg.stall_warn_min)),
+                    Some(t) => {
+                        let review = if t.status() == TaskStatus::PreReview {
+                            db::running_reviews(&st.db, &[t.id])
+                                .await
+                                .map_err(err)?
+                                .into_iter()
+                                .next()
+                        } else {
+                            None
+                        };
+                        s.push_str(&task_line(
+                            &t,
+                            review.as_ref(),
+                            Utc::now(),
+                            st.cfg.stall_warn_min,
+                        ));
+                    }
                     None => {
                         let _ = writeln!(s, "#{id}: нет такой задачи");
                     }
@@ -1119,7 +1184,12 @@ async fn wait_for(
     }
 }
 
-fn task_line(t: &TaskRow, now: chrono::DateTime<Utc>, stall_warn_min: u64) -> String {
+fn task_line(
+    t: &TaskRow,
+    review: Option<&db::ReviewRow>,
+    now: chrono::DateTime<Utc>,
+    stall_warn_min: u64,
+) -> String {
     let mut s = format!("#{} [{}] {}", t.id, t.status, t.title);
     if let Some(w) = &t.worker
         && t.status() == TaskStatus::Running
@@ -1127,6 +1197,16 @@ fn task_line(t: &TaskRow, now: chrono::DateTime<Utc>, stall_warn_min: u64) -> St
         let _ = write!(s, " · {w}");
         s.push_str(&task_memory_suffix(t));
         if let Some(a) = &t.activity {
+            s.push_str(&activity_suffix(&a.0, now, stall_warn_min));
+        }
+    }
+    if t.status() == TaskStatus::PreReview
+        && let Some(r) = review
+    {
+        if let Some(w) = &r.worker {
+            let _ = write!(s, " · {w}");
+        }
+        if let Some(a) = &r.activity {
             s.push_str(&activity_suffix(&a.0, now, stall_warn_min));
         }
     }
