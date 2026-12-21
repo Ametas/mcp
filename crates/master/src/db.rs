@@ -43,6 +43,9 @@ pub struct TaskRow {
     pub sandbox: Option<String>,
     /// The key whose slot the task holds while running.
     pub key_id: Option<i32>,
+    /// Name of `key_id`, filled by `get_task`/`list_tasks`.
+    #[sqlx(default)]
+    pub key_name: Option<String>,
     /// Only this worker may run the task.
     pub pinned_worker: Option<String>,
     pub review_enabled: bool,
@@ -137,6 +140,9 @@ pub struct ReviewRow {
     pub summary: Option<String>,
     pub findings: Json<Vec<cluster_protocol::ReviewFinding>>,
     pub model: Option<String>,
+    pub key_id: Option<i32>,
+    #[sqlx(default)]
+    pub key_name: Option<String>,
     pub usage: Option<Json<cluster_protocol::Usage>>,
     pub token_stats: Option<Json<cluster_protocol::TokenStats>>,
     pub created_at: DateTime<Utc>,
@@ -146,11 +152,12 @@ pub struct ReviewRow {
     pub memory_peak_mb: Option<i64>,
 }
 
-const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, status, worker, lease_until, attempt, verdict, summary, findings, model, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb";
+const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, status, worker, lease_until, attempt, verdict, summary, findings, model, key_id, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb";
 
 pub async fn get_reviews(db: &Db, task_id: i64) -> sqlx::Result<Vec<ReviewRow>> {
     sqlx::query_as(&format!(
-        "SELECT {REVIEW_COLS} FROM reviews WHERE task_id = $1 ORDER BY iteration, id"
+        "SELECT {REVIEW_COLS}, (SELECT k.name FROM provider_keys k WHERE k.id = reviews.key_id) AS key_name \
+         FROM reviews WHERE task_id = $1 ORDER BY iteration, id"
     ))
     .bind(task_id)
     .fetch_all(db)
@@ -162,7 +169,8 @@ pub async fn running_reviews(db: &Db, task_ids: &[i64]) -> sqlx::Result<Vec<Revi
         return Ok(Vec::new());
     }
     sqlx::query_as(&format!(
-        "SELECT {REVIEW_COLS} FROM reviews WHERE task_id = ANY($1) AND status = 'running' ORDER BY id"
+        "SELECT {REVIEW_COLS}, (SELECT k.name FROM provider_keys k WHERE k.id = reviews.key_id) AS key_name \
+         FROM reviews WHERE task_id = ANY($1) AND status = 'running' ORDER BY id"
     ))
     .bind(task_ids)
     .fetch_all(db)
@@ -233,7 +241,10 @@ fn slug(title: &str) -> String {
 }
 
 pub async fn get_task(db: &Db, id: i64) -> sqlx::Result<Option<TaskRow>> {
-    sqlx::query_as(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = $1"))
+    sqlx::query_as(&format!(
+        "SELECT {TASK_COLS}, (SELECT k.name FROM provider_keys k WHERE k.id = tasks.key_id) AS key_name \
+         FROM tasks WHERE id = $1"
+    ))
         .bind(id)
         .fetch_optional(db)
         .await
@@ -249,7 +260,8 @@ pub async fn get_diff(db: &Db, id: i64) -> sqlx::Result<Option<String>> {
 
 pub async fn list_tasks(db: &Db, status: Option<&str>, limit: i64) -> sqlx::Result<Vec<TaskRow>> {
     sqlx::query_as(&format!(
-        "SELECT {TASK_COLS} FROM tasks WHERE ($1::text IS NULL OR status = $1) ORDER BY id DESC LIMIT $2"
+        "SELECT {TASK_COLS}, (SELECT k.name FROM provider_keys k WHERE k.id = tasks.key_id) AS key_name \
+         FROM tasks WHERE ($1::text IS NULL OR status = $1) ORDER BY id DESC LIMIT $2"
     ))
     .bind(status)
     .bind(limit)

@@ -658,8 +658,12 @@ impl ClusterMcp {
             "Репозиторий {} · ветка {} → {} · итерация {}",
             t.repo, t.branch, t.base_branch, t.iteration
         );
-        if let Some(e) = &t.effort {
-            let _ = writeln!(s, "effort: {e}");
+        if let Some(line) = model_key_effort_line(
+            t.model.as_deref(),
+            t.key_name.as_deref(),
+            t.effort.as_deref(),
+        ) {
+            let _ = writeln!(s, "{line}");
         }
         if let Some(w) = &t.worker {
             let _ = writeln!(s, "Воркер {w}, попытка {}", t.attempt);
@@ -770,9 +774,12 @@ impl ClusterMcp {
             let _ = writeln!(s, "\nПостановка:\n{}", t.spec.trim());
         }
         for r in reviews {
+            let model_key = task_model_key(r.model.as_deref(), r.key_name.as_deref())
+                .map(|mk| format!(" · {mk}"))
+                .unwrap_or_default();
             let _ = writeln!(
                 s,
-                "\n### Пред-ревью, итерация {} · {}",
+                "\n### Пред-ревью, итерация {} · {}{model_key}",
                 r.iteration,
                 r.verdict.as_deref().unwrap_or(&r.status)
             );
@@ -1184,6 +1191,33 @@ async fn wait_for(
     }
 }
 
+fn task_model_key(model: Option<&str>, key_name: Option<&str>) -> Option<String> {
+    match (model, key_name) {
+        (Some(m), Some(k)) => Some(format!("{m} @ {k}")),
+        (Some(m), None) => Some(m.to_string()),
+        (None, Some(k)) => Some(format!("ключ {k}")),
+        (None, None) => None,
+    }
+}
+
+fn model_key_effort_line(
+    model: Option<&str>,
+    key_name: Option<&str>,
+    effort: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(m) = model {
+        parts.push(format!("Модель: {m}"));
+    }
+    if let Some(k) = key_name {
+        parts.push(format!("ключ {k}"));
+    }
+    if let Some(e) = effort {
+        parts.push(format!("effort {e}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn task_line(
     t: &TaskRow,
     review: Option<&db::ReviewRow>,
@@ -1194,6 +1228,9 @@ fn task_line(
     if let Some(w) = &t.worker
         && t.status() == TaskStatus::Running
     {
+        if let Some(mk) = task_model_key(t.model.as_deref(), t.key_name.as_deref()) {
+            let _ = write!(s, " · {mk}");
+        }
         let _ = write!(s, " · {w}");
         s.push_str(&task_memory_suffix(t));
         if let Some(a) = &t.activity {
@@ -1203,6 +1240,9 @@ fn task_line(
     if t.status() == TaskStatus::PreReview
         && let Some(r) = review
     {
+        if let Some(mk) = task_model_key(r.model.as_deref(), r.key_name.as_deref()) {
+            let _ = write!(s, " · {mk}");
+        }
         if let Some(w) = &r.worker {
             let _ = write!(s, " · {w}");
         }
@@ -1262,7 +1302,7 @@ mod tests {
 
     use super::{
         ProgressTiming, ToolResult, filter_diff, forward_progress, instructions,
-        wait_with_progress_core,
+        model_key_effort_line, task_model_key, wait_with_progress_core,
     };
 
     fn progress_token() -> ProgressToken {
@@ -1276,6 +1316,33 @@ mod tests {
         assert!(text.contains("MCP Tasks"));
         assert!(text.contains("call it again"));
         assert!(text.contains("timeout_sec"));
+    }
+
+    #[test]
+    fn task_lines_show_model_and_key() {
+        assert_eq!(
+            task_model_key(Some("deepseek-v4.1-flash-1214"), Some("cheap")).as_deref(),
+            Some("deepseek-v4.1-flash-1214 @ cheap")
+        );
+        assert_eq!(
+            task_model_key(Some("deepseek-v4.1-flash-1214"), None).as_deref(),
+            Some("deepseek-v4.1-flash-1214")
+        );
+        assert_eq!(task_model_key(None, None), None);
+        assert_eq!(
+            model_key_effort_line(
+                Some("deepseek-v4.1-flash-1214"),
+                Some("cheap"),
+                Some("medium")
+            )
+            .as_deref(),
+            Some("Модель: deepseek-v4.1-flash-1214 · ключ cheap · effort medium")
+        );
+        assert_eq!(
+            model_key_effort_line(Some("m"), None, None).as_deref(),
+            Some("Модель: m")
+        );
+        assert_eq!(model_key_effort_line(None, None, None), None);
     }
 
     #[test]
