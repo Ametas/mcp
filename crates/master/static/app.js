@@ -4,7 +4,7 @@
 
 const STATUSES = [
   ["queued", "в очереди"], ["running", "в работе"], ["pre_review", "пред-ревью"], ["review", "на ревью"],
-  ["merged", "смержено"], ["failed", "ошибка"], ["cancelled", "отменено"],
+  ["merged", "смержено"], ["failed", "ошибка"], ["needs_input", "вопрос"], ["cancelled", "отменено"],
 ];
 const LABEL = Object.fromEntries(STATUSES);
 
@@ -877,10 +877,17 @@ function renderDrawer(t) {
     html += `<div class="card pad err" style="border-color:rgba(255,69,58,.4)">${ICON.alert} ${esc(t.failure_reason)}</div>`;
   }
   if (t.review_note) html += `<div class="card pad">${esc(t.review_note)}</div>`;
+  const qs = Array.isArray(t.questions) ? t.questions : [];
+  const q = qs.length ? qs[qs.length - 1] : null;
+  if (q) {
+    html += `<div class="card pad"><div class="k muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.07em">Вопрос агента (итерация ${esc(q.iteration)})</div>
+      <div class="md" style="margin-top:6px">${esc(q.question)}</div>
+      ${q.answer ? `<div style="margin-top:8px"><strong>Ответ${q.answered_by ? ` (${esc(q.answered_by)})` : ""}:</strong> ${esc(q.answer)}</div>` : ""}</div>`;
+  }
 
   html += `<div class="d-actions">
     ${t.pr_url ? `<a class="btn sm" href="${esc(t.pr_url)}" target="_blank" rel="noopener">Открыть PR #${t.pr_number}</a>` : ""}
-    ${["queued", "running", "pre_review", "review", "failed"].includes(t.status) ? `<button class="btn-danger sm" id="cancel-task" type="button">Отменить задачу</button>` : ""}
+    ${["queued", "running", "pre_review", "review", "failed", "needs_input"].includes(t.status) ? `<button class="btn-danger sm" id="cancel-task" type="button">Отменить задачу</button>` : ""}
   </div>`;
 
   html += `<div class="d-meta">

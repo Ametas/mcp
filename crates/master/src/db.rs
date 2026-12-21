@@ -113,6 +113,17 @@ pub struct FeedbackRow {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct QuestionRow {
+    pub id: i64,
+    pub iteration: i32,
+    pub question: String,
+    pub answer: Option<String>,
+    pub answered_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub answered_at: Option<DateTime<Utc>>,
+}
+
 pub struct NewTask {
     pub title: String,
     pub repo: String,
@@ -757,6 +768,31 @@ pub async fn feedback(db: &Db, task_id: i64) -> sqlx::Result<Vec<FeedbackRow>> {
     .await
 }
 
+pub async fn questions(db: &Db, task_id: i64) -> sqlx::Result<Vec<QuestionRow>> {
+    sqlx::query_as(
+        "SELECT id, iteration, question, answer, answered_by, created_at, answered_at \
+         FROM task_questions WHERE task_id = $1 ORDER BY id",
+    )
+    .bind(task_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn insert_question(
+    db: &Db,
+    task_id: i64,
+    iteration: i32,
+    question: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO task_questions (task_id, iteration, question) VALUES ($1,$2,$3)")
+        .bind(task_id)
+        .bind(iteration)
+        .bind(question)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Stores a finished run. Only accepted if the worker still owns this attempt.
 /// Returns false when the report is stale (task re-queued or cancelled meanwhile).
 pub async fn store_report(
@@ -857,6 +893,51 @@ pub(crate) async fn request_changes_tx(
     Ok(iteration)
 }
 
+/// needs_input → queued, answering the latest unanswered question.
+pub async fn answer_question(
+    db: &Db,
+    task_id: i64,
+    answer: &str,
+    answered_by: &str,
+) -> sqlx::Result<Option<i32>> {
+    let mut tx = db.begin().await?;
+    let iteration: Option<i32> = sqlx::query_scalar(
+        "UPDATE tasks SET status = 'queued', iteration = iteration + 1, attempt = 0, \
+             failure_reason = NULL, worker = NULL, finished_at = NULL, activity = NULL, \
+             updated_at = now(), review_note = NULL \
+         WHERE id = $1 AND status = 'needs_input' RETURNING iteration",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(it) = iteration else {
+        return Ok(None);
+    };
+    let updated = sqlx::query(
+        "UPDATE task_questions SET answer = $2, answered_by = $3, answered_at = now() \
+         WHERE id = (SELECT id FROM task_questions \
+                     WHERE task_id = $1 AND answer IS NULL ORDER BY id DESC LIMIT 1)",
+    )
+    .bind(task_id)
+    .bind(answer)
+    .bind(answered_by)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    add_event_tx(
+        &mut tx,
+        task_id,
+        "answered",
+        &format!("ответ на вопрос ({answered_by})"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(it))
+}
+
 pub async fn mark_merged(db: &Db, id: i64, merge_sha: &str) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE tasks SET status = 'merged', merge_sha = $2, finished_at = now(), updated_at = now(), activity = NULL \
@@ -881,7 +962,7 @@ pub async fn cancel(db: &Db, id: i64, reason: &str) -> sqlx::Result<Option<TaskR
     let res = sqlx::query(
         "UPDATE tasks SET status = 'cancelled', failure_reason = $2, lease_until = NULL, \
              finished_at = now(), updated_at = now(), activity = NULL \
-         WHERE id = $1 AND status IN ('queued', 'running', 'pre_review', 'review', 'failed')",
+         WHERE id = $1 AND status IN ('queued', 'running', 'pre_review', 'review', 'failed', 'needs_input')",
     )
     .bind(id)
     .bind(reason)
@@ -1155,6 +1236,42 @@ mod tests {
         assert_eq!(review.status, "queued");
         assert!(review.activity.is_none());
         assert_eq!(review.memory_peak_mb, Some(350));
+        Ok(())
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master answer_question_requeues -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn answer_question_requeues_and_stores_answer(db: crate::db::Db) -> sqlx::Result<()> {
+        use super::{answer_question, insert_question};
+
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status,iteration,attempt) \
+             VALUES ('q','a/b','main','feature','spec',120,'needs_input',1,1) RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+        insert_question(&db, id, 1, "Which option?").await?;
+
+        assert_eq!(
+            answer_question(&db, id, "Option A", "orchestrator").await?,
+            Some(2)
+        );
+        let t = super::get_task(&db, id).await?.unwrap();
+        assert_eq!(t.status, "queued");
+        assert_eq!(t.iteration, 2);
+        assert_eq!(t.attempt, 0);
+        let (answer, by): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT answer, answered_by FROM task_questions WHERE task_id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(answer.as_deref(), Some("Option A"));
+        assert_eq!(by.as_deref(), Some("orchestrator"));
+        assert_eq!(
+            answer_question(&db, id, "Again", "orchestrator").await?,
+            None
+        );
         Ok(())
     }
 }

@@ -134,6 +134,7 @@ impl AppState {
 
     pub async fn assignment(&self, task: &TaskRow) -> Result<Assignment> {
         let feedback = db::feedback(&self.db, task.id).await?;
+        let questions = db::questions(&self.db, task.id).await?;
         let sandbox = match &task.sandbox {
             Some(name) => catalog::sandbox(&self.db, name).await?,
             None => None,
@@ -167,7 +168,13 @@ impl AppState {
             base_branch: task.base_branch.clone(),
             branch: task.branch.clone(),
             branch_exists: task.head_sha.is_some(),
-            prompt: prompt::render(&self.template, task, &feedback, sandbox.as_ref()),
+            prompt: prompt::render(
+                &self.template,
+                task,
+                &feedback,
+                &questions,
+                sandbox.as_ref(),
+            ),
             verify_cmd: task.verify_cmd.clone(),
             model: task.model.clone(),
             timeout_sec: task.timeout_sec as u64,
@@ -210,6 +217,7 @@ impl AppState {
             Outcome::NoChanges => (TaskStatus::Failed, Some("no_changes".into())),
             Outcome::TimedOut => (TaskStatus::Failed, Some("timeout".into())),
             Outcome::Cancelled => (TaskStatus::Cancelled, Some("cancelled".into())),
+            Outcome::Question => (TaskStatus::NeedsInput, None),
             Outcome::Error => (
                 TaskStatus::Failed,
                 Some(format!(
@@ -239,6 +247,11 @@ impl AppState {
             );
             return Ok(());
         }
+        if status == TaskStatus::NeedsInput
+            && let Some(question) = report.question.as_deref()
+        {
+            db::insert_question(&self.db, task.id, report.iteration, question).await?;
+        }
 
         let verify = match &report.verify {
             Some(v) if v.passed => " · проверка ✓",
@@ -250,6 +263,7 @@ impl AppState {
                 format!("{}: передано на пред-ревью{verify}", report.worker)
             }
             (TaskStatus::Review, _) => format!("{}: готово к ревью{verify}", report.worker),
+            (TaskStatus::NeedsInput, _) => format!("{}: вопрос агента", report.worker),
             (_, Some(r)) => format!("{}: {r}", report.worker),
             _ => report.worker.clone(),
         };
@@ -936,6 +950,7 @@ mod tests {
             base_sync: Some("conflicts: a.rs, b.rs".into()),
             memory_peak_mb: None,
             token_stats: None,
+            question: None,
         };
         let md = report_markdown(&task, &r, "$", None);
         assert!(md.contains("Синхронизация с базовой веткой: conflicts: a.rs, b.rs"));
@@ -1007,6 +1022,7 @@ mod tests {
             base_sync: None,
             memory_peak_mb: None,
             token_stats: None,
+            question: None,
         };
         assert!(!report_markdown(&task, &r, "$", None).contains("Куда ушли токены"));
         r.token_stats = Some(TokenStats {

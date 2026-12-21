@@ -47,6 +47,7 @@ it waits while all keys of that model are busy, tasks for other models go ahead.
 Loop: submit_task (one focused change, with acceptance criteria and a verify_cmd) → wait_tasks →
 get_task (agent report, files, verification) → get_diff for the files you need →
 merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.
+A task in needs_input asks a question: read it with get_task and reply with answer_task.
 At the start of a session, and again after your context was compacted or summarized, call `guide`: the full rules (model choice, how to write a spec, how to review).
 Clients without MCP Tasks get `wait_tasks` back after at most {max_wait_sec} seconds and should call it again until the tasks leave queued/running/pre_review.
 Pass `timeout_sec` below the client's own tool-call timeout.";
@@ -201,7 +202,7 @@ pub struct RebuildSandbox {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListTasks {
-    /// queued, running, pre_review, review, merged, failed or cancelled. Omit for all.
+    /// queued, running, pre_review, review, merged, failed, needs_input or cancelled. Omit for all.
     pub status: Option<String>,
     /// Default 20.
     pub limit: Option<i64>,
@@ -232,6 +233,13 @@ pub struct RequestChanges {
     /// What to fix, concretely. Sent to the agent along with the original spec;
     /// the agent continues on the same branch and the PR is updated.
     pub feedback: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnswerTask {
+    pub id: i64,
+    /// The answer to the agent's question, deciding the options it listed.
+    pub answer: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -451,6 +459,11 @@ impl ClusterMcp {
         );
         active.extend(
             db::list_tasks(&self.st.db, Some("pre_review"), 50)
+                .await
+                .map_err(err)?,
+        );
+        active.extend(
+            db::list_tasks(&self.st.db, Some("needs_input"), 50)
                 .await
                 .map_err(err)?,
         );
@@ -842,6 +855,7 @@ impl ClusterMcp {
             .map_err(err)?
             .ok_or_else(|| err("задача не найдена"))?;
         let reviews = db::get_reviews(&self.st.db, t.id).await.map_err(err)?;
+        let questions = db::questions(&self.st.db, t.id).await.map_err(err)?;
         let active_review = (t.status() == TaskStatus::PreReview)
             .then(|| reviews.iter().find(|r| r.status == "running"))
             .flatten();
@@ -852,6 +866,12 @@ impl ClusterMcp {
         }
         if let Some(note) = &t.review_note {
             let _ = writeln!(s, "{note}");
+        }
+        if t.status() == TaskStatus::NeedsInput
+            && let Some(q) = questions.iter().rev().find(|q| q.answer.is_none())
+        {
+            let _ = writeln!(s, "Вопрос агента (итерация {}):", q.iteration);
+            let _ = writeln!(s, "{}", fenced_block(q.question.trim()));
         }
         let _ = writeln!(
             s,
@@ -1055,6 +1075,25 @@ impl ClusterMcp {
                 let _ = writeln!(s, "- после итерации {}: {}", f.iteration, f.feedback.trim());
             }
         }
+        let answered: Vec<_> = questions.iter().filter(|q| q.answer.is_some()).collect();
+        if !answered.is_empty() {
+            s.push_str("\n### Вопросы и ответы\n");
+            for q in answered {
+                let by = q
+                    .answered_by
+                    .as_deref()
+                    .map(|b| format!(" ({b})"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    s,
+                    "\n**Вопрос (итерация {})**\n{}\n\n**Ответ{}:** {}",
+                    q.iteration,
+                    fenced_block(q.question.trim()),
+                    by,
+                    q.answer.as_deref().unwrap_or("").trim()
+                );
+            }
+        }
         let events = db::events(&self.st.db, t.id, 8).await.map_err(err)?;
         s.push_str("\n### События\n");
         for e in events {
@@ -1092,6 +1131,28 @@ impl ClusterMcp {
             &diff[..cut],
             diff.len()
         ))
+    }
+
+    #[tool(
+        description = "Answer the question of a task in needs_input (see get_task). The task continues \
+        with a new iteration on the same branch. Answer the question and decide the options it lists; \
+        do not change the task's scope here."
+    )]
+    async fn answer_task(&self, Parameters(p): Parameters<AnswerTask>) -> ToolResult {
+        let answer = p.answer.trim();
+        if answer.is_empty() {
+            return Err(err("ответ пуст"));
+        }
+        match db::answer_question(&self.st.db, p.id, answer, "orchestrator")
+            .await
+            .map_err(err)?
+        {
+            Some(it) => {
+                self.st.queued.notify_waiters();
+                Ok(format!("#{} снова в очереди, итерация {it}.", p.id))
+            }
+            None => Err(err("задача не ждёт ответа (нужен статус needs_input)")),
+        }
     }
 
     #[tool(
@@ -1516,6 +1577,9 @@ fn task_line(
         if let Some(a) = &r.activity {
             s.push_str(&activity_suffix(&a.0, now, stall_warn_min));
         }
+    }
+    if t.status() == TaskStatus::NeedsInput {
+        s.push_str(" · вопрос");
     }
     if t.iteration > 1 {
         let _ = write!(s, " · итерация {}", t.iteration);

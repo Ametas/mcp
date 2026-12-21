@@ -331,6 +331,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
             "usage": r.usage,
             "memory_peak_mb": r.memory_peak_mb,
             "token_stats": r.token_stats,
+            "question": r.question,
         })
     });
     let usage = db::task_usage(&st.db, id).await?;
@@ -338,6 +339,21 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         .await?
         .into_iter()
         .map(|e| json!({ "at": e.at, "kind": e.kind, "message": e.message }))
+        .collect();
+    let questions: Vec<Value> = db::questions(&st.db, id)
+        .await?
+        .into_iter()
+        .map(|q| {
+            json!({
+                "id": q.id,
+                "iteration": q.iteration,
+                "question": q.question,
+                "answer": q.answer,
+                "answered_by": q.answered_by,
+                "created_at": q.created_at,
+                "answered_at": q.answered_at,
+            })
+        })
         .collect();
     let feedback: Vec<Value> = db::feedback(&st.db, id)
         .await?
@@ -430,6 +446,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "usage": usage_json(&usage),
         "events": events,
         "feedback": feedback,
+        "questions": questions,
         "now": now,
     })))
 }

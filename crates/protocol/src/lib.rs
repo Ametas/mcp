@@ -22,6 +22,8 @@ pub enum TaskStatus {
     Merged,
     /// The run failed (see `failure_reason`); can be re-queued with feedback.
     Failed,
+    /// The agent stopped and asked a question; waiting for an answer.
+    NeedsInput,
     /// Cancelled by the orchestrator.
     Cancelled,
 }
@@ -35,6 +37,7 @@ impl TaskStatus {
             TaskStatus::Review => "review",
             TaskStatus::Merged => "merged",
             TaskStatus::Failed => "failed",
+            TaskStatus::NeedsInput => "needs_input",
             TaskStatus::Cancelled => "cancelled",
         }
     }
@@ -47,6 +50,7 @@ impl TaskStatus {
             "review" => TaskStatus::Review,
             "merged" => TaskStatus::Merged,
             "failed" => TaskStatus::Failed,
+            "needs_input" => TaskStatus::NeedsInput,
             "cancelled" => TaskStatus::Cancelled,
             _ => return None,
         })
@@ -415,6 +419,8 @@ pub enum Outcome {
     TimedOut,
     /// The run was stopped because the master cancelled the task.
     Cancelled,
+    /// The agent stopped to ask a question (`.cluster/question.md`).
+    Question,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +483,9 @@ pub struct Report {
     /// workers or runs without tool events.
     #[serde(default)]
     pub token_stats: Option<TokenStats>,
+    /// The question the agent asked, when `outcome` is `Question`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 /// Context growth and tool output cost of one agent run.
@@ -649,5 +658,51 @@ mod tests {
     fn cache_hit_uses_the_whole_context_as_denominator() {
         assert_eq!(cache_hit_percent(100, 800, 100), Some(80.0));
         assert_eq!(cache_hit_percent(0, 0, 0), None);
+    }
+
+    #[test]
+    fn old_report_without_question_still_parses() {
+        let old = r#"{
+            "task_id": 7, "attempt": 1, "worker": "w1", "outcome": "pushed",
+            "head_sha": "abc", "agent_summary": "done", "agent_exit_code": 0,
+            "agent_log_tail": "", "files": [], "diff": "", "diff_truncated": false,
+            "verify": null, "error": null, "duration_sec": 5
+        }"#;
+        let report: Report = serde_json::from_str(old).unwrap();
+        assert_eq!(report.task_id, 7);
+        assert_eq!(report.question, None);
+    }
+
+    #[test]
+    fn old_assignment_without_new_optional_fields_still_parses() {
+        let old = r#"{
+            "task_id": 3, "attempt": 1, "iteration": 1, "title": "t",
+            "repo": "o/r", "base_branch": "main", "branch": "agent/task-3",
+            "branch_exists": false, "prompt": "p", "verify_cmd": null,
+            "model": null, "timeout_sec": 60
+        }"#;
+        let a: Assignment = serde_json::from_str(old).unwrap();
+        assert_eq!(a.task_id, 3);
+        assert!(a.sandbox.is_none());
+        assert!(a.llm.is_none());
+        assert!(a.resources.is_none());
+    }
+
+    #[test]
+    fn question_outcome_and_needs_input_status_round_trip() {
+        let outcome: Outcome = serde_json::from_str("\"question\"").unwrap();
+        assert_eq!(outcome, Outcome::Question);
+        assert_eq!(
+            serde_json::to_string(&Outcome::Question).unwrap(),
+            "\"question\""
+        );
+        let status: TaskStatus = serde_json::from_str("\"needs_input\"").unwrap();
+        assert_eq!(status, TaskStatus::NeedsInput);
+        assert_eq!(status.as_str(), "needs_input");
+        assert_eq!(
+            TaskStatus::parse("needs_input"),
+            Some(TaskStatus::NeedsInput)
+        );
+        assert!(!TaskStatus::NeedsInput.is_active());
     }
 }

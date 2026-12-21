@@ -29,6 +29,25 @@ use crate::memory::{MemoryTracker, container_oom_killed, oom_message};
 
 const LOG_TAIL_BYTES: usize = 48 * 1024;
 const SUMMARY_MAX_BYTES: usize = 8 * 1024;
+const QUESTION_MAX_BYTES: usize = 4000;
+
+/// How a run should stop when the agent may have asked a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestionStop {
+    Question,
+    Timeout,
+    Continue,
+}
+
+fn question_stop(timed_out: bool, question: Option<&str>) -> QuestionStop {
+    if timed_out {
+        QuestionStop::Timeout
+    } else if question.is_some_and(|q| !q.trim().is_empty()) {
+        QuestionStop::Question
+    } else {
+        QuestionStop::Continue
+    }
+}
 
 /// Why a run stopped early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +136,7 @@ impl Runner<'_> {
             base_sync: None,
             memory_peak_mb: None,
             token_stats: None,
+            question: None,
         };
         let res = self.run_inner(&ws, &mut report).await;
         report.duration_sec = started.elapsed().as_secs();
@@ -350,15 +370,23 @@ impl Runner<'_> {
         let _ = tokio::fs::remove_file(repo.join(".git/config")).await;
         tokio::fs::write(repo.join(".git/config"), &git_config).await?;
 
-        report.agent_summary =
-            read_regular_file(&scratch.join("report.md"), SUMMARY_MAX_BYTES).await;
+        let summary = read_regular_file(&scratch.join("report.md"), SUMMARY_MAX_BYTES).await;
+        let question = read_regular_file(&scratch.join("question.md"), QUESTION_MAX_BYTES).await;
+        let stop = question_stop(run.timed_out, question.as_deref());
         // The scratch dir holds the agent's HOME (sessions, caches): it must never be
         // committed, whatever the agent did to .git/info/exclude.
         remove_dir(&scratch).await?;
-        if run.timed_out {
+        if stop == QuestionStop::Timeout {
+            report.agent_summary = summary;
             report.outcome = Outcome::TimedOut;
             report.error = Some(format!("agent exceeded {} min", a.timeout_sec / 60));
             return Ok(());
+        }
+        if stop == QuestionStop::Question {
+            report.question = question.map(|q| q.trim().to_string());
+            report.agent_summary = None;
+        } else {
+            report.agent_summary = summary;
         }
 
         // 3. Commit whatever the agent left (it may also have committed itself).
@@ -393,6 +421,10 @@ impl Runner<'_> {
             .trim()
             .to_string();
         if head == start_sha {
+            if report.question.is_some() {
+                report.outcome = Outcome::Question;
+                return Ok(());
+            }
             report.outcome = Outcome::NoChanges;
             if run.exit_code != Some(0) {
                 report.outcome = Outcome::Error;
@@ -409,7 +441,9 @@ impl Runner<'_> {
         }
 
         // 4. Verify (after committing, so build artefacts never get committed).
-        if let Some(cmd) = &a.verify_cmd {
+        if report.question.is_none()
+            && let Some(cmd) = &a.verify_cmd
+        {
             self.activity.lock().unwrap().set_phase("verify");
             tokio::fs::create_dir_all(scratch.join("home")).await?;
             let argv = vec!["sh".to_string(), "-c".to_string(), cmd.clone()];
@@ -475,7 +509,11 @@ impl Runner<'_> {
             }
         }
         report.head_sha = Some(head);
-        report.outcome = Outcome::Pushed;
+        report.outcome = if report.question.is_some() {
+            Outcome::Question
+        } else {
+            Outcome::Pushed
+        };
         Ok(())
     }
 
@@ -1516,6 +1554,20 @@ mod tests {
         }
         remove_dir(&root).await.unwrap();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn question_stop_prefers_timeout_and_ignores_blank_questions() {
+        assert_eq!(
+            question_stop(false, Some("Which option?")),
+            QuestionStop::Question
+        );
+        assert_eq!(
+            question_stop(true, Some("Which option?")),
+            QuestionStop::Timeout
+        );
+        assert_eq!(question_stop(false, Some("  \n")), QuestionStop::Continue);
+        assert_eq!(question_stop(false, None), QuestionStop::Continue);
     }
 
     #[test]
