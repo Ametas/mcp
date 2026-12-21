@@ -99,12 +99,16 @@ mod tests {
         drop(again);
 
         let p = pool.clone();
+        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let _guard = p.acquire();
+            let _ = acquired_tx.send(());
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
+        acquired_rx.await.unwrap();
         task.abort();
-        let _ = task.await;
+        let join = task.await;
+        assert!(join.unwrap_err().is_cancelled());
         let again = pool.acquire();
         assert_eq!(again.index(), 0);
     }

@@ -1331,6 +1331,13 @@ async fn append(path: &Path, text: &str) -> Result<()> {
 const SLOT_CACHE_MEASURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn dir_size(dir: &Path) -> Result<u64> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(0),
+        Ok(meta) if !meta.is_dir() => return Ok(0),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    }
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -1611,6 +1618,29 @@ default_model = "m"
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn dir_size_skips_symlink_root() {
+        let root = std::env::temp_dir().join(format!(
+            "cluster-slot-root-link-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "cluster-slot-root-outside-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big"), vec![0u8; 500]).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        assert_eq!(dir_size(&root).unwrap(), 0);
+        assert!(outside.join("big").exists());
+        let _ = std::fs::remove_file(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
     #[tokio::test]
     async fn slot_cache_size_ignores_symlinks() {
         let root = std::env::temp_dir().join(format!(
@@ -1638,11 +1668,13 @@ default_model = "m"
 
     #[tokio::test]
     async fn slot_cache_measurement_times_out() {
-        let size = measure_with_timeout(Duration::from_millis(10), || {
-            std::thread::sleep(Duration::from_millis(150));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let size = measure_with_timeout(Duration::from_millis(20), move || {
+            let _ = rx.recv();
             Ok(1)
         })
         .await;
+        let _ = tx.send(());
         assert_eq!(size, None);
     }
 
