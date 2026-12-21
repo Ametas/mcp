@@ -1,0 +1,12 @@
+/* ---- usage ---- */
+.currency-form { display: flex; align-items: center; gap: 6px; }
+.currency-form input { width: 76px; padding: 3px 7px; font-size: 12px; }
+.currency-form .err { font-size: 12px; }
+.stat-grid.usage { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#usage-details h3 { margin: 16px 0 8px; font-size: 14px; }
+.usage-breakdown { margin-top: 8px; }
+.usage-total { font-weight: 650; background: var(--surface-2); }
+
+@media (max-width: 900px) {
+  .stat-grid.usage { grid-template-columns: 1fr; }
+}

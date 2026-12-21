@@ -1,0 +1,6 @@
+/* ---- sandboxes: builds and model chips ---- */
+.build { font-size: 12px; white-space: nowrap; display: flex; align-items: center; gap: 5px; margin: 1px 0; }
+.build svg { width: 12px; height: 12px; flex: none; }
+.chip.def { border-color: var(--info); color: #9fd0ff; }
+.chip.nokey { border-color: rgba(255, 69, 58, .55); color: var(--bad); }
+.chip .c-meta { color: var(--muted); font-size: 11px; }

@@ -66,8 +66,127 @@ fn activity_json(a: &Activity, now: DateTime<Utc>, stall_warn_min: u64) -> Value
 }
 
 const PAGE: &str = include_str!("../static/index.html");
-const APP_CSS: &str = include_str!("../static/app.css");
-const APP_JS: &str = include_str!("../static/app.js");
+const ASSETS: &[(&str, &str, &str)] = &[
+    (
+        "js/core.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/core.mjs"),
+    ),
+    (
+        "js/main.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/main.mjs"),
+    ),
+    (
+        "js/md.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/md.mjs"),
+    ),
+    (
+        "js/keys.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/keys.mjs"),
+    ),
+    (
+        "js/overview.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/overview.mjs"),
+    ),
+    (
+        "js/route.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/route.mjs"),
+    ),
+    (
+        "js/sandboxes.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/sandboxes.mjs"),
+    ),
+    (
+        "js/settings.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/settings.mjs"),
+    ),
+    (
+        "js/task.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/task.mjs"),
+    ),
+    (
+        "js/tasks.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/tasks.mjs"),
+    ),
+    (
+        "js/usage.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/usage.mjs"),
+    ),
+    (
+        "js/workers.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/workers.mjs"),
+    ),
+    (
+        "css/base.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/base.css"),
+    ),
+    (
+        "css/ui.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/ui.css"),
+    ),
+    (
+        "css/overview.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/overview.css"),
+    ),
+    (
+        "css/tasks.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/tasks.css"),
+    ),
+    (
+        "css/task.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/task.css"),
+    ),
+    (
+        "css/usage.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/usage.css"),
+    ),
+    (
+        "css/workers.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/workers.css"),
+    ),
+    (
+        "css/sandboxes.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/sandboxes.css"),
+    ),
+    (
+        "css/keys.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/keys.css"),
+    ),
+    (
+        "css/settings.css",
+        "text/css; charset=utf-8",
+        include_str!("../static/css/settings.css"),
+    ),
+];
+
+fn asset_entry(path: &str) -> Option<(&'static str, &'static str)> {
+    let path = path.trim_start_matches('/');
+    ASSETS
+        .iter()
+        .copied()
+        .find(|(p, _, _)| *p == path)
+        .map(|(_, content_type, body)| (content_type, body))
+}
 
 /// The admin page and its API (guarded), plus the login routes (public).
 pub fn router(st: AppState) -> Router<AppState> {
@@ -76,14 +195,7 @@ pub fn router(st: AppState) -> Router<AppState> {
             "/",
             get(|| async { asset(PAGE, "text/html; charset=utf-8") }),
         )
-        .route(
-            "/assets/app.css",
-            get(|| async { asset(APP_CSS, "text/css") }),
-        )
-        .route(
-            "/assets/app.js",
-            get(|| async { asset(APP_JS, "text/javascript") }),
-        )
+        .route("/assets/{*path}", get(asset_file))
         .route("/api/overview", get(overview))
         .route("/api/tasks/{id}", get(task_detail))
         .route("/github/connect", get(github_setup::connect))
@@ -143,6 +255,13 @@ async fn update_currency(State(st): State<AppState>, Json(input): Json<CurrencyI
     match ui::save_currency(&st.db, &input.currency).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn asset_file(Path(path): Path<String>) -> Response {
+    match asset_entry(&path) {
+        Some((content_type, body)) => asset(body, content_type),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -581,11 +700,12 @@ async fn rebuild_sandbox(State(st): State<AppState>, Path(name): Path<String>) -
 
 #[cfg(test)]
 mod tests {
-    use super::{APP_CSS, APP_JS, PAGE, activity_json, origin_matches};
+    use super::{ASSETS, PAGE, activity_json, asset_entry, origin_matches};
     use axum::http::{HeaderMap, HeaderValue, header};
     use chrono::Utc;
     use cluster_protocol::{Activity, StepUsage, Usage};
     use serde_json::json;
+    use std::path::{Path as FsPath, PathBuf};
 
     #[test]
     fn activity_json_includes_live_usage_and_last_step() {
@@ -619,11 +739,9 @@ mod tests {
     /// The admin runs behind our own proxy and must not fetch anything external.
     #[test]
     fn static_assets_load_no_external_resources() {
-        for (name, body) in [
-            ("index.html", PAGE),
-            ("app.css", APP_CSS),
-            ("app.js", APP_JS),
-        ] {
+        for (name, body) in std::iter::once(("index.html", PAGE))
+            .chain(ASSETS.iter().map(|(path, _, body)| (*path, *body)))
+        {
             // An http(s) URL may only come from API data at runtime (e.g. PR
             // links), never as a literal in the markup, styles or script.
             for line in body.lines() {
@@ -635,6 +753,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn static_dir() -> PathBuf {
+        FsPath::new(env!("CARGO_MANIFEST_DIR")).join("static")
+    }
+
+    fn walk_files(dir: &FsPath, base: &FsPath, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk_files(&path, base, out);
+            } else {
+                let rel = path.strip_prefix(base).unwrap();
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    fn module_imports(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for needle in ["from \"", "from '", "import \"", "import '"] {
+            let quote = needle.chars().last().unwrap();
+            let mut rest = src;
+            while let Some(idx) = rest.find(needle) {
+                let after = &rest[idx + needle.len()..];
+                let Some(end) = after.find(quote) else { break };
+                out.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
+        }
+        out
+    }
+
+    fn resolve_import(base_file: &str, spec: &str) -> String {
+        let mut parts: Vec<&str> = base_file.split('/').collect();
+        parts.pop();
+        for seg in spec.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                seg => parts.push(seg),
+            }
+        }
+        parts.join("/")
+    }
+
+    #[test]
+    fn static_files_and_references_are_in_assets() {
+        let base = static_dir();
+        let mut files = Vec::new();
+        for sub in ["js", "css"] {
+            walk_files(&base.join(sub), &base, &mut files);
+        }
+        assert!(!files.is_empty());
+        for file in &files {
+            assert!(
+                ASSETS.iter().any(|(path, _, _)| path == file),
+                "static/{file} is missing from ASSETS"
+            );
+        }
+        for (path, content_type, _) in ASSETS {
+            if path.ends_with(".js") || path.ends_with(".mjs") {
+                assert_eq!(*content_type, "text/javascript; charset=utf-8");
+            } else if path.ends_with(".css") {
+                assert_eq!(*content_type, "text/css; charset=utf-8");
+            }
+        }
+
+        let mut refs = Vec::new();
+        let mut rest = PAGE;
+        while let Some(idx) = rest.find("assets/") {
+            let after = &rest[idx + "assets/".len()..];
+            let end = after
+                .find(&['"', '\'', ' ', '>', '\n', '\r'][..])
+                .unwrap_or(after.len());
+            refs.push(after[..end].to_string());
+            rest = &after[end..];
+        }
+        assert!(!refs.is_empty());
+        for r in &refs {
+            assert!(
+                ASSETS.iter().any(|(path, _, _)| path == r),
+                "index.html references missing asset assets/{r}"
+            );
+        }
+
+        for file in files.iter().filter(|f| f.ends_with(".mjs")) {
+            let src = std::fs::read_to_string(base.join(file)).unwrap();
+            for spec in module_imports(&src) {
+                assert!(
+                    spec.starts_with("./") || spec.starts_with("../"),
+                    "{file}: non-relative import {spec}"
+                );
+                let resolved = resolve_import(file, &spec);
+                assert!(
+                    ASSETS.iter().any(|(path, _, _)| path == &resolved),
+                    "{file} imports missing module {spec} (resolved to {resolved})"
+                );
+            }
+        }
+
+        assert!(asset_entry("js/core.mjs").is_some());
+        assert!(asset_entry("/css/base.css").is_some());
+        assert!(asset_entry("js/missing.mjs").is_none());
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {

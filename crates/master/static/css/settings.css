@@ -1,0 +1,15 @@
+/* ---- github ---- */
+.gh { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+.gh .line { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+.gh form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.gh .field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.gh .field input { min-width: 220px; }
+.gh-inst { display: flex; flex-wrap: wrap; gap: 8px; }
+.gh-inst .inst { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; }
+
+/* ---- checks ---- */
+.check-row { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; padding: 14px 16px; }
+.check-row + .check-row { border-top: 1px solid var(--line); }
+.check-text { flex: 1 1 320px; min-width: 0; }
+.check-state { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.check-state .cell-sub { margin: 0; }
