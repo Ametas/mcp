@@ -124,6 +124,7 @@
           <span class="grow"></span>
           <button class="btn-ghost sm" type="button" id="add-sb-btn">+ песочница</button>
           <button class="btn-ghost sm" type="button" id="review-settings-btn">Настройки пред-ревью</button>
+          <button class="btn-ghost sm" type="button" id="spec-check-settings-btn">Проверка постановки</button>
         </div>
         <div class="sec-body">
           <div id="sandboxes-box"></div>
@@ -250,6 +251,16 @@
     <label>CPU, ядер<input name="cpus" type="number" min="0.01" step="any" required></label>
     <div class="buttons"><span class="err" id="reviewErr"></span>
       <button class="btn-ghost" type="button" id="review-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+  </form>
+</dialog>
+
+<dialog id="specCheckDialog">
+  <div class="dlg-head"><h3>Проверка постановки</h3></div>
+  <form id="specCheckForm">
+    <label class="check wide"><input name="enabled" type="checkbox"> Проверять постановку перед созданием задачи</label>
+    <label class="wide">Модель<select name="model"></select></label>
+    <div class="buttons"><span class="err" id="specCheckErr"></span>
+      <button class="btn-ghost" type="button" id="spec-check-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
   </form>
 </dialog>
 

@@ -10,6 +10,7 @@ mod mcp;
 mod prompt;
 mod review;
 mod service;
+mod spec_check;
 mod tg_bot;
 mod ui;
 mod worker_api;

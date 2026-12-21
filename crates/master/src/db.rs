@@ -184,6 +184,13 @@ pub async fn running_reviews(db: &Db, task_ids: &[i64]) -> sqlx::Result<Vec<Revi
     .await
 }
 
+pub async fn task_id_by_idempotency_key(db: &Db, key: &str) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar("SELECT id FROM tasks WHERE idempotency_key = $1")
+        .bind(key)
+        .fetch_optional(db)
+        .await
+}
+
 /// Inserts a task, or returns the existing one with the same idempotency key.
 /// The bool is `true` when a new task was created.
 pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
