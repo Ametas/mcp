@@ -80,8 +80,8 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn resources(&self) -> cluster_protocol::Resources {
         cluster_protocol::Resources {
-            memory_mb: self.memory_mb as u64,
-            cpus: self.cpus,
+            memory_mb: Some(self.memory_mb as u64),
+            cpus: Some(self.cpus),
         }
     }
 
@@ -830,7 +830,7 @@ mod tests {
             memory_mb: s.memory_mb,
             cpus: s.cpus,
         };
-        assert_eq!(sb.resources().memory_mb, 3072);
-        assert_eq!(sb.resources().cpus, 3.0);
+        assert_eq!(sb.resources().memory_mb, Some(3072));
+        assert_eq!(sb.resources().cpus, Some(3.0));
     }
 }

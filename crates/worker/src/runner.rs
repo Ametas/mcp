@@ -63,14 +63,28 @@ pub struct Runner<'a> {
     pub images: &'a Images,
 }
 
+fn resolve_limits(
+    resources: Option<cluster_protocol::Resources>,
+    agent_memory_mb: u64,
+    agent_cpus: f64,
+) -> (u64, f64) {
+    let memory_mb = resources
+        .and_then(|r| r.memory_mb)
+        .unwrap_or(agent_memory_mb);
+    let cpus = resources.and_then(|r| r.cpus).unwrap_or(agent_cpus);
+    (memory_mb, cpus)
+}
+
 impl Runner<'_> {
-    /// The memory limit for this run: the master's sandbox limit (`resources`),
-    /// or the worker's `agent.memory_mb` for tasks without a sandbox.
+    /// The memory limit for this run: the master's limit (`resources`) or the
+    /// worker's `agent.memory_mb`.
     fn effective_memory_mb(&self) -> u64 {
-        match self.a.resources {
-            Some(r) => r.memory_mb,
-            None => self.cfg.agent.memory_mb,
-        }
+        resolve_limits(
+            self.a.resources,
+            self.cfg.agent.memory_mb,
+            self.cfg.agent.cpus,
+        )
+        .0
     }
 
     /// Returns `None` when the worker is shutting down (no report is sent).
@@ -751,11 +765,9 @@ impl Runner<'_> {
         image: &str,
     ) -> Result<ExecResult> {
         let ag = &self.cfg.agent;
-        // Limits come from the master (the sandbox); the worker's own are the fallback.
-        let (memory_mb, cpus) = match self.a.resources {
-            Some(r) => (r.memory_mb, r.cpus),
-            None => (ag.memory_mb, ag.cpus),
-        };
+        // Limits come from the master (the sandbox or a task override); each
+        // missing value falls back to the worker's own agent config.
+        let (memory_mb, cpus) = resolve_limits(self.a.resources, ag.memory_mb, ag.cpus);
         // The key only for the agent run; verify gets the same image, not the key.
         let llm = self.a.llm.as_ref().filter(|_| agent_events);
         let has_llm = llm.is_some();
@@ -1357,6 +1369,22 @@ mod tests {
         assert_eq!(f.len(), 2);
         assert_eq!((f[0].added, f[0].removed), (Some(3), Some(1)));
         assert_eq!(f[1].added, None);
+    }
+
+    #[test]
+    fn resolves_each_resource_override_independently() {
+        use cluster_protocol::Resources;
+        let memory_only = Some(Resources {
+            memory_mb: Some(4096),
+            cpus: None,
+        });
+        assert_eq!(resolve_limits(memory_only, 2048, 1.5), (4096, 1.5));
+        let cpu_only = Some(Resources {
+            memory_mb: None,
+            cpus: Some(3.0),
+        });
+        assert_eq!(resolve_limits(cpu_only, 2048, 1.5), (2048, 3.0));
+        assert_eq!(resolve_limits(None, 2048, 1.5), (2048, 1.5));
     }
 
     #[test]

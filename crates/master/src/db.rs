@@ -53,9 +53,14 @@ pub struct TaskRow {
     pub review_note: Option<String>,
     /// Live progress while the task is running.
     pub activity: Option<Json<Activity>>,
-    /// Memory reserved for the task when it was claimed (the sandbox's
-    /// `memory_mb`, or the worker's default for tasks without a sandbox).
+    /// Memory reserved for the task when it was claimed (the task's override,
+    /// the sandbox's `memory_mb`, or the worker's default for tasks without a
+    /// sandbox).
     pub memory_mb: Option<i32>,
+    /// Per-task memory override requested at submit time; `None`: use the sandbox.
+    pub memory_request_mb: Option<i64>,
+    /// Per-task CPU override requested at submit time; `None`: use the sandbox.
+    pub cpus_request: Option<f64>,
     /// Peak memory the agent container used, in MB (from the report or the
     /// running task's samples); `None` when not measured.
     pub memory_peak_mb: Option<i64>,
@@ -71,7 +76,7 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb, effort";
+    sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb, effort, memory_request_mb, cpus_request";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -124,6 +129,8 @@ pub struct NewTask {
     pub priority: i32,
     pub idempotency_key: Option<String>,
     pub review_enabled: bool,
+    pub memory_request_mb: Option<i64>,
+    pub cpus_request: Option<f64>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -198,8 +205,9 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     let branch = format!("{}/task-{}-{}", t.branch_prefix, id, slug(&t.title));
     let row: TaskRow = sqlx::query_as(&format!(
         "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
-          timeout_sec, priority, idempotency_key, sandbox, pinned_worker, review_enabled, effort) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {TASK_COLS}"
+          timeout_sec, priority, idempotency_key, sandbox, pinned_worker, review_enabled, effort, \
+          memory_request_mb, cpus_request) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING {TASK_COLS}"
     ))
     .bind(id)
     .bind(&t.title)
@@ -217,6 +225,8 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     .bind(&t.pinned_worker)
     .bind(t.review_enabled)
     .bind(&t.effort)
+    .bind(t.memory_request_mb)
+    .bind(t.cpus_request)
     .fetch_one(&mut *tx)
     .await?;
     add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
@@ -280,9 +290,10 @@ pub async fn statuses(db: &Db, ids: &[i64]) -> sqlx::Result<Vec<(i64, String)>> 
 /// Atomically hands the next runnable task to `worker`.
 ///
 /// A task is runnable when (1) for a sandboxed task, an enabled key serving its
-/// model has a free slot, and (2) its memory (the sandbox's `memory_mb`, or the
-/// worker's own default for tasks without a sandbox) fits into what this worker
-/// has left: its reported capacity minus the memory of its running tasks.
+/// model has a free slot, and (2) its memory (the task's override, the
+/// sandbox's `memory_mb`, or the worker's own default for tasks without a
+/// sandbox) fits into what this worker has left: its reported capacity minus
+/// the memory of its running tasks.
 /// Among runnable tasks the order is priority, then FIFO. While a model's keys
 /// are busy its tasks wait and tasks for other models go ahead; tasks of one
 /// sandbox keep their order, but a lighter sandbox's task can pass a heavier
@@ -305,7 +316,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
              CASE WHEN t.sandbox IS NULL THEN NULL ELSE \
                  (SELECT f.id FROM free f WHERE t.model = ANY(f.models) ORDER BY f.free DESC, f.id LIMIT 1) \
              END, \
-             COALESCE(s.memory_mb, w.default_memory_mb) \
+             COALESCE(t.memory_request_mb, s.memory_mb, w.default_memory_mb)::int \
          FROM tasks t \
          LEFT JOIN sandboxes s ON s.name = t.sandbox \
          LEFT JOIN workers w ON w.name = $1 \
@@ -314,7 +325,7 @@ pub async fn claim(db: &Db, worker: &str, lease_sec: i64) -> sqlx::Result<Option
            AND (t.pinned_worker IS NULL OR t.pinned_worker = $1) \
            AND (t.sandbox IS NULL OR EXISTS (SELECT 1 FROM free f WHERE t.model = ANY(f.models))) \
            AND (w.memory_capacity_mb IS NULL \
-                OR COALESCE(s.memory_mb, w.default_memory_mb, 0) <= w.memory_capacity_mb - \
+                OR COALESCE(t.memory_request_mb, s.memory_mb, w.default_memory_mb, 0) <= w.memory_capacity_mb - \
                    (SELECT COALESCE(SUM(r.memory_mb), 0) FROM tasks r \
                     WHERE r.status = 'running' AND r.worker = $1)) \
          ORDER BY t.priority DESC, t.id LIMIT 1",
@@ -998,6 +1009,65 @@ mod tests {
         assert_eq!(decide_instance("b", conflict), InstanceDecision::Refuse);
         let gone = inst(Some("a"), Some("b"), Some("b"), false);
         assert_eq!(decide_instance("b", gone), InstanceDecision::TakeOver);
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master claim_uses_task_memory_override -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn claim_uses_task_memory_override(db: crate::db::Db) -> sqlx::Result<()> {
+        use super::{claim, request_changes};
+
+        sqlx::query(
+            "INSERT INTO workers (name,version,slots_total,slots_busy,role,memory_capacity_mb,default_memory_mb) \
+             VALUES ('coder','test',1,0,'coder',8192,2048)",
+        )
+        .execute(&db)
+        .await?;
+        let too_heavy: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,priority,memory_request_mb) \
+             VALUES ('heavy','a/b','main','feature','spec',120,10,9000) RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+        let overridden: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,memory_request_mb,cpus_request) \
+             VALUES ('override','a/b','main','feature','spec',120,4096,3.5) RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+        let plain: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec) \
+             VALUES ('plain','a/b','main','feature','spec',120) RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+
+        let t = claim(&db, "coder", 90).await?.unwrap();
+        assert_eq!(t.id, overridden);
+        assert_eq!(t.memory_mb, Some(4096));
+        assert_eq!(t.memory_request_mb, Some(4096));
+        assert_eq!(t.cpus_request, Some(3.5));
+
+        sqlx::query("UPDATE tasks SET status = 'review' WHERE id = $1")
+            .bind(overridden)
+            .execute(&db)
+            .await?;
+        assert_eq!(request_changes(&db, overridden, "fix").await?, Some(2));
+        let t = claim(&db, "coder", 90).await?.unwrap();
+        assert_eq!(t.id, overridden);
+        assert_eq!(t.memory_mb, Some(4096));
+        assert_eq!(t.cpus_request, Some(3.5));
+
+        let p = claim(&db, "coder", 90).await?.unwrap();
+        assert_eq!(p.id, plain);
+        assert_eq!(p.memory_mb, Some(2048));
+        assert_eq!(p.memory_request_mb, None);
+        assert_eq!(p.cpus_request, None);
+
+        // The over-capacity task stays queued.
+        let heavy = super::get_task(&db, too_heavy).await?.unwrap();
+        assert_eq!(heavy.status, "queued");
+        Ok(())
     }
 
     /// Run with `DATABASE_URL=... cargo test -p cluster-master reviewer_heartbeat -- --ignored`.

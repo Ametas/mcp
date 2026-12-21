@@ -32,6 +32,20 @@ pub struct AppState {
     pub oauth_states: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
 }
 
+fn task_resources(
+    sandbox: Option<&catalog::Sandbox>,
+    memory_request_mb: Option<i64>,
+    cpus_request: Option<f64>,
+) -> Option<cluster_protocol::Resources> {
+    let base = sandbox.map(catalog::Sandbox::resources);
+    let memory_mb = memory_request_mb
+        .and_then(|m| u64::try_from(m).ok())
+        .or_else(|| base.as_ref().and_then(|r| r.memory_mb));
+    let cpus = cpus_request.or_else(|| base.as_ref().and_then(|r| r.cpus));
+    (memory_mb.is_some() || cpus.is_some())
+        .then_some(cluster_protocol::Resources { memory_mb, cpus })
+}
+
 impl AppState {
     pub async fn review_assignment(&self, job: review::ClaimedReview) -> Result<ReviewAssignment> {
         let task = db::get_task(&self.db, job.task_id)
@@ -130,6 +144,7 @@ impl AppState {
             }),
             _ => None,
         };
+        let resources = task_resources(sandbox.as_ref(), task.memory_request_mb, task.cpus_request);
         Ok(Assignment {
             task_id: task.id,
             attempt: task.attempt,
@@ -144,7 +159,7 @@ impl AppState {
             model: task.model.clone(),
             timeout_sec: task.timeout_sec as u64,
             sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
-            resources: sandbox.as_ref().map(catalog::Sandbox::resources),
+            resources,
             llm,
         })
     }
@@ -698,6 +713,17 @@ mod tests {
     use cluster_protocol::Activity;
 
     #[test]
+    fn assignment_resources_keep_independent_overrides_without_sandbox() {
+        let memory_only = task_resources(None, Some(4096), None).unwrap();
+        assert_eq!(memory_only.memory_mb, Some(4096));
+        assert_eq!(memory_only.cpus, None);
+        let cpu_only = task_resources(None, None, Some(3.5)).unwrap();
+        assert_eq!(cpu_only.memory_mb, None);
+        assert_eq!(cpu_only.cpus, Some(3.5));
+        assert!(task_resources(None, None, None).is_none());
+    }
+
+    #[test]
     fn formats_token_split_hit_rate_and_last_step() {
         let usage = Usage {
             cost_usd: 0.01,
@@ -832,6 +858,8 @@ mod tests {
             review_note: None,
             activity: None,
             memory_mb: None,
+            memory_request_mb: None,
+            cpus_request: None,
             memory_peak_mb: None,
         };
         let r = Report {
@@ -901,6 +929,8 @@ mod tests {
             review_note: None,
             activity: None,
             memory_mb: None,
+            memory_request_mb: None,
+            cpus_request: None,
             memory_peak_mb: None,
         };
         let mut r = Report {

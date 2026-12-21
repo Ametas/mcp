@@ -105,11 +105,15 @@ pub struct Heartbeat {
     pub default_memory_mb: Option<u64>,
 }
 
-/// Limits for one agent container, decided by the master (from the sandbox).
+/// Limits for one agent container, decided by the master (from the sandbox and
+/// per-task overrides). Each limit is optional and falls back to the worker's
+/// agent config when absent.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Resources {
-    pub memory_mb: u64,
-    pub cpus: f64,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub cpus: Option<f64>,
 }
 
 /// How a sandbox's image is obtained on a worker.

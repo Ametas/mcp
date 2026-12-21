@@ -65,6 +65,68 @@ fn err(e: impl std::fmt::Display) -> String {
     format!("Ошибка: {e:#}")
 }
 
+fn check_memory_fits_workers(
+    memory_mb: i64,
+    max_online_memory_mb: Option<i64>,
+    who: &str,
+    hint: &str,
+) -> Result<(), String> {
+    if let Some(max) = max_online_memory_mb
+        && memory_mb > max
+    {
+        return Err(format!(
+            "{who} нужно {memory_mb} МБ на агента, а у воркеров онлайн максимум {max} МБ: {hint}"
+        ));
+    }
+    Ok(())
+}
+
+fn checked_memory_mb(m: u64) -> Result<i64, String> {
+    i64::try_from(m).map_err(|_| format!("memory_mb слишком большой: {m}"))
+}
+
+fn validate_resource_request(
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+    max_online_memory_mb: Option<i64>,
+) -> Result<(), String> {
+    if let Some(m) = memory_mb {
+        if m < 256 {
+            return Err(format!("memory_mb должен быть не меньше 256, а не {m}"));
+        }
+        check_memory_fits_workers(
+            checked_memory_mb(m)?,
+            max_online_memory_mb,
+            "задаче",
+            "уменьши memory_mb",
+        )?;
+    }
+    if let Some(c) = cpus
+        && !(c.is_finite() && c > 0.0)
+    {
+        return Err(format!("cpus должен быть положительным числом, а не {c}"));
+    }
+    Ok(())
+}
+
+fn check_sandbox_memory_fits(
+    sandbox_name: &str,
+    sandbox_memory_mb: i64,
+    memory_request_mb: Option<i64>,
+    max_online_memory_mb: Option<i64>,
+) -> Result<(), String> {
+    if let Some(m) = memory_request_mb {
+        check_memory_fits_workers(m, max_online_memory_mb, "задаче", "уменьши memory_mb")
+    } else {
+        check_memory_fits_workers(
+            sandbox_memory_mb,
+            max_online_memory_mb,
+            &format!("песочнице {sandbox_name}"),
+            "уменьши память песочницы",
+        )
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SubmitTask {
     /// Short title, becomes the PR title and part of the branch name.
@@ -93,6 +155,11 @@ pub struct SubmitTask {
     pub effort: Option<String>,
     /// Time limit for one agent run, in minutes.
     pub timeout_min: Option<u64>,
+    /// Override the sandbox's memory limit for this task only, in MB. From 256
+    /// up to the largest memory capacity among online workers.
+    pub memory_mb: Option<u64>,
+    /// Override the sandbox's CPU limit for this task only. Must be positive.
+    pub cpus: Option<f64>,
     /// Higher runs first. Default 0.
     pub priority: Option<i32>,
     /// If a task with this key already exists, it is returned instead of creating a new one.
@@ -175,12 +242,26 @@ impl ClusterMcp {
         }
     }
 
+    /// Largest reported memory capacity among online workers.
+    async fn max_online_memory_mb(&self) -> Result<Option<i64>, String> {
+        let workers = db::list_workers(&self.st.db, self.st.cfg.worker_offline_sec)
+            .await
+            .map_err(err)?;
+        let now = chrono::Utc::now();
+        Ok(workers
+            .iter()
+            .filter(|w| (now - w.last_seen).num_seconds() <= self.st.cfg.worker_offline_sec)
+            .filter_map(|w| w.memory_capacity_mb)
+            .max())
+    }
+
     /// Resolves the task's sandbox and model; `(None, model)` without sandboxes
     /// (the worker's own agent config is used then).
     async fn pick_sandbox(
         &self,
         sandbox: Option<String>,
         model: Option<String>,
+        memory_request_mb: Option<i64>,
     ) -> Result<(Option<String>, Option<String>), String> {
         let all = catalog::sandboxes(&self.st.db).await.map_err(err)?;
         let enabled: Vec<&catalog::Sandbox> = all.iter().filter(|s| s.enabled).collect();
@@ -224,23 +305,9 @@ impl ClusterMcp {
             )));
         }
         // A task that fits on no online worker would wait forever.
-        let workers = db::list_workers(&self.st.db, self.st.cfg.worker_offline_sec)
-            .await
+        let max_memory = self.max_online_memory_mb().await?;
+        check_sandbox_memory_fits(&sb.name, sb.memory_mb as i64, memory_request_mb, max_memory)
             .map_err(err)?;
-        let now = chrono::Utc::now();
-        let capacities: Vec<i64> = workers
-            .iter()
-            .filter(|w| (now - w.last_seen).num_seconds() <= self.st.cfg.worker_offline_sec)
-            .filter_map(|w| w.memory_capacity_mb)
-            .collect();
-        if let Some(max) = capacities.iter().max()
-            && (sb.memory_mb as i64) > *max
-        {
-            return Err(err(format!(
-                "песочнице {} нужно {} МБ на агента, а у воркеров онлайн максимум {max} МБ: уменьши память песочницы",
-                sb.name, sb.memory_mb
-            )));
-        }
         Ok((Some(sb.name.clone()), Some(model)))
     }
 
@@ -408,7 +475,7 @@ impl ClusterMcp {
 
     #[tool(
         description = "Sandboxes (stack environments) agents run in: image, allowed models with the default \
-        marked, and per model the key slots in use and tasks waiting. A task waits while all keys of its model are busy."
+        marked, resources (defaults; submit_task can override them per task), and per model the key slots in use and tasks waiting. A task waits while all keys of its model are busy."
     )]
     async fn list_sandboxes(&self) -> ToolResult {
         let sandboxes = catalog::sandboxes(&self.st.db).await.map_err(err)?;
@@ -491,7 +558,8 @@ impl ClusterMcp {
         description = "Queue a coding task for an agent. Returns the task id immediately; the agent works \
         on its own branch and the result comes back as a PR for you to review. One focused change per task. \
         Set effort (low, medium, high, xhigh) to pick the model's reasoning effort: higher for hard or \
-        risky changes, lower for mechanical ones."
+        risky changes, lower for mechanical ones. memory_mb and cpus override the sandbox's resources \
+        for this task only."
     )]
     async fn submit_task(&self, Parameters(p): Parameters<SubmitTask>) -> ToolResult {
         let cfg = &self.st.cfg;
@@ -520,7 +588,20 @@ impl ClusterMcp {
                 )));
             }
         };
-        let (sandbox, model) = self.pick_sandbox(p.sandbox, p.model).await?;
+        let max_memory = if p.memory_mb.is_some() {
+            self.max_online_memory_mb().await?
+        } else {
+            None
+        };
+        validate_resource_request(p.memory_mb, p.cpus, max_memory).map_err(err)?;
+        let memory_request_mb = p
+            .memory_mb
+            .map(checked_memory_mb)
+            .transpose()
+            .map_err(err)?;
+        let (sandbox, model) = self
+            .pick_sandbox(p.sandbox, p.model, memory_request_mb)
+            .await?;
         let pinned_worker = match p.worker.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
             Some(w) => {
                 let known = db::list_workers(&self.st.db, self.st.cfg.worker_offline_sec)
@@ -556,6 +637,8 @@ impl ClusterMcp {
                 priority: p.priority.unwrap_or(0),
                 idempotency_key: p.idempotency_key,
                 review_enabled: p.review,
+                memory_request_mb,
+                cpus_request: p.cpus,
             },
         )
         .await
@@ -638,7 +721,7 @@ impl ClusterMcp {
 
     #[tool(
         description = "Task details: status, PR, head commit, the agent's report, changed files, \
-        verification result, review history. Does not include the diff (see get_diff)."
+        verification result, review history. Shows per-task resource overrides when set. Does not include the diff (see get_diff)."
     )]
     async fn get_task(&self, Parameters(p): Parameters<GetTask>) -> ToolResult {
         let t = db::get_task(&self.st.db, p.id)
@@ -668,6 +751,28 @@ impl ClusterMcp {
             t.effort.as_deref(),
         ) {
             let _ = writeln!(s, "{line}");
+        }
+        if t.memory_request_mb.is_some() || t.cpus_request.is_some() {
+            let sb = match &t.sandbox {
+                Some(name) => catalog::sandbox(&self.st.db, name).await.map_err(err)?,
+                None => None,
+            };
+            let memory = t
+                .memory_request_mb
+                .or_else(|| sb.as_ref().map(|s| s.memory_mb as i64));
+            let cpus = t.cpus_request.or_else(|| sb.as_ref().map(|s| s.cpus));
+            match (memory, cpus) {
+                (Some(m), Some(c)) => {
+                    let _ = writeln!(s, "ресурсы: {m} МБ, {c} CPU (задано задачей)");
+                }
+                (Some(m), None) => {
+                    let _ = writeln!(s, "ресурсы: {m} МБ (задано задачей)");
+                }
+                (None, Some(c)) => {
+                    let _ = writeln!(s, "ресурсы: {c} CPU (задано задачей)");
+                }
+                (None, None) => {}
+            }
         }
         if let Some(w) = &t.worker {
             let _ = writeln!(s, "Воркер {w}, попытка {}", t.attempt);
@@ -1303,12 +1408,39 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        ProgressTiming, ToolResult, filter_diff, forward_progress, instructions,
-        model_key_effort_line, task_model_key, wait_with_progress_core,
+        ProgressTiming, ToolResult, check_sandbox_memory_fits, filter_diff, forward_progress,
+        instructions, model_key_effort_line, task_model_key, validate_resource_request,
+        wait_with_progress_core,
     };
 
     fn progress_token() -> ProgressToken {
         ProgressToken(NumberOrString::Number(7))
+    }
+
+    #[test]
+    fn validates_resource_overrides() {
+        assert!(validate_resource_request(None, None, Some(8192)).is_ok());
+        assert!(validate_resource_request(Some(256), Some(0.5), Some(8192)).is_ok());
+        assert!(validate_resource_request(Some(8192), Some(4.0), Some(8192)).is_ok());
+        assert!(validate_resource_request(Some(8193), None, Some(8192)).is_err());
+        let too_much = validate_resource_request(Some(8193), None, Some(8192)).unwrap_err();
+        assert!(too_much.contains("максимум 8192"));
+        let too_little = validate_resource_request(Some(128), None, Some(8192)).unwrap_err();
+        assert!(too_little.contains("256"));
+        assert!(validate_resource_request(None, Some(0.0), None).is_err());
+        assert!(validate_resource_request(None, Some(-1.0), None).is_err());
+        assert!(validate_resource_request(None, Some(f64::NAN), None).is_err());
+        assert!(validate_resource_request(None, Some(f64::INFINITY), None).is_err());
+        assert!(validate_resource_request(Some(4096), None, None).is_ok());
+        let huge = validate_resource_request(Some(u64::MAX), None, Some(8192)).unwrap_err();
+        assert!(huge.contains("memory_mb"));
+    }
+
+    #[test]
+    fn sandbox_memory_check_uses_override_when_present() {
+        assert!(check_sandbox_memory_fits("big", 8192, Some(4096), Some(4096)).is_ok());
+        assert!(check_sandbox_memory_fits("big", 8192, None, Some(4096)).is_err());
+        assert!(check_sandbox_memory_fits("big", 8192, Some(8192), Some(4096)).is_err());
     }
 
     #[test]
