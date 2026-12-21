@@ -625,7 +625,21 @@ impl Runner<'_> {
                             Err(anyhow!("missing review.json"))
                         }
                     }
-                    _ => Err(anyhow!("review agent did not finish successfully")),
+                    // Say why, so the orchestrator can tell a memory limit from a timeout.
+                    Ok(r) if r.oom_killed => Err(anyhow!(
+                        "ревьюер: {}",
+                        oom_message(self.effective_memory_mb())
+                    )),
+                    Ok(r) if r.timed_out => Err(anyhow!(
+                        "ревьюер не уложился в таймаут {} мин",
+                        self.a.timeout_sec / 60
+                    )),
+                    Ok(r) => Err(anyhow!(
+                        "ревьюер завершился с кодом {}",
+                        r.exit_code
+                            .map_or_else(|| "?".to_string(), |c| c.to_string())
+                    )),
+                    Err(_) => Err(anyhow!("review agent did not finish successfully")),
                 }
             }
             // Do not send Git or agent command output as an error: it may contain credentials.
