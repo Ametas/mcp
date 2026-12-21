@@ -263,6 +263,30 @@ workspace_dir = "/srv/ai-cluster/reviews"
 на ревью выделено 1536 МБ и 1 CPU, 20 минут на ожидание свободного ревьюера и 20 минут на сам прогон, максимум —
 две автоматические доработки по замечаниям ревьюера. `submit_task(review: false)`
 отключает этот этап для отдельной задачи.
+Команды для master-сервера (имена не пересекаются с обычным воркером, если он тоже
+стоит на этом сервере):
+
+```bash
+id cluster || sudo useradd -m -s /bin/bash cluster
+sudo usermod -aG docker cluster
+sudo mkdir -p /etc/ai-cluster /srv/ai-cluster/reviews && sudo chown cluster /srv/ai-cluster/reviews
+sudo cp /opt/ai-cluster/deploy/worker/worker.toml /etc/ai-cluster/reviewer.toml
+sudo cp /opt/ai-cluster/deploy/worker/worker.env.example /etc/ai-cluster/reviewer.env && sudo chmod 600 /etc/ai-cluster/reviewer.env
+sed -e 's|Description=AI cluster worker|Description=AI cluster reviewer|' \
+    -e 's|/etc/ai-cluster/worker.env|/etc/ai-cluster/reviewer.env|' \
+    -e 's|/etc/ai-cluster/worker.toml|/etc/ai-cluster/reviewer.toml|' \
+    /opt/ai-cluster/deploy/worker/cluster-worker.service | sudo tee /etc/systemd/system/cluster-reviewer.service
+```
+
+В `/etc/ai-cluster/reviewer.toml` — настройки выше, в `/etc/ai-cluster/reviewer.env` —
+`CLUSTER_WORKER_TOKEN` (тот же секрет, что у воркеров). Бинарник `cluster-worker` тот же
+(собрать по шагу 6 или скопировать с воркера в `/usr/local/bin/`). Запуск:
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now cluster-reviewer
+sudo journalctl -u cluster-reviewer -f
+```
+
 Такой воркер использует Docker, получает только read-only GitHub token и не
 может брать обычные задачи. Для coder-воркеров роль по умолчанию — `coder`.
 
