@@ -32,11 +32,14 @@ export function matchPlan(oldNodes, newNodes) {
   for (let i = 0; i < oldNodes.length; i++) if (!used[i]) removed.push(i);
   return { pairs, removed };
 }
-const ignored = (node) => node.nodeType === 3 && node.data.trim() === "";
 const isLeaving = (node) => node.nodeType === 1 && node.classList.contains("is-leave");
 const animationsOf = (el) => (typeof el.getAnimations === "function" ? el.getAnimations() : []);
-const childrenOf = (parent, skipLeaving) =>
-  Array.from(parent.childNodes).filter((n) => !ignored(n) && !(skipLeaving && isLeaving(n)));
+const hasElement = (list) => list.some((n) => n.nodeType === 1);
+function childrenOf(parent, skipLeaving) {
+  const list = Array.from(parent.childNodes).filter((n) => !(skipLeaving && isLeaving(n)));
+  if (!hasElement(list)) return list.filter((n) => n.nodeType !== 3 || n.data.trim() !== "");
+  return list.filter((n) => !(n.nodeType === 3 && n.data.trim() === ""));
+}
 const describe = (node) => node.nodeType === 1
   ? { key: node.getAttribute("data-key"), tag: node.localName || node.tagName.toLowerCase() }
   : { key: null, tag: node.nodeType === 3 ? "#text" : `#${node.nodeType}` };
@@ -107,7 +110,7 @@ function collectAdded(node, ctx) {
   for (const child of node.children) collectAdded(child, ctx);
 }
 function collectRemoved(node, ctx) {
-  if (node.nodeType !== 1) return;
+  if (node.nodeType !== 1 || isLeaving(node)) return;
   if (node.getAttribute("data-key") !== null) ctx.removed.add(node);
   for (const child of node.children) collectRemoved(child, ctx);
 }
@@ -132,7 +135,7 @@ function place(parent, target, doc) {
     : -1;
   const nextActive = (node) => {
     let next = node.nextSibling;
-    while (next && (ignored(next) || isLeaving(next))) next = next.nextSibling;
+    while (next && (isLeaving(next) || (next.nodeType === 3 && next.data.trim() === ""))) next = next.nextSibling;
     return next;
   };
   let moved = false;
