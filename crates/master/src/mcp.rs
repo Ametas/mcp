@@ -35,6 +35,7 @@ use crate::service::{
     fmt_tokens, memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
     task_memory_suffix, totals_split,
 };
+use crate::ui;
 
 const INSTRUCTIONS: &str = "\
 AI cluster: delegate coding tasks to agents running on worker servers.
@@ -300,6 +301,9 @@ impl ClusterMcp {
             .await
             .map_err(err)?;
         let counts = db::status_counts(&self.st.db).await.map_err(err)?;
+        let currency = ui::currency(&self.st.db, &self.st.cfg.currency)
+            .await
+            .map_err(err)?;
         let mut s = String::from("Воркеры:\n");
         if workers.is_empty() {
             s.push_str("  (ни один воркер ещё не подключался)\n");
@@ -342,7 +346,7 @@ impl ClusterMcp {
         let _ = writeln!(
             s,
             "Затраты сегодня (UTC): {} · {} токенов",
-            fmt_cost(today.cost_usd(), &self.st.cfg.currency),
+            fmt_cost(today.cost_usd(), &currency),
             fmt_tokens(today.tokens())
         );
         let groups = db::usage_groups_since(&self.st.db, Some(start_of_today()))
@@ -358,7 +362,7 @@ impl ClusterMcp {
                     group.model.as_deref().unwrap_or("модель не указана"),
                     group.totals.runs,
                     totals_split(&group.totals),
-                    fmt_cost(group.totals.cost_usd(), &self.st.cfg.currency)
+                    fmt_cost(group.totals.cost_usd(), &currency)
                 );
             }
         }
@@ -815,12 +819,15 @@ impl ClusterMcp {
                 );
             }
         }
+        let currency = ui::currency(&self.st.db, &self.st.cfg.currency)
+            .await
+            .map_err(err)?;
         let usage = db::task_usage(&self.st.db, t.id).await.map_err(err)?;
         if usage.runs > 0 {
             let _ = writeln!(
                 s,
                 "Затраты по задаче: {} · {} · прогонов {}",
-                fmt_cost(usage.cost_usd(), &self.st.cfg.currency),
+                fmt_cost(usage.cost_usd(), &currency),
                 totals_split(&usage),
                 usage.runs
             );
@@ -834,12 +841,7 @@ impl ClusterMcp {
                     .map(|k| k.api_format),
                 None => None,
             };
-            s.push_str(&report_markdown(
-                &t,
-                &r.0,
-                &self.st.cfg.currency,
-                api_format.as_deref(),
-            ));
+            s.push_str(&report_markdown(&t, &r.0, &currency, api_format.as_deref()));
             if let Some(e) = &r.0.error {
                 let _ = writeln!(s, "\nОшибка: {e}");
             }
