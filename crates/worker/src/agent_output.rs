@@ -6,7 +6,8 @@
 //! readable log (the raw stream is mostly noise for a reviewer).
 
 use cluster_protocol::{
-    Activity, ApiFormat, LlmEndpoint, RereadFile, TokenStats, ToolCallStat, ToolTotal, Usage,
+    Activity, ApiFormat, LlmEndpoint, RereadFile, StepUsage, TokenStats, ToolCallStat, ToolTotal,
+    Usage,
 };
 use serde_json::{Value, json};
 
@@ -30,6 +31,15 @@ pub fn opencode_config(llm: &LlmEndpoint) -> Value {
     });
     if let (Some(c), Some(o)) = (llm.context_limit, llm.output_limit) {
         model["limit"] = json!({ "context": c, "output": o });
+    }
+    // The AI SDK providers take the effort as a model option: OpenCode forwards
+    // it as `reasoning_effort` (openai-compatible) or `reasoning.effort`
+    // (@ai-sdk/openai). The Anthropic provider has no such option, so nothing
+    // is sent for it.
+    if let Some(effort) = llm.effort.as_deref().filter(|e| !e.is_empty())
+        && !matches!(llm.api_format, ApiFormat::Anthropic)
+    {
+        model["options"] = json!({ "reasoningEffort": effort });
     }
     let key = format!("{{env:{KEY_ENV}}}");
     let base = llm.base_url.trim_end_matches('/');
@@ -103,17 +113,44 @@ impl ActivityTracker {
         self.activity.phase = phase.to_string();
     }
 
-    /// Records one rendered agent line at `now` (unix seconds).
-    pub fn record(&mut self, line: &str, usage: &Usage, now: i64) {
-        let line = cut_chars(line, TAIL_LINE_CHARS);
-        self.activity.last_line = Some(line.clone());
-        self.activity.last_event_unix = Some(now);
+    /// Updates the running sum after every event and captures each `step_finish`.
+    pub fn record_event(&mut self, raw_line: &str, usage: &Usage) {
+        self.set_usage(usage);
+        let Ok(ev) = serde_json::from_str::<Value>(raw_line) else {
+            return;
+        };
+        if ev.get("type").and_then(Value::as_str) != Some("step_finish") {
+            return;
+        }
+        let Some(part) = ev.get("part") else {
+            return;
+        };
+        let n = |path: &str| part.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+        self.activity.last_step = Some(StepUsage {
+            input_tokens: n("/tokens/input"),
+            cache_read_tokens: n("/tokens/cache/read"),
+            cache_write_tokens: n("/tokens/cache/write"),
+            output_tokens: n("/tokens/output"),
+            reasoning_tokens: n("/tokens/reasoning"),
+        });
+    }
+
+    fn set_usage(&mut self, usage: &Usage) {
+        self.activity.usage = Some(usage.clone());
         self.activity.steps = usage.steps;
         self.activity.tokens = usage.input_tokens
             + usage.output_tokens
             + usage.reasoning_tokens
             + usage.cache_read_tokens
             + usage.cache_write_tokens;
+    }
+
+    /// Records one rendered agent line at `now` (unix seconds).
+    pub fn record(&mut self, line: &str, usage: &Usage, now: i64) {
+        self.set_usage(usage);
+        let line = cut_chars(line, TAIL_LINE_CHARS);
+        self.activity.last_line = Some(line.clone());
+        self.activity.last_event_unix = Some(now);
         if self.activity.tail.len() >= TAIL_LINES {
             self.activity.tail.remove(0);
         }
@@ -408,6 +445,7 @@ mod tests {
             model: "deepseek-v4.1-flash-1214".into(),
             context_limit: None,
             output_limit: None,
+            effort: None,
             price_input: 0.0,
             price_output: 0.0,
         };
@@ -440,6 +478,7 @@ mod tests {
             model: "deepseek-v4.1-flash-1214-uncensored".into(),
             context_limit: Some(128000),
             output_limit: Some(65536),
+            effort: None,
             price_input: 3.03,
             price_output: 3.03,
         };
@@ -452,6 +491,53 @@ mod tests {
         let m = &p["models"]["deepseek-v4.1-flash-1214-uncensored"];
         assert_eq!(m["limit"]["context"], 128000);
         assert_eq!(m["cost"]["cache_read"], 3.03);
+    }
+
+    #[test]
+    fn config_effort_per_api_format() {
+        let llm = |api_format, effort: Option<&str>| LlmEndpoint {
+            key_name: "k".into(),
+            api_format,
+            base_url: "https://x.example/v1".into(),
+            api_key: "secret".into(),
+            model: "m".into(),
+            context_limit: None,
+            output_limit: None,
+            effort: effort.map(str::to_string),
+            price_input: 0.0,
+            price_output: 0.0,
+        };
+        let opts = |f, e| {
+            opencode_config(&llm(f, e))["provider"]["cluster"]["models"]["m"]["options"].clone()
+        };
+        // Without an effort nothing is sent to the provider.
+        for f in [
+            ApiFormat::OpenaiChat,
+            ApiFormat::OpenaiResponses,
+            ApiFormat::Anthropic,
+        ] {
+            assert_eq!(opts(f, None), serde_json::Value::Null, "{f:?}");
+        }
+        // openai-chat -> `reasoning_effort`, openai-responses -> `reasoning.effort`
+        // (both come from the model's `reasoningEffort` option).
+        assert_eq!(
+            opts(ApiFormat::OpenaiChat, Some("high")),
+            json!({ "reasoningEffort": "high" })
+        );
+        assert_eq!(
+            opts(ApiFormat::OpenaiResponses, Some("xhigh")),
+            json!({ "reasoningEffort": "xhigh" })
+        );
+        // Not supported for anthropic keys: nothing is sent.
+        assert_eq!(
+            opts(ApiFormat::Anthropic, Some("low")),
+            serde_json::Value::Null
+        );
+        // An empty effort counts as none.
+        assert_eq!(
+            opts(ApiFormat::OpenaiChat, Some("")),
+            serde_json::Value::Null
+        );
     }
 
     #[test]
@@ -519,11 +605,24 @@ mod tests {
         }
         let fin = r#"{"type":"step_finish","part":{"cost":0.01,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":10,"write":2}}}}"#;
         assert!(opencode_line(fin, &mut u).is_none());
+        t.record_event(fin, &u);
         t.record(&"y".repeat(400), &u, 2000);
         let a = t.snapshot();
         assert_eq!(a.phase, "agent");
         assert_eq!(a.steps, 1);
         assert_eq!(a.tokens, 137);
+        assert_eq!(a.usage.as_ref(), Some(&u));
+        assert_eq!(
+            a.last_step,
+            Some(StepUsage {
+                input_tokens: 100,
+                cache_read_tokens: 10,
+                cache_write_tokens: 2,
+                output_tokens: 20,
+                reasoning_tokens: 5,
+            })
+        );
+        assert_eq!(a.last_step.unwrap().context_tokens(), 112);
         assert_eq!(a.last_event_unix, Some(2000));
         assert_eq!(a.tail.len(), TAIL_LINES);
         assert_eq!(a.tail.last().unwrap().chars().count(), TAIL_LINE_CHARS);

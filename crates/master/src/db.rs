@@ -19,6 +19,9 @@ pub struct TaskRow {
     pub acceptance: Json<Vec<String>>,
     pub verify_cmd: Option<String>,
     pub model: Option<String>,
+    /// Reasoning effort of the agent's model: `low`, `medium`, `high` or
+    /// `xhigh`; `None`: the provider's default.
+    pub effort: Option<String>,
     pub timeout_sec: i32,
     pub priority: i32,
     pub status: String,
@@ -65,7 +68,7 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb";
+    sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb, effort";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -111,6 +114,7 @@ pub struct NewTask {
     pub acceptance: Vec<String>,
     pub verify_cmd: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub sandbox: Option<String>,
     pub pinned_worker: Option<String>,
     pub timeout_sec: i32,
@@ -172,8 +176,8 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     let branch = format!("{}/task-{}-{}", t.branch_prefix, id, slug(&t.title));
     let row: TaskRow = sqlx::query_as(&format!(
         "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
-          timeout_sec, priority, idempotency_key, sandbox, pinned_worker, review_enabled) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING {TASK_COLS}"
+          timeout_sec, priority, idempotency_key, sandbox, pinned_worker, review_enabled, effort) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {TASK_COLS}"
     ))
     .bind(id)
     .bind(&t.title)
@@ -190,6 +194,7 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     .bind(&t.sandbox)
     .bind(&t.pinned_worker)
     .bind(t.review_enabled)
+    .bind(&t.effort)
     .fetch_one(&mut *tx)
     .await?;
     add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
@@ -987,6 +992,20 @@ impl UsageTotals {
             + self.output_tokens
             + self.reasoning_tokens
     }
+
+    /// Кэш-хит: cache_read / (input + cache_read + cache_write), in percent.
+    pub fn cache_hit_percent(&self) -> Option<f64> {
+        let context = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        (context > 0).then(|| self.cache_read_tokens as f64 * 100.0 / context as f64)
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UsageGroup {
+    pub key_name: Option<String>,
+    pub model: Option<String>,
+    #[sqlx(flatten)]
+    pub totals: UsageTotals,
 }
 
 const USAGE_SUMS: &str = "COALESCE(SUM(cost_micro_usd),0)::bigint AS cost_micro_usd, \
@@ -1067,4 +1086,42 @@ pub async fn usage_since(db: &Db, since: Option<DateTime<Utc>>) -> sqlx::Result<
     .bind(since)
     .fetch_one(db)
     .await
+}
+
+/// Totals per provider key and model since a moment (`None`: all time).
+pub async fn usage_groups_since(
+    db: &Db,
+    since: Option<DateTime<Utc>>,
+) -> sqlx::Result<Vec<UsageGroup>> {
+    sqlx::query_as(&format!(
+        "SELECT k.name AS key_name, usage.model, {USAGE_SUMS} \
+         FROM usage LEFT JOIN provider_keys k ON k.id = usage.key_id \
+         WHERE $1::timestamptz IS NULL OR at >= $1 \
+         GROUP BY k.name, usage.model ORDER BY k.name NULLS LAST, usage.model NULLS LAST"
+    ))
+    .bind(since)
+    .fetch_all(db)
+    .await
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::UsageTotals;
+
+    #[test]
+    fn totals_compute_output_and_cache_hit_without_changing_cost() {
+        let totals = UsageTotals {
+            cost_micro_usd: 12_345,
+            input_tokens: 100,
+            output_tokens: 30,
+            reasoning_tokens: 20,
+            cache_read_tokens: 800,
+            cache_write_tokens: 100,
+            runs: 2,
+        };
+        assert_eq!(totals.tokens(), 1050);
+        assert_eq!(totals.cache_hit_percent(), Some(80.0));
+        assert_eq!(totals.cost_usd(), 0.012345);
+        assert_eq!(UsageTotals::default().cache_hit_percent(), None);
+    }
 }

@@ -30,9 +30,9 @@ use serde::Deserialize;
 use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
 use crate::service::{
-    AppState, activity_idle_sec, activity_suffix, activity_tokens, fmt_cost, fmt_tokens,
-    memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
-    task_memory_suffix,
+    AppState, activity_idle_sec, activity_suffix, activity_tokens, activity_usage_suffix, fmt_cost,
+    fmt_tokens, memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
+    task_memory_suffix, totals_split,
 };
 
 const INSTRUCTIONS: &str = "\
@@ -79,6 +79,9 @@ pub struct SubmitTask {
     pub sandbox: Option<String>,
     /// Model override for the agent, e.g. "deepseek/deepseek-v4-pro" for harder tasks.
     pub model: Option<String>,
+    /// Reasoning effort of the model: low, medium, high or xhigh. Use a higher
+    /// effort for hard or risky changes and a lower one for mechanical ones.
+    pub effort: Option<String>,
     /// Time limit for one agent run, in minutes.
     pub timeout_min: Option<u64>,
     /// Higher runs first. Default 0.
@@ -283,6 +286,23 @@ impl ClusterMcp {
             fmt_cost(today.cost_usd(), &self.st.cfg.currency),
             fmt_tokens(today.tokens())
         );
+        let groups = db::usage_groups_since(&self.st.db, Some(start_of_today()))
+            .await
+            .map_err(err)?;
+        if !groups.is_empty() {
+            s.push_str("Расход сегодня по ключам и моделям:\n");
+            for group in groups {
+                let _ = writeln!(
+                    s,
+                    "  {} / {} — прогонов {} · {} · {}",
+                    group.key_name.as_deref().unwrap_or("без ключа"),
+                    group.model.as_deref().unwrap_or("модель не указана"),
+                    group.totals.runs,
+                    totals_split(&group.totals),
+                    fmt_cost(group.totals.cost_usd(), &self.st.cfg.currency)
+                );
+            }
+        }
         let keys = catalog::key_views(&self.st.db).await.map_err(err)?;
         if !keys.is_empty() {
             s.push_str("Ключи моделей:\n");
@@ -438,7 +458,9 @@ impl ClusterMcp {
 
     #[tool(
         description = "Queue a coding task for an agent. Returns the task id immediately; the agent works \
-        on its own branch and the result comes back as a PR for you to review. One focused change per task."
+        on its own branch and the result comes back as a PR for you to review. One focused change per task. \
+        Set effort (low, medium, high, xhigh) to pick the model's reasoning effort: higher for hard or \
+        risky changes, lower for mechanical ones."
     )]
     async fn submit_task(&self, Parameters(p): Parameters<SubmitTask>) -> ToolResult {
         let cfg = &self.st.cfg;
@@ -458,6 +480,15 @@ impl ClusterMcp {
         if p.title.trim().is_empty() || p.spec.trim().is_empty() {
             return Err(err("title и spec обязательны"));
         }
+        let effort = match p.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            None => None,
+            Some(e @ ("low" | "medium" | "high" | "xhigh")) => Some(e.to_string()),
+            Some(other) => {
+                return Err(err(format!(
+                    "effort должен быть low, medium, high или xhigh, а не {other}"
+                )));
+            }
+        };
         let (sandbox, model) = self.pick_sandbox(p.sandbox, p.model).await?;
         let pinned_worker = match p.worker.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
             Some(w) => {
@@ -487,6 +518,7 @@ impl ClusterMcp {
                 acceptance: p.acceptance,
                 verify_cmd: p.verify_cmd.filter(|c| !c.trim().is_empty()),
                 model,
+                effort,
                 sandbox,
                 pinned_worker,
                 timeout_sec: (timeout_min * 60) as i32,
@@ -573,6 +605,9 @@ impl ClusterMcp {
             "Репозиторий {} · ветка {} → {} · итерация {}",
             t.repo, t.branch, t.base_branch, t.iteration
         );
+        if let Some(e) = &t.effort {
+            let _ = writeln!(s, "effort: {e}");
+        }
         if let Some(w) = &t.worker {
             let _ = writeln!(s, "Воркер {w}, попытка {}", t.attempt);
         }
@@ -601,6 +636,7 @@ impl ClusterMcp {
                 a.steps,
                 fmt_tokens(activity_tokens(a))
             );
+            s.push_str(&activity_usage_suffix(a));
             if let Some(idle) = activity_idle_sec(a, now) {
                 let _ = write!(s, " · {idle} с назад");
             }
@@ -630,15 +666,27 @@ impl ClusterMcp {
         if usage.runs > 0 {
             let _ = writeln!(
                 s,
-                "Затраты по задаче: {} · {} токенов · прогонов {}",
+                "Затраты по задаче: {} · {} · прогонов {}",
                 fmt_cost(usage.cost_usd(), &self.st.cfg.currency),
-                fmt_tokens(usage.tokens()),
+                totals_split(&usage),
                 usage.runs
             );
         }
         if let Some(r) = &t.report {
             s.push('\n');
-            s.push_str(&report_markdown(&t, &r.0, &self.st.cfg.currency));
+            let api_format = match t.key_id {
+                Some(id) => catalog::key(&self.st.db, id)
+                    .await
+                    .map_err(err)?
+                    .map(|k| k.api_format),
+                None => None,
+            };
+            s.push_str(&report_markdown(
+                &t,
+                &r.0,
+                &self.st.cfg.currency,
+                api_format.as_deref(),
+            ));
             if let Some(e) = &r.0.error {
                 let _ = writeln!(s, "\nОшибка: {e}");
             }
