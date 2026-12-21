@@ -199,6 +199,7 @@
     </select></label>
     <label class="wide">Ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="sk-…"></label>
     <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required placeholder="deepseek-v4.1-flash-1214-uncensored"></textarea></label>
+    <div class="wide" id="modelPrices"></div>
     <label><span>Цена входа за 1M, <span class="cur"></span></span><input name="price_input" type="number" step="any" min="0" value="0"></label>
     <label><span>Цена выхода за 1M, <span class="cur"></span></span><input name="price_output" type="number" step="any" min="0" value="0"></label>
     <label>Контекст, токенов<input name="context_limit" type="number" min="1" placeholder="128000"></label>

@@ -194,8 +194,30 @@ async function send(method, url, body, errEl, okMsg) {
 
 /* ---------- keys ---------- */
 let editingKey = null;
+let modelPricesDraft = new Map();
 const keyChecks = new Map();
 const keyChecking = new Set();
+function renderModelPrices() {
+  const f = $("keyForm");
+  const el = $("modelPrices");
+  const models = [...new Set(listOf(f.models.value))];
+  if (!models.length) {
+    el.innerHTML = '<div class="field-hint">Укажи модели, чтобы задать им отдельные цены.</div>';
+    return;
+  }
+  const cur = esc(state.currency);
+  const defIn = esc(f.price_input.value || "0");
+  const defOut = esc(f.price_output.value || "0");
+  el.innerHTML = `<div class="table-wrap model-prices"><table>
+    <thead><tr><th>Модель</th><th>Вход за 1M, ${cur}</th><th>Выход за 1M, ${cur}</th></tr></thead>
+    <tbody>${models.map(m => {
+      const p = modelPricesDraft.get(m) || { input: "", output: "" };
+      return `<tr data-model="${esc(m)}"><td class="mono">${esc(m)}</td>
+        <td><input class="mp-input" type="number" step="any" min="0" placeholder="${defIn}" value="${esc(p.input)}"></td>
+        <td><input class="mp-output" type="number" step="any" min="0" placeholder="${defOut}" value="${esc(p.output)}"></td></tr>`;
+    }).join("")}</tbody></table></div>
+    <div class="field-hint">Оба поля пусты — модель использует цены ключа по умолчанию. Если заполнено только одно поле, второе при сохранении берётся из текущих цен ключа.</div>`;
+}
 function editKey(id) {
   const k = state.keys.find(x => x.id === id);
   editingKey = k ? k.id : null;
@@ -204,21 +226,45 @@ function editKey(id) {
   $("keyErr").textContent = "";
   $("keyTitle").textContent = k ? "Ключ " + k.name : "Новый ключ";
   f.api_key.placeholder = k ? "пусто: оставить " + k.api_key_masked : "sk-…";
+  modelPricesDraft = new Map();
   if (k) {
     f.name.value = k.name; f.base_url.value = k.base_url; f.api_format.value = k.api_format; f.models.value = k.models.join("\n");
     f.max_concurrent.value = k.max_concurrent; f.price_input.value = k.price_input; f.price_output.value = k.price_output;
     f.context_limit.value = k.context_limit ?? ""; f.output_limit.value = k.output_limit ?? ""; f.enabled.checked = k.enabled;
+    modelPricesDraft = new Map(Object.entries(k.model_prices || {}).map(([m, p]) => [m, { input: String(p.input), output: String(p.output) }]));
   }
+  renderModelPrices();
   $("keyDialog").showModal();
 }
 $("add-key-btn").addEventListener("click", () => editKey());
+$("keyForm").models.addEventListener("input", renderModelPrices);
+$("modelPrices").addEventListener("input", e => {
+  const tr = e.target.closest("tr[data-model]");
+  if (!tr) return;
+  modelPricesDraft.set(tr.dataset.model, {
+    input: tr.querySelector(".mp-input").value,
+    output: tr.querySelector(".mp-output").value,
+  });
+});
 $("keyForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target;
+  const defaultIn = Number(f.price_input.value || 0);
+  const defaultOut = Number(f.price_output.value || 0);
+  const model_prices = Object.create(null);
+  f.querySelectorAll("#modelPrices tr[data-model]").forEach(tr => {
+    const input = tr.querySelector(".mp-input").value.trim();
+    const output = tr.querySelector(".mp-output").value.trim();
+    if (input === "" && output === "") return;
+    model_prices[tr.dataset.model] = {
+      input: input === "" ? defaultIn : Number(input),
+      output: output === "" ? defaultOut : Number(output),
+    };
+  });
   const body = {
     name: f.name.value, base_url: f.base_url.value, api_format: f.api_format.value, api_key: f.api_key.value, models: listOf(f.models.value),
-    max_concurrent: Number(f.max_concurrent.value), price_input: Number(f.price_input.value || 0),
-    price_output: Number(f.price_output.value || 0), context_limit: numOrNull(f.context_limit.value),
+    max_concurrent: Number(f.max_concurrent.value), price_input: defaultIn,
+    price_output: defaultOut, model_prices, context_limit: numOrNull(f.context_limit.value),
     output_limit: numOrNull(f.output_limit.value), enabled: f.enabled.checked,
   };
   const ok = editingKey === null ? await send("POST", "api/keys", body, $("keyErr"), "Ключ создан")
@@ -473,7 +519,11 @@ function renderKeys(d) {
         <div class="cell-sub mono">${esc(k.base_url)}</div>
         <div class="cell-sub">${esc(k.api_format)} · <span class="mono">${esc(k.api_key_masked)}</span></div>
         ${keyCheckHtml(k.id)}</td>
-      <td>${k.models.map(m => `<div>${esc(m)}</div>`).join("")}</td>
+      <td>${k.models.map(m => {
+        const prices = k.model_prices || {};
+        const p = Object.prototype.hasOwnProperty.call(prices, m) ? prices[m] : null;
+        return `<div>${esc(m)}${p ? `<div class="cell-sub">${esc(money(p.input, cur))} / ${esc(money(p.output, cur))}</div>` : ""}</div>`;
+      }).join("")}</td>
       <td>${k.busy}/${k.max_concurrent}<div class="bar">${Array.from({ length: Math.min(k.max_concurrent, 16) }, (_, i) =>
         `<i class="${i < k.busy ? "on" : ""}"></i>`).join("")}</div></td>
       <td class="hide-sm">${k.price_input || k.price_output ? `${money(k.price_input, cur)} / ${money(k.price_output, cur)}` : '<span class="muted">—</span>'}</td>
