@@ -45,3 +45,12 @@ prebuild = true                        # build announced sandboxes before the fi
 # cargo = "CARGO_HOME"
 # npm = "npm_config_cache"
 # pip = "PIP_CACHE_DIR"
+# Per-slot persistent build directories for coder tasks (agent and verify runs),
+# scoped per repository and slot: <workspace_dir>/.cache/<repo>/slot-<N>/<name>
+# on the host, /cache/slot/<name> in Docker. Each concurrent run gets its own
+# slot, so builds are incremental and parallel agents never share a directory.
+# slot_caches = {} disables.
+# [agent.slot_caches]
+# target = "CARGO_TARGET_DIR"
+# Delete a slot cache before a run if it grows beyond this many GB (0 = no limit).
+# slot_cache_max_gb = 15

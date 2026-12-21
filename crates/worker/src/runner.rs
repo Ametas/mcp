@@ -61,6 +61,8 @@ pub struct Runner<'a> {
     /// `None` when isolation is "none" (there is nothing to sample).
     pub memory: Option<Arc<MemoryTracker>>,
     pub images: &'a Images,
+    /// Coder slot index for persistent build directories; `None` for reviewers.
+    pub slot: Option<u32>,
 }
 
 fn resolve_limits(
@@ -774,11 +776,25 @@ impl Runner<'_> {
         let container = format!("ai-cluster-{}-{name}", self.cfg.name);
         // Caches live on the host, scoped to this repository: create them
         // before Docker so the mount points are owned by the worker user.
-        let caches = if self.cfg.role == WorkerRole::Reviewer {
+        let mut caches = if self.cfg.role == WorkerRole::Reviewer {
             Vec::new()
         } else {
             ag.caches(&self.cfg.workspace_dir, &self.a.repo)
         };
+        let slot_caches = match (self.cfg.role, self.slot) {
+            (WorkerRole::Coder, Some(slot)) => {
+                ag.slot_caches(&self.cfg.workspace_dir, &self.a.repo, slot)
+            }
+            _ => Vec::new(),
+        };
+        // Only check before the agent run: verify reuses the agent's build.
+        if agent_events {
+            let max_bytes = ag.slot_cache_max_gb.saturating_mul(1024 * 1024 * 1024);
+            for cache in &slot_caches {
+                enforce_slot_cache_cap(&cache.host, max_bytes).await;
+            }
+        }
+        caches.extend(slot_caches);
         for cache in &caches {
             tokio::fs::create_dir_all(&cache.host)
                 .await
@@ -792,6 +808,7 @@ impl Runner<'_> {
                     ag,
                     self.cfg,
                     &self.a.repo,
+                    self.slot,
                     repo,
                     &container,
                     image,
@@ -930,6 +947,7 @@ fn docker_run_args(
     ag: &crate::config::AgentConfig,
     cfg: &Config,
     repo_name: &str,
+    slot: Option<u32>,
     repo: &Path,
     container: &str,
     image: &str,
@@ -980,6 +998,9 @@ fn docker_run_args(
             a.extend(["-e".into(), var.clone()]);
         }
         a.extend(ag.cache_docker_args(&cfg.workspace_dir, repo_name));
+        if let Some(slot) = slot {
+            a.extend(ag.slot_cache_docker_args(&cfg.workspace_dir, repo_name, slot));
+        }
     }
     if has_llm {
         a.extend([
@@ -1307,6 +1328,89 @@ async fn append(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+const SLOT_CACHE_MEASURE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn dir_size(dir: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", current.display())),
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", current.display()))?;
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("reading {}", entry.path().display()))?;
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                let meta = entry
+                    .metadata()
+                    .with_context(|| format!("reading {}", entry.path().display()))?;
+                total = total.saturating_add(meta.len());
+            }
+            // Symlinks are neither followed nor counted.
+        }
+    }
+    Ok(total)
+}
+
+async fn measure_with_timeout<F>(timeout: Duration, measure: F) -> Option<u64>
+where
+    F: FnOnce() -> Result<u64> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(measure)).await {
+        Ok(Ok(Ok(size))) => Some(size),
+        Ok(Ok(Err(e))) => {
+            tracing::warn!("measuring slot cache: {e:#}; keeping it");
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("measuring slot cache: {e}; keeping it");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("measuring slot cache timed out after {timeout:?}; keeping it");
+            None
+        }
+    }
+}
+
+async fn enforce_slot_cache_cap(dir: &Path, max_bytes: u64) {
+    if max_bytes == 0 {
+        return;
+    }
+    let path = dir.to_path_buf();
+    let Some(size) =
+        measure_with_timeout(SLOT_CACHE_MEASURE_TIMEOUT, move || dir_size(&path)).await
+    else {
+        return;
+    };
+    if size <= max_bytes {
+        return;
+    }
+    tracing::info!(
+        path = %dir.display(),
+        size_bytes = size,
+        max_bytes,
+        "slot cache is larger than the limit; clearing it"
+    );
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(path = %dir.display(), "clearing slot cache: {e}");
+            return;
+        }
+    }
+    if let Err(e) = tokio::fs::create_dir_all(dir).await {
+        tracing::warn!(path = %dir.display(), "recreating slot cache: {e}");
+    }
+}
+
 async fn remove_dir(p: &Path) -> Result<()> {
     match tokio::fs::remove_dir_all(p).await {
         Ok(()) => Ok(()),
@@ -1409,6 +1513,7 @@ cpus = 1.5
             ag,
             &cfg,
             "owner/repo",
+            None,
             Path::new("/work/ws/repo"),
             "ai-cluster-w1-t1-a1-agent",
             "img",
@@ -1431,6 +1536,114 @@ cpus = 1.5
         );
         let label = pos("--label").unwrap();
         assert_eq!(args[label + 1], "ai-cluster-worker=w1");
+    }
+
+    fn cfg_with_role(role: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+name = "w1"
+role = "{role}"
+master_url = "http://localhost"
+workspace_dir = "/work"
+[agent]
+default_model = "m"
+"#
+        ))
+        .unwrap()
+    }
+
+    fn run_args_for(cfg: &Config, slot: Option<u32>) -> Vec<String> {
+        let argv = vec!["echo".to_string()];
+        docker_run_args(
+            &cfg.agent,
+            cfg,
+            "owner/repo",
+            slot,
+            Path::new("/work/ws/repo"),
+            "ai-cluster-w1-t1-a1-agent",
+            "img",
+            &argv,
+            false,
+            1000,
+            1000,
+            true,
+            2048,
+            1.5,
+        )
+    }
+
+    #[test]
+    fn coder_run_mounts_slot_caches() {
+        let cfg = cfg_with_role("coder");
+        let args = run_args_for(&cfg, Some(2));
+        let pos = |needle: &str| args.iter().position(|a| a == needle);
+        let v = pos("/work/.cache/owner__repo/slot-2/target:/cache/slot/target").unwrap();
+        assert_eq!(args[v - 1], "-v");
+        let e = pos("CARGO_TARGET_DIR=/cache/slot/target").unwrap();
+        assert_eq!(args[e - 1], "-e");
+    }
+
+    #[test]
+    fn reviewer_run_has_no_slot_caches() {
+        let cfg = cfg_with_role("reviewer");
+        let args = run_args_for(&cfg, Some(0));
+        assert!(!args.iter().any(|a| a.contains("/cache/slot/")));
+        assert!(!args.iter().any(|a| a.contains("CARGO_TARGET_DIR")));
+    }
+
+    #[tokio::test]
+    async fn oversized_slot_cache_is_cleared() {
+        let root = std::env::temp_dir().join(format!(
+            "cluster-slot-cap-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file"), vec![0u8; 200]).unwrap();
+        enforce_slot_cache_cap(&root, 100).await;
+        assert!(root.is_dir());
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+
+        std::fs::write(root.join("small"), b"12345").unwrap();
+        enforce_slot_cache_cap(&root, 100).await;
+        assert!(root.join("small").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn slot_cache_size_ignores_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "cluster-slot-link-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "cluster-slot-outside-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big"), vec![0u8; 500]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        enforce_slot_cache_cap(&root, 100).await;
+        assert!(root.join("link").exists());
+        assert!(outside.join("big").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn slot_cache_measurement_times_out() {
+        let size = measure_with_timeout(Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(150));
+            Ok(1)
+        })
+        .await;
+        assert_eq!(size, None);
     }
 
     #[test]
