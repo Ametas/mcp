@@ -89,12 +89,38 @@ export const state = {
 
 /* ---------- toasts ---------- */
 export function toast(msg, kind = "") {
+  const box = $("toasts");
+  if (!box) return;
+  while (box.children.length >= 3) box.firstElementChild.remove();
   const el = document.createElement("div");
   el.className = "toast " + kind;
-  el.textContent = msg;
-  $("toasts").appendChild(el);
-  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .25s"; }, 2600);
-  setTimeout(() => el.remove(), 3000);
+  el.style.pointerEvents = "auto";
+  const text = document.createElement("span");
+  text.textContent = msg;
+  el.appendChild(text);
+  el.title = msg;
+  let timer = null;
+  let fade = null;
+  const remove = () => { clearTimeout(timer); clearTimeout(fade); el.remove(); };
+  const schedule = () => {
+    timer = setTimeout(() => {
+      el.style.opacity = "0"; el.style.transition = "opacity .25s";
+      fade = setTimeout(remove, 400);
+    }, kind === "bad" ? 6000 : 3000);
+  };
+  el.addEventListener("mouseenter", () => { clearTimeout(timer); clearTimeout(fade); });
+  el.addEventListener("mouseleave", schedule);
+  if (kind === "bad") {
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "icon-btn";
+    close.setAttribute("aria-label", "Закрыть");
+    close.textContent = "×";
+    close.addEventListener("click", remove);
+    el.appendChild(close);
+  }
+  box.appendChild(el);
+  schedule();
 }
 
 /* ---------- relative time ticking ---------- */
@@ -137,6 +163,17 @@ export function onRender(fn) { renderHandler = fn; }
 export function requestRender() {
   if (renderHandler && state.lastOverview) renderHandler(state.lastOverview);
 }
+export function errorText(status, statusText, body) {
+  const text = body == null ? "" : String(body).trim();
+  if (text) {
+    try {
+      const data = JSON.parse(text);
+      if (data && typeof data === "object" && typeof data.error === "string" && data.error) return data.error;
+    } catch (_) {}
+    if (!text.startsWith("<")) return text.slice(0, 300);
+  }
+  return status + " " + statusText;
+}
 export async function send(method, url, body, errEl, okMsg) {
   if (errEl) errEl.textContent = "";
   const r = await fetch(url, {
@@ -149,8 +186,8 @@ export async function send(method, url, body, errEl, okMsg) {
     if (refreshHandler) await refreshHandler();
     return true;
   }
-  let msg = r.status + " " + r.statusText;
-  try { msg = (await r.json()).error || msg; } catch (_) {}
+  const raw = await r.text().catch(() => "");
+  const msg = errorText(r.status, r.statusText, raw);
   if (errEl) errEl.textContent = msg; else toast(msg, "bad");
   return false;
 }

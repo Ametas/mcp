@@ -1,4 +1,5 @@
 import { $, esc, secs, gb, listOf, ICON, state, send } from "./core.mjs";
+import { openDialog, confirmDialog } from "./ui.mjs";
 
 /* ---------- sandboxes ---------- */
 let editingSandbox = null;
@@ -16,10 +17,10 @@ function editSandbox(name) {
     f.memory_mb.value = s.memory_mb; f.cpus.value = s.cpus;
     f.models.value = s.models.join("\n"); f.default_model.value = s.default_model; f.enabled.checked = s.enabled;
   }
-  $("sbDialog").showModal();
+  openDialog($("sbDialog"));
 }
 async function removeSandbox(name) {
-  if (confirm(`Удалить песочницу ${name}?`)) await send("DELETE", "api/sandboxes/" + encodeURIComponent(name), null, null, "Песочница удалена");
+  if (await confirmDialog({ title: `Удалить песочницу ${name}?`, action: "Удалить песочницу", danger: true })) await send("DELETE", "api/sandboxes/" + encodeURIComponent(name), null, null, "Песочница удалена");
 }
 async function rebuildSandbox(name) {
   await send("POST", "api/sandboxes/" + encodeURIComponent(name) + "/rebuild", null, null, "Пересборка запрошена");
