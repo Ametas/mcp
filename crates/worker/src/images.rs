@@ -236,13 +236,22 @@ impl Images {
 
     /// The image tag a spec maps to, and the hash identifying the spec.
     pub fn target(&self, spec: &SandboxSpec) -> (String, String) {
+        let rebuild = spec.rebuild.to_string();
         match &spec.image {
+            // A rebuild of a ready-made image pulls it again (see `obtain`).
+            Some(image) if spec.rebuild > 0 => (image.clone(), sha(&["image", image, &rebuild])),
             Some(image) => (image.clone(), sha(&["image", image])),
             None if spec.setup_script.trim().is_empty() => {
                 (self.base_tag(), self.base_hash.clone())
             }
             None => {
-                let hash = sha(&[&self.base_hash, &spec.setup_script]);
+                // Only a non-zero rebuild changes the tag: existing images stay
+                // as they are on upgrade.
+                let hash = if spec.rebuild > 0 {
+                    sha(&[&self.base_hash, &spec.setup_script, &rebuild])
+                } else {
+                    sha(&[&self.base_hash, &spec.setup_script])
+                };
                 let name: String = spec
                     .name
                     .to_ascii_lowercase()
@@ -435,7 +444,9 @@ impl Images {
     }
 
     async fn obtain(&self, spec: &SandboxSpec, tag: &str, hash: &str) -> Result<()> {
-        if self.exists(tag).await {
+        // A rebuild of a ready-made image pulls it again even when it is local.
+        let force_pull = spec.image.is_some() && spec.rebuild > 0;
+        if !force_pull && self.exists(tag).await {
             return Ok(());
         }
         self.start(&spec.name, hash, tag);
@@ -596,6 +607,7 @@ mod tests {
             name: name.into(),
             image: image.map(Into::into),
             setup_script: script.into(),
+            rebuild: 0,
         }
     }
 
@@ -611,6 +623,22 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         cmd
+    }
+
+    #[test]
+    fn rebuild_changes_the_hash_only_when_positive() {
+        let im = Images::new("docker", Duration::from_secs(60), Path::new("/tmp"));
+        let mut s = spec("rust", None, "apt-get install -y cargo");
+        let (_, h0) = im.target(&s);
+        assert_eq!(im.target(&s).1, h0);
+        s.rebuild = 1;
+        let (_, h1) = im.target(&s);
+        assert_ne!(h1, h0);
+        s.rebuild = 2;
+        assert_ne!(im.target(&s).1, h1);
+        let mut changed = spec("rust", None, "apt-get install -y cargo clippy");
+        changed.rebuild = 2;
+        assert_ne!(im.target(&changed).1, im.target(&s).1);
     }
 
     #[test]
