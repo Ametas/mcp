@@ -48,7 +48,6 @@ export function buildCell(bs) {
 }
 
 export function renderSandboxes(d) {
-  $("nav-sandboxes").textContent = String(d.sandboxes.length);
   $("sandboxes-hint").textContent = d.sandboxes.length ? `${d.sandboxes.length} шт.` : "";
   const el = $("sandboxes-box");
   if (!d.sandboxes.length) {
@@ -76,7 +75,39 @@ export function renderSandboxes(d) {
     </tr>`).join("")}</tbody></table></div></div>`;
 }
 
-export function mount() {
+export function mount(root) {
+  root.innerHTML = `
+    <section class="sec" id="sandboxes">
+      <div class="sec-head">
+        <h2>Песочницы</h2>
+        <span class="hint" id="sandboxes-hint"></span>
+        <span class="grow"></span>
+        <button class="btn-ghost sm" type="button" id="add-sb-btn">+ песочница</button>
+      </div>
+      <div class="sec-body">
+        <div id="sandboxes-box"></div>
+      </div>
+    </section>
+    <dialog id="sbDialog">
+      <div class="dlg-head"><h3 id="sbTitle">Песочница</h3><button class="icon-btn" type="button" onclick="sbDialog.close()" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+      <form id="sbForm" autocomplete="off">
+        <label>Имя<input name="name" required placeholder="rust"></label>
+        <label>Описание<input name="description" placeholder="Rust, cargo, clippy"></label>
+        <label class="wide">Скрипт установки (bash, от root; образ собирается на воркерах сам)<textarea name="setup_script" class="code" rows="6"
+          placeholder="apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev"></textarea></label>
+        <label class="wide">Инструкции для агента (попадут в промпт)<textarea name="instructions" rows="4"
+          placeholder="Сборка: cargo build. Тесты: cargo test --workspace. Перед отчётом прогони cargo clippy."></textarea></label>
+        <label class="wide">Готовый образ вместо скрипта (необязательно)<input name="image" placeholder="ghcr.io/me/agent-rust:1"></label>
+        <label class="wide">Чек-лист ревью (необязательно)<textarea name="review_checklist" rows="4"></textarea></label>
+        <label class="wide">Память агента, МБ — жёсткий лимит контейнера для задач этой песочницы; важнее \`agent.memory_mb\` воркера (он только для задач без песочницы)<input name="memory_mb" type="number" min="256" step="any" value="2048" required></label>
+        <label>CPU агента, ядер<input name="cpus" type="number" min="0.1" step="any" value="2" required></label>
+        <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
+        <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>
+        <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
+        <div class="buttons"><span class="err" id="sbErr"></span>
+          <button class="btn-ghost" type="button" onclick="sbDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+      </form>
+    </dialog>`;
   $("add-sb-btn").addEventListener("click", () => editSandbox());
   $("sbForm").addEventListener("submit", async e => {
     e.preventDefault();

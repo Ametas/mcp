@@ -33,15 +33,16 @@
       </div>
     </div>
     <nav class="nav" aria-label="Разделы">
-      <div class="nav-label">Обзор</div>
-      <a href="#tasks" data-nav="tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Задачи<span class="count" id="nav-tasks"></span></a>
-      <a href="#workers" data-nav="workers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>Воркеры<span class="count" id="nav-workers"></span></a>
-      <a href="#events" data-nav="events"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>События</a>
-      <div class="nav-label" style="margin-top:10px">Настройка</div>
-      <a href="#github" data-nav="github"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 19c-4 1.5-4-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg>GitHub</a>
-      <a href="#keys" data-nav="keys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>Ключи моделей<span class="count" id="nav-keys"></span></a>
-      <a href="#sandboxes" data-nav="sandboxes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8 12 3 3 8l9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg>Песочницы<span class="count" id="nav-sandboxes"></span></a>
-      <a href="#checks" data-nav="checks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>Проверки задач</a>
+      <div class="nav-label">Работа</div>
+      <a href="#/overview" data-nav="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Обзор</a>
+      <a href="#/tasks" data-nav="tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Задачи<span class="count" id="nav-tasks"></span></a>
+      <a href="#/usage" data-nav="usage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>Расход</a>
+      <div class="nav-label" style="margin-top:10px">Инфраструктура</div>
+      <a href="#/workers" data-nav="workers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>Воркеры<span class="count" id="nav-workers"></span></a>
+      <a href="#/sandboxes" data-nav="sandboxes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8 12 3 3 8l9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg>Песочницы<span class="count" id="nav-sandboxes"></span></a>
+      <a href="#/keys" data-nav="keys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>Модели и ключи<span class="count" id="nav-keys"></span></a>
+      <div class="nav-label" style="margin-top:10px">Система</div>
+      <a href="#/settings" data-nav="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>Настройки</a>
     </nav>
     <div class="side-foot">
       <div class="pulse" id="pulse"><span class="dot" id="pulse-dot" style="background:var(--idle)"></span><span id="pulse-text">загрузка…</span></div>
@@ -55,7 +56,7 @@
       <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="Меню">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
-      <h1>Обзор кластера</h1>
+      <h1 tabindex="-1">Обзор</h1>
       <span class="summary" id="summary"></span>
       <span class="spacer"></span>
       <span class="upd" id="upd"></span>
@@ -65,148 +66,13 @@
     </header>
 
     <main class="content">
-      <section class="sec" id="tasks">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="tasks" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="tasks">Задачи</h2>
-          <span class="hint" id="counts-hint"></span>
-        </div>
-        <div class="sec-body">
-          <div class="stat-grid" id="counts"></div>
-        </div>
-      </section>
-
-      <section class="sec" id="usage-sec">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="usage-sec" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="usage-sec">Расход</h2>
-          <span class="grow"></span>
-          <form id="currencyForm" class="currency-form">
-            <label class="hint" for="currency-input">Валюта</label>
-            <input id="currency-input" name="currency" type="text" maxlength="16" required autocomplete="off">
-            <button class="btn-ghost sm" type="submit">Сохранить</button>
-            <span class="err" id="currencyErr"></span>
-          </form>
-        </div>
-        <div class="sec-body">
-          <div class="stat-grid usage" id="usage"></div>
-          <div id="usage-details"></div>
-        </div>
-      </section>
-
-      <section class="sec" id="workers">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="workers" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="workers">Воркеры</h2>
-          <span class="hint" id="workers-hint"></span>
-        </div>
-        <div class="sec-body">
-          <div class="worker-grid" id="worker-list"></div>
-        </div>
-      </section>
-
-      <section class="sec" id="github">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="github" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="github">GitHub</h2>
-        </div>
-        <div class="sec-body">
-          <div class="card gh" id="github-box"></div>
-        </div>
-      </section>
-
-      <section class="sec" id="keys">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="keys" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="keys">Ключи моделей</h2>
-          <span class="hint" id="keys-hint"></span>
-          <span class="grow"></span>
-          <button class="btn-ghost sm" type="button" id="add-key-btn">+ ключ</button>
-        </div>
-        <div class="sec-body">
-          <div id="keys-box"></div>
-        </div>
-      </section>
-
-      <section class="sec" id="sandboxes">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="sandboxes" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="sandboxes">Песочницы</h2>
-          <span class="hint" id="sandboxes-hint"></span>
-          <span class="grow"></span>
-          <button class="btn-ghost sm" type="button" id="add-sb-btn">+ песочница</button>
-        </div>
-        <div class="sec-body">
-          <div id="sandboxes-box"></div>
-        </div>
-      </section>
-
-      <section class="sec" id="checks">
-        <div class="sec-head">
-          <button class="collapse-btn" type="button" data-collapse="checks" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-          <h2 data-collapse="checks">Проверки задач</h2>
-          <span class="hint">для всех репозиториев</span>
-        </div>
-        <div class="sec-body">
-          <div class="card checks">
-            <div class="check-row">
-              <div class="check-text"><b>Проверка постановки</b>
-                <div class="cell-sub">До создания задачи дешёвая модель читает ТЗ и возвращает оркестратору замечания, если оно плохое.</div></div>
-              <div class="check-state" id="spec-check-state"></div>
-              <button class="btn-ghost sm" type="button" id="spec-check-settings-btn">Настроить</button>
-            </div>
-            <div class="check-row">
-              <div class="check-text"><b>Пред-ревью</b>
-                <div class="cell-sub">После работы агента вторая модель проверяет изменения и сама возвращает их на доработку.</div></div>
-              <div class="check-state" id="review-state"></div>
-              <button class="btn-ghost sm" type="button" id="review-settings-btn">Настроить</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <div class="cols">
-        <section class="sec" id="recent">
-          <div class="sec-head">
-            <button class="collapse-btn" type="button" data-collapse="recent" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-            <h2 data-collapse="recent">Последние задачи</h2>
-            <span class="hint" id="recent-hint"></span>
-            <span class="grow"></span>
-            <span class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px"><span class="live-dot" id="live-dot"></span><span id="live-text">онлайн</span></span>
-          </div>
-          <div class="sec-body">
-            <div class="toolbar">
-              <div class="search-box">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                <input type="search" id="task-search" placeholder="Поиск по задачам: номер, название, репо, воркер… (/)" autocomplete="off">
-              </div>
-              <div class="filters" id="task-filters"></div>
-              <span class="grow"></span>
-              <button class="btn-ghost sm" id="toggle-activity" type="button" title="Показывать живую активность">Живая активность</button>
-            </div>
-            <div class="table-wrap">
-              <div class="table-scroll">
-                <table>
-                  <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th class="hide-sm">Воркер</th><th class="hide-sm">Проверка</th><th>Затраты</th><th class="hide-sm">PR</th><th>Обновлено</th></tr></thead>
-                  <tbody id="tasks-body"></tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="sec" id="events">
-          <div class="sec-head">
-            <button class="collapse-btn" type="button" data-collapse="events" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
-            <h2 data-collapse="events">События</h2>
-            <span class="grow"></span>
-            <button class="btn-ghost sm" id="events-clear" type="button" hidden>Показать все</button>
-          </div>
-          <div class="sec-body">
-            <div class="card feed" id="events-box"></div>
-          </div>
-        </section>
-      </div>
+      <section class="view" id="view-overview" hidden></section>
+      <section class="view" id="view-tasks" hidden></section>
+      <section class="view" id="view-usage" hidden></section>
+      <section class="view" id="view-workers" hidden></section>
+      <section class="view" id="view-sandboxes" hidden></section>
+      <section class="view" id="view-keys" hidden></section>
+      <section class="view" id="view-settings" hidden></section>
     </main>
   </div>
 </div>
@@ -226,75 +92,6 @@
   </div>
   <div class="drawer-body" id="drawer-body"></div>
 </aside>
-
-<!-- Key dialog -->
-<dialog id="keyDialog">
-  <div class="dlg-head"><h3 id="keyTitle">Ключ</h3><button class="icon-btn" type="button" onclick="keyDialog.close()" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
-  <form id="keyForm" autocomplete="off">
-    <label>Имя<input name="name" required placeholder="ahub-1"></label>
-    <label>Одновременных запросов<input name="max_concurrent" type="number" min="1" max="64" value="4" required></label>
-    <label class="wide">Base URL<input name="base_url" required placeholder="https://aethel-store.com/v1"></label>
-    <label class="wide">Формат API<select name="api_format">
-      <option value="openai-chat">OpenAI chat completions (…/v1/chat/completions) — большинство реселлеров</option>
-      <option value="anthropic">Anthropic messages (/v1/messages) — Base URL как для Claude Code, без /v1</option>
-      <option value="openai-responses">OpenAI responses (…/v1/responses)</option>
-    </select></label>
-    <label class="wide">Ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="sk-…"></label>
-    <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required placeholder="deepseek-v4.1-flash-1214-uncensored"></textarea></label>
-    <div class="wide" id="modelPrices"></div>
-    <label><span>Цена входа за 1M, <span class="cur"></span></span><input name="price_input" type="number" step="any" min="0" value="0"></label>
-    <label><span>Цена выхода за 1M, <span class="cur"></span></span><input name="price_output" type="number" step="any" min="0" value="0"></label>
-    <label>Контекст, токенов<input name="context_limit" type="number" min="1" placeholder="128000"></label>
-    <label>Макс. ответ, токенов<input name="output_limit" type="number" min="1" placeholder="65536"></label>
-    <label class="check wide"><input name="enabled" type="checkbox" checked> Включён</label>
-    <div class="buttons"><span class="err" id="keyErr"></span>
-      <button class="btn-ghost" type="button" onclick="keyDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
-  </form>
-</dialog>
-
-<!-- Sandbox dialog -->
-<dialog id="sbDialog">
-  <div class="dlg-head"><h3 id="sbTitle">Песочница</h3><button class="icon-btn" type="button" onclick="sbDialog.close()" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
-  <form id="sbForm" autocomplete="off">
-    <label>Имя<input name="name" required placeholder="rust"></label>
-    <label>Описание<input name="description" placeholder="Rust, cargo, clippy"></label>
-    <label class="wide">Скрипт установки (bash, от root; образ собирается на воркерах сам)<textarea name="setup_script" class="code" rows="6"
-      placeholder="apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev"></textarea></label>
-    <label class="wide">Инструкции для агента (попадут в промпт)<textarea name="instructions" rows="4"
-      placeholder="Сборка: cargo build. Тесты: cargo test --workspace. Перед отчётом прогони cargo clippy."></textarea></label>
-    <label class="wide">Готовый образ вместо скрипта (необязательно)<input name="image" placeholder="ghcr.io/me/agent-rust:1"></label>
-    <label class="wide">Чек-лист ревью (необязательно)<textarea name="review_checklist" rows="4"></textarea></label>
-    <label class="wide">Память агента, МБ — жёсткий лимит контейнера для задач этой песочницы; важнее `agent.memory_mb` воркера (он только для задач без песочницы)<input name="memory_mb" type="number" min="256" step="any" value="2048" required></label>
-    <label>CPU агента, ядер<input name="cpus" type="number" min="0.1" step="any" value="2" required></label>
-    <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required></textarea></label>
-    <label class="wide">Модель по умолчанию (пусто: первая из списка)<input name="default_model"></label>
-    <label class="check wide"><input name="enabled" type="checkbox" checked> Включена</label>
-    <div class="buttons"><span class="err" id="sbErr"></span>
-      <button class="btn-ghost" type="button" onclick="sbDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
-  </form>
-</dialog>
-
-<dialog id="reviewDialog">
-  <div class="dlg-head"><h3>Пред-ревью</h3></div>
-  <form id="reviewForm">
-    <label class="wide">Кто проверяет<select name="model"></select></label>
-    <label>Максимум раундов<input name="max_rounds" type="number" min="0" max="20" required></label>
-    <label>Тайм-аут, мин<input name="timeout_min" type="number" min="1" max="1440" required></label>
-    <label>Память, МБ<input name="memory_mb" type="number" min="64" required></label>
-    <label>CPU, ядер<input name="cpus" type="number" min="0.01" step="any" required></label>
-    <div class="buttons"><span class="err" id="reviewErr"></span>
-      <button class="btn-ghost" type="button" id="review-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
-  </form>
-</dialog>
-
-<dialog id="specCheckDialog">
-  <div class="dlg-head"><h3>Проверка постановки</h3></div>
-  <form id="specCheckForm">
-    <label class="wide">Кто проверяет<select name="model"></select></label>
-    <div class="buttons"><span class="err" id="specCheckErr"></span>
-      <button class="btn-ghost" type="button" id="spec-check-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
-  </form>
-</dialog>
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
 <script type="module" src="assets/js/main.mjs"></script>

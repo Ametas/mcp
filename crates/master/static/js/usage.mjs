@@ -24,7 +24,19 @@ export function renderUsage(d) {
   }).join("");
 }
 
-export function mount() {}
+export function mount(root) {
+  root.innerHTML = `
+    <section class="sec" id="usage-sec">
+      <div class="sec-head">
+        <h2>Расход</h2>
+        <span class="grow"></span>
+      </div>
+      <div class="sec-body">
+        <div class="stat-grid usage" id="usage"></div>
+        <div id="usage-details"></div>
+      </div>
+    </section>`;
+}
 
 export function render(d) {
   renderUsage(d);
