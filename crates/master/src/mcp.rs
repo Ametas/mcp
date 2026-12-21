@@ -916,29 +916,27 @@ impl ClusterMcp {
                     } else {
                         (Vec::new(), None)
                     };
-                    if let Some(hint) = log_hint {
-                        let _ = writeln!(s, "CI: неизвестно ({hint})");
-                    } else {
-                        let _ = writeln!(s, "CI: {}", ci.label());
-                        for c in ci
-                            .checks
-                            .iter()
-                            .filter(|c| c.state == "failure" || c.state == "pending")
-                        {
-                            let mark = if c.state == "failure" { "✗" } else { "…" };
-                            match &c.url {
-                                Some(url) => {
-                                    let _ = writeln!(s, "  {mark} {} — {url}", c.name);
-                                }
-                                None => {
-                                    let _ = writeln!(s, "  {mark} {}", c.name);
-                                }
+                    let _ = writeln!(s, "CI: {}", ci.label());
+                    for c in ci
+                        .checks
+                        .iter()
+                        .filter(|c| c.state == "failure" || c.state == "pending")
+                    {
+                        let mark = if c.state == "failure" { "✗" } else { "…" };
+                        match &c.url {
+                            Some(url) => {
+                                let _ = writeln!(s, "  {mark} {} — {url}", c.name);
+                            }
+                            None => {
+                                let _ = writeln!(s, "  {mark} {}", c.name);
                             }
                         }
-                        for log in logs {
-                            let _ =
-                                writeln!(s, "\n### Лог CI: {}\n```\n{}\n```", log.name, log.text);
-                        }
+                    }
+                    if let Some(hint) = log_hint {
+                        let _ = writeln!(s, "  логи недоступны: {hint}");
+                    }
+                    for log in logs {
+                        let _ = writeln!(s, "\n### Лог CI: {}\n```\n{}\n```", log.name, log.text);
                     }
                 }
                 Err(e) => {
