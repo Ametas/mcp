@@ -244,6 +244,9 @@ pub struct ClaimRequest {
     /// Random id of this worker process (see [`Heartbeat::instance`]).
     #[serde(default)]
     pub instance: String,
+    /// The worker understands answer jobs (`ReviewKind::Answer`).
+    #[serde(default)]
+    pub answers: bool,
 }
 
 /// Everything a worker needs to execute one run of a task. The master builds
@@ -281,6 +284,31 @@ pub struct Assignment {
     pub token_budget: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewKind {
+    #[default]
+    Review,
+    Answer,
+}
+
+impl ReviewKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Answer => "answer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "review" => Self::Review,
+            "answer" => Self::Answer,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewAssignment {
     pub review_id: i64,
@@ -290,6 +318,8 @@ pub struct ReviewAssignment {
     pub coder_summary: Option<String>,
     pub files: Vec<FileStat>,
     pub run: Assignment,
+    #[serde(default)]
+    pub kind: ReviewKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +363,13 @@ pub struct ReviewResult {
     pub findings: Vec<ReviewFinding>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerResult {
+    pub answered: bool,
+    pub answer: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
     pub review_id: i64,
@@ -343,6 +380,8 @@ pub struct ReviewReport {
     pub error: Option<String>,
     pub usage: Option<Usage>,
     pub token_stats: Option<TokenStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<AnswerResult>,
 }
 
 /// An OpenAI-compatible endpoint the agent uses for one run. The key is only
@@ -701,6 +740,47 @@ mod tests {
         assert!(a.sandbox.is_none());
         assert!(a.llm.is_none());
         assert!(a.resources.is_none());
+    }
+
+    #[test]
+    fn old_review_types_without_kind_answer_or_answers_still_parse() {
+        let assignment: ReviewAssignment = serde_json::from_str(
+            r#"{
+            "review_id": 1, "head_sha": "abc", "spec": "s", "acceptance": [],
+            "coder_summary": null, "files": [],
+            "run": {
+                "task_id": 1, "attempt": 1, "iteration": 1, "title": "t",
+                "repo": "o/r", "base_branch": "main", "branch": "b",
+                "branch_exists": true, "prompt": "p", "verify_cmd": null,
+                "model": null, "timeout_sec": 60
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(assignment.kind, ReviewKind::Review);
+        let report: ReviewReport = serde_json::from_str(
+            r#"{
+            "review_id": 1, "worker": "w", "instance": "i", "attempt": 1,
+            "result": null, "error": null, "usage": null, "token_stats": null
+        }"#,
+        )
+        .unwrap();
+        assert!(report.answer.is_none());
+        let claim: ClaimRequest =
+            serde_json::from_str(r#"{"worker":"w","role":"reviewer","instance":"i"}"#).unwrap();
+        assert!(!claim.answers);
+        assert_eq!(ReviewKind::default(), ReviewKind::Review);
+    }
+
+    #[test]
+    fn answer_result_round_trips() {
+        let a = AnswerResult {
+            answered: true,
+            answer: "Use A".into(),
+            reason: "spec says so".into(),
+        };
+        let text = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<AnswerResult>(&text).unwrap(), a);
     }
 
     #[test]

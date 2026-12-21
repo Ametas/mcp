@@ -175,6 +175,7 @@ mod tests {
             question: question.into(),
             answer: answer.map(str::to_string),
             answered_by: answer.map(|_| "orchestrator".to_string()),
+            reviewer_note: None,
             created_at: now,
             answered_at: answer.map(|_| now),
         }

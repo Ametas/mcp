@@ -974,6 +974,9 @@ impl ClusterMcp {
         {
             let _ = writeln!(s, "Вопрос агента (итерация {}):", q.iteration);
             let _ = writeln!(s, "{}", fenced_block(q.question.trim()));
+            if let Some(note) = &q.reviewer_note {
+                let _ = writeln!(s, "Ревьюер: {note}");
+            }
         }
         let _ = writeln!(
             s,
@@ -1156,6 +1159,24 @@ impl ClusterMcp {
             let _ = writeln!(s, "\nПостановка:\n{}", t.spec.trim());
         }
         for r in reviews {
+            if r.kind == "answer" {
+                let model = r.model.as_deref().unwrap_or("—");
+                let _ = writeln!(
+                    s,
+                    "\n### Ответ на вопрос, итерация {} · {} · {model}",
+                    r.iteration, r.status
+                );
+                if let Some(a) = &r.answer {
+                    if a.0.answered {
+                        let _ = writeln!(s, "{}", a.0.answer.trim());
+                    } else {
+                        let _ = writeln!(s, "{}", a.0.reason.trim());
+                    }
+                } else if let Some(summary) = &r.summary {
+                    let _ = writeln!(s, "{summary}");
+                }
+                continue;
+            }
             let model_key = task_model_key(r.model.as_deref(), r.key_name.as_deref())
                 .map(|mk| format!(" · {mk}"))
                 .unwrap_or_default();

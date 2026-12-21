@@ -39,6 +39,40 @@ pub async fn save_settings(db: &Db, cfg: &ReviewConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn reviewer_online_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    offline: i64,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workers WHERE role = 'reviewer' AND slots_total > 0 AND last_seen > now() - make_interval(secs => $1))")
+        .bind(offline as f64)
+        .fetch_one(&mut **tx)
+        .await
+}
+
+pub(crate) async fn queue_answer_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRow,
+    report: &Report,
+    cfg: &ReviewConfig,
+) -> sqlx::Result<()> {
+    let head_sha = report
+        .head_sha
+        .clone()
+        .or_else(|| task.head_sha.clone())
+        .unwrap_or_default();
+    sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,'answer',$4,$5,now() + make_interval(secs => $5::int),$6,$7)")
+        .bind(task.id)
+        .bind(task.iteration)
+        .bind(&head_sha)
+        .bind(&cfg.model)
+        .bind(cfg.timeout_min.clamp(1, 1440) as i32 * 60)
+        .bind(cfg.memory_mb.clamp(64, 1_048_576) as i64)
+        .bind(cfg.cpus.clamp(0.01, 1024.0))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum AfterPush {
     Direct,
@@ -94,8 +128,7 @@ pub async fn after_pr(
     if !current {
         return Ok(());
     }
-    let online: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workers WHERE role = 'reviewer' AND slots_total > 0 AND last_seen > now() - make_interval(secs => $1))")
-        .bind(offline as f64).fetch_one(&mut *tx).await?;
+    let online = reviewer_online_tx(&mut tx, offline).await?;
     match after_push(
         cfg.enabled && task.review_enabled,
         passed(task, report),
@@ -164,6 +197,7 @@ pub struct ClaimedReview {
     pub task_id: i64,
     pub iteration: i32,
     pub head_sha: String,
+    pub kind: String,
     pub attempt: i32,
     pub key_id: i32,
     pub model: String,
@@ -203,7 +237,10 @@ pub async fn claim(
          pick AS (SELECT r.id, f.id AS key_id FROM reviews r JOIN tasks t ON t.id = r.task_id
            JOIN workers w ON w.name = $1 AND w.role = 'reviewer' AND w.instance IS NOT DISTINCT FROM NULLIF($2, '')
            CROSS JOIN LATERAL (SELECT id FROM free WHERE slots > 0 AND r.model = ANY(models) ORDER BY slots DESC, id LIMIT 1) f
-           WHERE t.status = 'pre_review' AND t.iteration = r.iteration AND t.head_sha = r.head_sha
+           WHERE t.status = 'pre_review' AND t.iteration = r.iteration
+              AND (CASE WHEN r.kind = 'answer' THEN COALESCE(t.head_sha, '') = r.head_sha
+                        ELSE t.head_sha = r.head_sha END)
+              AND (r.kind <> 'answer' OR $5)
               AND r.status = 'queued' AND r.queue_deadline > statement_timestamp()
               AND w.last_seen > statement_timestamp() - make_interval(secs => $4)
              AND (SELECT count(*) FROM reviews b WHERE b.worker = w.name AND b.status = 'running') < w.slots_total
@@ -213,9 +250,9 @@ pub async fn claim(
           UPDATE reviews r SET status = 'running', worker = $1, instance = $2, lease_until = statement_timestamp() + make_interval(secs => $3),
              attempt = attempt + 1, key_id = pick.key_id, started_at = statement_timestamp(),
              deadline = statement_timestamp() + make_interval(secs => r.timeout_sec)
-         FROM pick WHERE r.id = pick.id RETURNING r.id, r.task_id, r.iteration, r.head_sha, r.attempt, r.key_id, r.model,
+         FROM pick WHERE r.id = pick.id RETURNING r.id, r.task_id, r.iteration, r.head_sha, r.kind, r.attempt, r.key_id, r.model,
           r.timeout_sec::bigint AS timeout_sec, r.memory_mb, r.cpus")
-        .bind(&req.worker).bind(&req.instance).bind(lease as f64).bind(offline as f64).fetch_optional(&mut *tx).await?;
+        .bind(&req.worker).bind(&req.instance).bind(lease as f64).bind(offline as f64).bind(req.answers).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(job)
 }
@@ -227,7 +264,9 @@ pub async fn git_repo(
     sqlx::query_scalar("SELECT t.repo FROM reviews r JOIN tasks t ON t.id = r.task_id JOIN workers w ON w.name = r.worker
         WHERE r.id = $1 AND r.attempt = $2 AND r.worker = $3 AND r.instance = $4 AND w.role = 'reviewer'
           AND w.instance IS NOT DISTINCT FROM NULLIF($4, '') AND r.status = 'running' AND r.deadline > now()
-          AND r.lease_until > now() AND t.status = 'pre_review' AND t.iteration = r.iteration AND t.head_sha = r.head_sha")
+          AND r.lease_until > now() AND t.status = 'pre_review' AND t.iteration = r.iteration
+          AND (CASE WHEN r.kind = 'answer' THEN COALESCE(t.head_sha, '') = r.head_sha
+                    ELSE t.head_sha = r.head_sha END)")
         .bind(req.task_id).bind(req.attempt).bind(&req.worker).bind(&req.instance).fetch_optional(db).await
 }
 
@@ -254,6 +293,8 @@ fn after_review(result: &ReviewResult, rounds: i64, max_rounds: i32) -> AfterRev
         AfterReview::Promote(Some(format!("ревьюер не одобрил после {rounds} кругов")))
     }
 }
+
+type FinishJob = (i32, Option<i32>, Option<String>, String, bool);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReapAction {
@@ -298,14 +339,17 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
     let task: Option<i64> = sqlx::query_scalar("SELECT t.id FROM tasks t JOIN reviews r ON r.task_id = t.id WHERE r.id = $1 FOR UPDATE OF t")
         .bind(r.review_id).fetch_optional(&mut *tx).await?;
     if let Some(task) = task {
-        let job: Option<(i32, Option<i32>, Option<String>, bool)> = sqlx::query_as(
-            "SELECT r.iteration, r.key_id, r.model, r.status = 'running' AND r.deadline > now() AND r.lease_until > now()
-              AND t.status = 'pre_review' AND t.iteration = r.iteration AND t.head_sha IS NOT DISTINCT FROM r.head_sha
+        let job: Option<FinishJob> = sqlx::query_as(
+            "SELECT r.iteration, r.key_id, r.model, r.kind,
+              r.status = 'running' AND r.deadline > now() AND r.lease_until > now()
+              AND t.status = 'pre_review' AND t.iteration = r.iteration
+              AND (CASE WHEN r.kind = 'answer' THEN COALESCE(t.head_sha, '') = r.head_sha
+                        ELSE t.head_sha IS NOT DISTINCT FROM r.head_sha END)
               AND EXISTS (SELECT 1 FROM workers w WHERE w.name = r.worker AND w.role = 'reviewer'
                   AND w.instance IS NOT DISTINCT FROM NULLIF(r.instance, '')) AS live
              FROM reviews r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1 AND r.attempt = $2 AND r.worker = $3 AND r.instance = $4 FOR UPDATE OF r")
             .bind(r.review_id).bind(r.attempt).bind(&r.worker).bind(&r.instance).fetch_optional(&mut *tx).await?;
-        if let Some((iteration, key, model, live)) = job {
+        if let Some((iteration, key, model, kind, live)) = job {
             if let Some(u) = &r.usage {
                 sqlx::query("INSERT INTO usage (task_id, attempt, iteration, worker, model, cost_micro_usd, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, key_id, role)
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'reviewer') ON CONFLICT DO NOTHING")
@@ -315,64 +359,154 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
                     .execute(&mut *tx).await?;
             }
             if live {
-                let verdict = r.result.as_ref().map(|v| {
-                    if v.verdict == ReviewVerdict::Approve {
-                        "approve"
+                if kind == "answer" {
+                    let retry = r.answer.is_none() && r.attempt < 2;
+                    let summary = r
+                        .answer
+                        .as_ref()
+                        .map(|a| {
+                            if a.answered {
+                                a.answer.as_str()
+                            } else {
+                                a.reason.as_str()
+                            }
+                        })
+                        .or(r.error.as_deref());
+                    let status = if retry {
+                        "queued"
+                    } else if r.answer.is_some() {
+                        "done"
                     } else {
-                        "changes"
-                    }
-                });
-                let retry = verdict.is_none() && r.attempt < 2;
-                let summary = r
-                    .result
-                    .as_ref()
-                    .map(|v| v.summary.as_str())
-                    .or(r.error.as_deref());
-                sqlx::query("UPDATE reviews SET status = $2, verdict = $3, summary = $4, findings = $5, usage = $6, token_stats = $7,
-                    finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL, activity = NULL,
-                    queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
-                    deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
-                    .bind(r.review_id).bind(if retry { "queued" } else if verdict.is_some() { "done" } else { "failed" })
-                    .bind(verdict).bind(summary).bind(Json(r.result.as_ref().map_or(&[][..], |v| v.findings.as_slice())))
-                    .bind(r.usage.as_ref().map(Json)).bind(r.token_stats.as_ref().map(Json)).execute(&mut *tx).await?;
-                if let Some(result) = &r.result {
-                    let rounds: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM reviews WHERE task_id = $1 AND changes_requested",
-                    )
-                    .bind(task)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    match after_review(result, rounds, max_rounds) {
-                        AfterReview::RequestChanges => {
-                            db::request_changes_tx(
+                        "failed"
+                    };
+                    sqlx::query("UPDATE reviews SET status = $2, summary = $3, answer = $4, usage = $5, token_stats = $6,
+                        finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL, activity = NULL,
+                        queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
+                        deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
+                        .bind(r.review_id)
+                        .bind(status)
+                        .bind(summary)
+                        .bind(r.answer.as_ref().map(Json))
+                        .bind(r.usage.as_ref().map(Json))
+                        .bind(r.token_stats.as_ref().map(Json))
+                        .execute(&mut *tx)
+                        .await?;
+                    match &r.answer {
+                        Some(a) if a.answered && !a.answer.trim().is_empty() => {
+                            if db::answer_question_tx(
                                 &mut tx,
                                 task,
-                                &format!(
-                                    "Пред-ревью: {}\n{}",
-                                    result.summary,
-                                    format_findings(&result.findings)
-                                ),
-                                true,
+                                a.answer.trim(),
+                                "reviewer",
+                                "pre_review",
+                            )
+                            .await?
+                            .is_none()
+                            {
+                                tx.rollback().await?;
+                                return Ok(());
+                            }
+                            db::add_event_tx(
+                                &mut tx,
+                                task,
+                                "answered",
+                                "ревьюер ответил на вопрос",
                             )
                             .await?;
-                            sqlx::query(
-                                "UPDATE reviews SET changes_requested = true WHERE id = $1",
+                        }
+                        Some(a) if !a.answered => {
+                            let event = format!("ревьюер не смог ответить: {}", a.reason);
+                            answer_needs_input(&mut tx, task, &a.reason, &event).await?;
+                        }
+                        _ if !retry => {
+                            answer_needs_input(
+                                &mut tx,
+                                task,
+                                "ревьюер не ответил",
+                                "ревьюер не ответил",
                             )
-                            .bind(r.review_id)
-                            .execute(&mut *tx)
                             .await?;
                         }
-                        AfterReview::Promote(note) => {
-                            promote(&mut tx, task, note.as_deref()).await?
-                        }
+                        _ => {}
                     }
-                } else if !retry {
-                    skip(&mut tx, task, "две неудачные попытки ревьюера").await?;
+                } else {
+                    let verdict = r.result.as_ref().map(|v| {
+                        if v.verdict == ReviewVerdict::Approve {
+                            "approve"
+                        } else {
+                            "changes"
+                        }
+                    });
+                    let retry = verdict.is_none() && r.attempt < 2;
+                    let summary = r
+                        .result
+                        .as_ref()
+                        .map(|v| v.summary.as_str())
+                        .or(r.error.as_deref());
+                    sqlx::query("UPDATE reviews SET status = $2, verdict = $3, summary = $4, findings = $5, usage = $6, token_stats = $7,
+                        finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL, activity = NULL,
+                        queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
+                        deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
+                        .bind(r.review_id).bind(if retry { "queued" } else if verdict.is_some() { "done" } else { "failed" })
+                        .bind(verdict).bind(summary).bind(Json(r.result.as_ref().map_or(&[][..], |v| v.findings.as_slice())))
+                        .bind(r.usage.as_ref().map(Json)).bind(r.token_stats.as_ref().map(Json)).execute(&mut *tx).await?;
+                    if let Some(result) = &r.result {
+                        let rounds: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM reviews WHERE task_id = $1 AND changes_requested",
+                        )
+                        .bind(task)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        match after_review(result, rounds, max_rounds) {
+                            AfterReview::RequestChanges => {
+                                db::request_changes_tx(
+                                    &mut tx,
+                                    task,
+                                    &format!(
+                                        "Пред-ревью: {}\n{}",
+                                        result.summary,
+                                        format_findings(&result.findings)
+                                    ),
+                                    true,
+                                )
+                                .await?;
+                                sqlx::query(
+                                    "UPDATE reviews SET changes_requested = true WHERE id = $1",
+                                )
+                                .bind(r.review_id)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                            AfterReview::Promote(note) => {
+                                promote(&mut tx, task, note.as_deref()).await?
+                            }
+                        }
+                    } else if !retry {
+                        skip(&mut tx, task, "две неудачные попытки ревьюера").await?;
+                    }
                 }
             }
         }
     }
     tx.commit().await
+}
+
+async fn answer_needs_input(
+    tx: &mut Transaction<'_, Postgres>,
+    task: i64,
+    note: &str,
+    event: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE task_questions SET reviewer_note = $2 WHERE id = (SELECT id FROM task_questions WHERE task_id = $1 AND answer IS NULL ORDER BY id DESC LIMIT 1)")
+        .bind(task)
+        .bind(note)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE tasks SET status = 'needs_input', finished_at = now(), updated_at = now(), activity = NULL WHERE id = $1 AND status = 'pre_review'")
+        .bind(task)
+        .execute(&mut **tx)
+        .await?;
+    db::add_event_tx(tx, task, "pre_review", event).await
 }
 
 fn reviewers_offline(online: bool, uptime: std::time::Duration, offline_sec: i64) -> bool {
@@ -392,12 +526,12 @@ pub async fn reap(db: &Db, offline: i64, uptime: std::time::Duration) -> sqlx::R
         OR (t.updated_at < now() - interval '2 minutes' AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.task_id = t.id AND r.iteration = t.iteration)))
          ORDER BY t.id FOR UPDATE SKIP LOCKED").bind(offline).fetch_all(&mut *tx).await?;
     for &task in &tasks {
-        let found: Option<(i64, bool, bool, i32)> = sqlx::query_as("SELECT r.id,
+        let found: Option<(i64, bool, bool, i32, String)> = sqlx::query_as("SELECT r.id,
             (CASE WHEN r.status = 'queued' THEN r.queue_deadline ELSE r.deadline END) <= now(),
-            COALESCE(r.lease_until <= now(), false), r.attempt
+            COALESCE(r.lease_until <= now(), false), r.attempt, r.kind
             FROM reviews r JOIN tasks t ON t.id = r.task_id AND t.iteration = r.iteration WHERE r.task_id = $1 AND r.status IN ('queued','running') FOR UPDATE OF r")
             .bind(task).fetch_optional(&mut *tx).await?;
-        if let Some((id, timed_out, lost, attempt)) = found {
+        if let Some((id, timed_out, lost, attempt, kind)) = found {
             match reap_action(offline, timed_out, lost, attempt) {
                 ReapAction::Keep => {}
                 ReapAction::Retry => {
@@ -412,11 +546,28 @@ pub async fn reap(db: &Db, offline: i64, uptime: std::time::Duration) -> sqlx::R
                 ReapAction::Skip(reason) => {
                     sqlx::query("UPDATE reviews SET status = 'failed', summary = $2, finished_at = now(), lease_until = NULL, activity = NULL WHERE id = $1")
                         .bind(id).bind(reason).execute(&mut *tx).await?;
-                    skip(&mut tx, task, reason).await?;
+                    if kind == "answer" {
+                        answer_needs_input(
+                            &mut tx,
+                            task,
+                            "ревьюер не ответил",
+                            "ревьюер не ответил",
+                        )
+                        .await?;
+                    } else {
+                        skip(&mut tx, task, reason).await?;
+                    }
                 }
             }
         } else {
-            skip(&mut tx, task, "не удалось поставить проверку в очередь").await?;
+            let is_answer: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reviews r JOIN tasks t ON t.id = r.task_id AND t.iteration = r.iteration WHERE t.id = $1 AND r.kind = 'answer')")
+                .bind(task).fetch_one(&mut *tx).await?;
+            if is_answer {
+                answer_needs_input(&mut tx, task, "ревьюер не ответил", "ревьюер не ответил")
+                    .await?;
+            } else {
+                skip(&mut tx, task, "не удалось поставить проверку в очередь").await?;
+            }
         }
     }
     tx.commit().await?;
@@ -524,6 +675,7 @@ mod tests {
             worker: name.into(),
             instance: String::new(),
             role,
+            answers: true,
         };
         assert!(db::claim(&db, "reviewer", 90).await?.is_none());
         let coder = req(WorkerRole::Coder, "coder");
@@ -599,6 +751,7 @@ mod tests {
                     error: None,
                     usage: None,
                     token_stats: None,
+                    answer: None,
                 },
                 cfg.max_rounds,
             )
@@ -616,6 +769,176 @@ mod tests {
             }
         }
         assert_eq!(db::get_reviews(&db, id).await?.len(), 3);
+        Ok(())
+    }
+
+    async fn test_state(db: &Db, review: ReviewConfig) -> crate::service::AppState {
+        use crate::config::{AdminAuth, Config, Secrets};
+        use std::sync::Arc;
+        let mut cfg: Config = toml::from_str("").unwrap();
+        cfg.review = review;
+        let gh = crate::github::GitHub::load(
+            db.clone(),
+            "https://example.invalid",
+            "https://example.invalid",
+        )
+        .await
+        .unwrap();
+        crate::service::AppState {
+            db: db.clone(),
+            cfg: Arc::new(cfg),
+            secrets: Arc::new(Secrets {
+                mcp_token: "test".into(),
+                worker_token: "test".into(),
+                admin: AdminAuth::Basic {
+                    password: "test".into(),
+                },
+            }),
+            gh,
+            queued: Arc::new(tokio::sync::Notify::new()),
+            template: Arc::new(crate::prompt::BUILTIN_TEMPLATE.to_string()),
+            oauth_states: Default::default(),
+            mcp_tasks: rmcp::task_manager::TaskManager::new(),
+        }
+    }
+
+    async fn question_report(
+        st: &crate::service::AppState,
+        db: &Db,
+    ) -> sqlx::Result<(i64, Report)> {
+        sqlx::query("INSERT INTO provider_keys (name,base_url,api_key,models) VALUES ('key','https://example.invalid','test',ARRAY['cheap'])")
+            .execute(db)
+            .await?;
+        sqlx::query("INSERT INTO workers (name,version,slots_total,slots_busy,role) VALUES ('coder','test',1,0,'coder'),('reviewer','test',1,0,'reviewer')")
+            .execute(db)
+            .await?;
+        let id: i64 = sqlx::query_scalar("INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec) VALUES ('test','a/b','main','feature','spec',120) RETURNING id")
+            .fetch_one(db)
+            .await?;
+        let task = db::claim(db, "coder", 90).await?.unwrap();
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "task_id": id, "attempt": task.attempt, "iteration": task.iteration,
+            "worker": "coder", "outcome": "question", "head_sha": null,
+            "agent_summary": null, "agent_exit_code": 0, "agent_log_tail": "",
+            "files": [], "diff": "", "diff_truncated": false, "verify": null,
+            "error": null, "duration_sec": 1, "question": "Which option?"
+        }))
+        .unwrap();
+        st.handle_report(report.clone()).await.unwrap();
+        Ok((id, report))
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master answer_job -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn answer_job_answered_requeues_task(db: Db) -> sqlx::Result<()> {
+        let cfg = ReviewConfig {
+            enabled: true,
+            model: Some("cheap".into()),
+            ..Default::default()
+        };
+        let st = test_state(&db, cfg.clone()).await;
+        let (id, _) = question_report(&st, &db).await?;
+        let task = db::get_task(&db, id).await?.unwrap();
+        assert_eq!(task.status, "pre_review");
+        let reviews = db::get_reviews(&db, id).await?;
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].kind, "answer");
+        assert_eq!(reviews[0].head_sha, "");
+        let old = ClaimRequest {
+            worker: "reviewer".into(),
+            role: WorkerRole::Reviewer,
+            instance: String::new(),
+            answers: false,
+        };
+        assert!(claim(&db, &old, 90, 45).await?.is_none());
+        let new = ClaimRequest {
+            answers: true,
+            ..old
+        };
+        let job = claim(&db, &new, 90, 45).await?.unwrap();
+        assert_eq!(job.kind, "answer");
+        finish(
+            &db,
+            &ReviewReport {
+                review_id: job.id,
+                worker: "reviewer".into(),
+                instance: String::new(),
+                attempt: job.attempt,
+                result: None,
+                error: None,
+                usage: None,
+                token_stats: None,
+                answer: Some(cluster_protocol::AnswerResult {
+                    answered: true,
+                    answer: "Use A".into(),
+                    reason: "spec says A".into(),
+                }),
+            },
+            cfg.max_rounds,
+        )
+        .await?;
+        let task = db::get_task(&db, id).await?.unwrap();
+        assert_eq!(task.status, "queued");
+        assert_eq!(task.iteration, 2);
+        let questions = db::questions(&db, id).await?;
+        assert_eq!(questions[0].answer.as_deref(), Some("Use A"));
+        assert_eq!(questions[0].answered_by.as_deref(), Some("reviewer"));
+        Ok(())
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master answer_job -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn answer_job_unanswered_moves_to_needs_input(db: Db) -> sqlx::Result<()> {
+        let cfg = ReviewConfig {
+            enabled: true,
+            model: Some("cheap".into()),
+            ..Default::default()
+        };
+        let st = test_state(&db, cfg.clone()).await;
+        let (id, _) = question_report(&st, &db).await?;
+        let new = ClaimRequest {
+            worker: "reviewer".into(),
+            role: WorkerRole::Reviewer,
+            instance: String::new(),
+            answers: true,
+        };
+        let job = claim(&db, &new, 90, 45).await?.unwrap();
+        finish(
+            &db,
+            &ReviewReport {
+                review_id: job.id,
+                worker: "reviewer".into(),
+                instance: String::new(),
+                attempt: job.attempt,
+                result: None,
+                error: None,
+                usage: None,
+                token_stats: None,
+                answer: Some(cluster_protocol::AnswerResult {
+                    answered: false,
+                    answer: String::new(),
+                    reason: "нужно решение пользователя".into(),
+                }),
+            },
+            cfg.max_rounds,
+        )
+        .await?;
+        let task = db::get_task(&db, id).await?.unwrap();
+        assert_eq!(task.status, "needs_input");
+        assert!(task.finished_at.is_some());
+        let questions = db::questions(&db, id).await?;
+        assert_eq!(
+            questions[0].reviewer_note.as_deref(),
+            Some("нужно решение пользователя")
+        );
+        let reviews = db::get_reviews(&db, id).await?;
+        assert_eq!(reviews[0].status, "done");
+        assert_eq!(
+            reviews[0].answer.as_ref().map(|a| a.0.answered),
+            Some(false)
+        );
         Ok(())
     }
 }

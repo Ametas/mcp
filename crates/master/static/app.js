@@ -1014,12 +1014,20 @@ function renderDrawer(t) {
   }
 
   if (t.reviews?.length) {
-    html += `<div class="d-block"><div class="d-bhead">Пред-ревью</div><div class="d-bbody">${t.reviews.map(r => `<div class="fb-item">
-      <strong>Итерация ${esc(r.iteration)} · ${esc(r.verdict || r.status)}${r.worker ? ` · ${esc(r.worker)}` : ""}${r.model ? ` · ${esc(r.model)}` : ""}${r.key_name ? `${r.model ? " @" : " · ключ"} ${esc(r.key_name)}` : ""}</strong>
+    html += `<div class="d-block"><div class="d-bhead">Пред-ревью</div><div class="d-bbody">${t.reviews.map(r => {
+      const isAnswer = r.kind === "answer";
+      const label = isAnswer ? "ответ на вопрос" : (r.verdict || r.status);
+      const text = isAnswer
+        ? (r.answer ? (r.answer.answered ? r.answer.answer : r.answer.reason) : (r.summary || ""))
+        : (r.summary || "");
+      const findings = isAnswer ? "" : r.findings.map(f => `<div class="md">
+        <strong>${esc(f.severity)} · ${esc(f.file)}:${esc(f.line)}</strong> — ${esc(f.issue)}<br>Исправление: ${esc(f.fix)}</div>`).join("");
+      return `<div class="fb-item">
+      <strong>Итерация ${esc(r.iteration)} · ${esc(label)}${r.worker ? ` · ${esc(r.worker)}` : ""}${r.model ? ` · ${esc(r.model)}` : ""}${r.key_name ? `${r.model ? " @" : " · ключ"} ${esc(r.key_name)}` : ""}</strong>
       ${reviewActivity(r, t.now)}
-      <div class="md">${esc(r.summary || "")}</div>${r.findings.map(f => `<div class="md">
-        <strong>${esc(f.severity)} · ${esc(f.file)}:${esc(f.line)}</strong> — ${esc(f.issue)}<br>Исправление: ${esc(f.fix)}</div>`).join("")}
-      </div>`).join("")}</div></div>`;
+      <div class="md">${esc(text)}</div>${findings}
+      </div>`;
+    }).join("")}</div></div>`;
   }
   if (t.feedback && t.feedback.length) {
     html += `<div class="d-block"><div class="d-bhead">Замечания ревью · ${t.feedback.length}</div>
