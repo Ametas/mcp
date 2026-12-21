@@ -222,10 +222,11 @@ function inline(s, allowLinks = true) {
           if (top.ch !== ch) break;
           const use = top.count >= 2 && tok.count >= 2 ? 2 : 1;
           if (use === 2) {
-            top.openTags += "<strong>";
+            // Pairs close from the inside out, so a later tag opens before the earlier ones.
+            top.openTags = "<strong>" + top.openTags;
             tok.closeTags += "</strong>";
           } else {
-            top.openTags += "<em>";
+            top.openTags = "<em>" + top.openTags;
             tok.closeTags += "</em>";
           }
           top.count -= use;
@@ -331,7 +332,7 @@ function listItem(line) {
     if (k > idx && line.charCodeAt(k) === 46) {
       const next = line.charCodeAt(k + 1);
       if (k + 1 < line.length && next !== 32 && next !== 9) return null;
-      return makeListItem(indent, true, trimStart(line.slice(k + 1)));
+      return { ...makeListItem(indent, true, trimStart(line.slice(k + 1))), number: Number(line.slice(idx, Math.min(k, idx + 9))) };
     }
   }
   return null;
@@ -356,8 +357,27 @@ function makeListItem(indent, ordered, rest) {
 function splitRow(line) {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|")) s = s.slice(0, -1);
-  return s.split("|").map(c => c.trim());
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  if (!s.includes("\\|") && !s.includes("`")) return s.split("|").map(c => c.trim());
+  // A pipe inside a code span or after a backslash belongs to the cell.
+  const { codeStarts, ends } = findCodeSpans(s);
+  const cells = [];
+  let cell = "";
+  let ci = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (codeStarts[ci] === i) {
+      cell += s.slice(i, ends[ci]);
+      i = ends[ci++] - 1;
+    } else if (s[i] === "\\" && s[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (s[i] === "|") {
+      cells.push(cell.trim());
+      cell = "";
+    } else cell += s[i];
+  }
+  cells.push(cell.trim());
+  return cells;
 }
 
 function isSepCell(c) {
@@ -468,7 +488,7 @@ function parseList(lines, start, depthLeft) {
     i++;
   }
   const tag = ordered ? "ol" : "ul";
-  let html = `<${tag}>`;
+  let html = ordered && first.number !== 1 ? `<ol start="${first.number}">` : `<${tag}>`;
   for (const item of items) {
     html += "<li>";
     if (item.checkbox !== null) {

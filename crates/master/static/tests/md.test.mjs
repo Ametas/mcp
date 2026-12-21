@@ -162,3 +162,9 @@ test("md renders 200 KB adversarial inputs quickly", () => {
     assert.ok(elapsed < 1000, `took ${elapsed}ms for ${JSON.stringify(input.slice(0, 8))}...`);
   }
 });
+
+test("bold italic nests, pipes stay in their cell, numbering continues", () => {
+  assert.equal(md("***x***"), "<p><em><strong>x</strong></em></p>");
+  assert.match(md("| a | b |\n|---|---|\n| `x|y` | p \\| q |"), /<td><code>x\|y<\/code><\/td><td>p \| q<\/td>/);
+  assert.match(md("1. a\n```\nc\n```\n2. b"), /<ol start="2"><li>b/);
+});
