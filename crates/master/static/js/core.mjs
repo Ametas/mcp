@@ -94,6 +94,7 @@ export function toast(msg, kind = "") {
   while (box.children.length >= 3) box.firstElementChild.remove();
   const el = document.createElement("div");
   el.className = "toast " + kind;
+  el.style.pointerEvents = "auto";
   const text = document.createElement("span");
   text.textContent = msg;
   el.appendChild(text);
