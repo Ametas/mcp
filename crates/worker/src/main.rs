@@ -3,6 +3,7 @@ mod config;
 mod images;
 mod memory;
 mod runner;
+mod slots;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -24,6 +25,7 @@ use crate::agent_output::ActivityTracker;
 use crate::config::{Config, Secrets};
 use crate::memory::MemoryTracker;
 use crate::runner::Runner;
+use crate::slots::SlotPool;
 
 type Running = (
     i32,
@@ -52,6 +54,8 @@ struct Worker {
     /// it must neither remove leftover containers nor claim tasks.
     accepted: tokio::sync::Notify,
     accepted_flag: AtomicBool,
+    /// Slot indices for coder runs' persistent build directories.
+    slot_pool: SlotPool,
 }
 
 /// Remembers that the master refused this process because another live worker
@@ -114,6 +118,7 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&cfg.workspace_dir)
         .with_context(|| format!("creating {}", cfg.workspace_dir.display()))?;
 
+    let slot_pool = SlotPool::new(cfg.slots);
     let w = Arc::new(Worker {
         http: reqwest::Client::builder()
             .user_agent(concat!("ai-cluster-worker/", env!("CARGO_PKG_VERSION")))
@@ -132,6 +137,7 @@ async fn main() -> Result<()> {
         refusal: RefusalTracker::default(),
         accepted: tokio::sync::Notify::new(),
         accepted_flag: AtomicBool::new(false),
+        slot_pool,
     });
     tracing::info!(name = %w.cfg.name, instance = %w.instance, master = %w.cfg.master_url, slots = w.cfg.slots, "cluster-worker started");
 
@@ -448,6 +454,12 @@ async fn execute(w: &Worker, work: Work) {
         (a.attempt, cancel.clone(), activity.clone(), memory.clone()),
     );
     tracing::info!(task = a.task_id, attempt = a.attempt, iteration = a.iteration, title = %a.title, "task claimed");
+    // Held for the whole coder run; Drop returns the slot on error, cancel or panic.
+    let slot = match &work {
+        Work::Code(_) if w.cfg.role == WorkerRole::Coder => Some(w.slot_pool.acquire()),
+        _ => None,
+    };
+    let slot_index = slot.as_ref().map(|s| s.index());
     let runner = Runner {
         cfg: &w.cfg,
         secrets: &w.secrets,
@@ -462,6 +474,7 @@ async fn execute(w: &Worker, work: Work) {
         token_stats: Default::default(),
         memory,
         images: &w.images,
+        slot: slot_index,
     };
     match &work {
         Work::Code(_) => {

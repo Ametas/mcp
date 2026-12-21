@@ -145,6 +145,15 @@ pub struct AgentConfig {
     /// cargo, npm and pip; `caches = {}` disables caching.
     #[serde(default = "default_caches")]
     pub caches: BTreeMap<String, String>,
+    /// Per-slot persistent build directories for coder tasks: cache name to the
+    /// environment variable that points the tool at its build directory.
+    /// Defaults to `target` -> `CARGO_TARGET_DIR`; `slot_caches = {}` disables.
+    #[serde(default = "default_slot_caches")]
+    pub slot_caches: BTreeMap<String, String>,
+    /// Delete a slot cache before a run when it is larger than this many GB.
+    /// 0 disables the limit.
+    #[serde(default = "default_slot_cache_max_gb")]
+    pub slot_cache_max_gb: u64,
 }
 
 fn default_slots() -> u32 {
@@ -231,6 +240,12 @@ fn default_caches() -> BTreeMap<String, String> {
         ("pip".to_string(), "PIP_CACHE_DIR".to_string()),
     ])
 }
+fn default_slot_caches() -> BTreeMap<String, String> {
+    BTreeMap::from([("target".to_string(), "CARGO_TARGET_DIR".to_string())])
+}
+fn default_slot_cache_max_gb() -> u64 {
+    15
+}
 fn default_verify_timeout_min() -> u64 {
     15
 }
@@ -285,40 +300,85 @@ impl AgentConfig {
 
     /// Docker arguments that mount the caches and point the tools at them.
     pub fn cache_docker_args(&self, workspace_dir: &Path, repo: &str) -> Vec<String> {
-        self.caches(workspace_dir, repo)
-            .into_iter()
-            .flat_map(|c| {
-                [
-                    "-v".to_string(),
-                    format!("{}:{}", c.host.display(), c.container),
-                    "-e".to_string(),
-                    format!("{}={}", c.env, c.container),
-                ]
+        cache_docker_args(&self.caches(workspace_dir, repo))
+    }
+
+    /// Per-slot build caches for one repository's coder task, in name order.
+    pub fn slot_caches(&self, workspace_dir: &Path, repo: &str, slot: u32) -> Vec<Cache> {
+        let Some(dir) = repo_cache_dir(repo) else {
+            tracing::warn!(
+                repo,
+                "repository name has unexpected characters: no slot caches for this run"
+            );
+            return Vec::new();
+        };
+        self.slot_caches
+            .iter()
+            .map(|(name, env)| Cache {
+                name: name.clone(),
+                env: env.clone(),
+                host: workspace_dir
+                    .join(".cache")
+                    .join(&dir)
+                    .join(format!("slot-{slot}"))
+                    .join(name),
+                container: format!("/cache/slot/{name}"),
             })
             .collect()
     }
 
+    /// Docker arguments that mount the slot build caches and point the tools
+    /// at them.
+    pub fn slot_cache_docker_args(
+        &self,
+        workspace_dir: &Path,
+        repo: &str,
+        slot: u32,
+    ) -> Vec<String> {
+        cache_docker_args(&self.slot_caches(workspace_dir, repo, slot))
+    }
+
     fn validate_caches(&self) -> Result<()> {
-        for (name, var) in &self.caches {
-            let name_ok = !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            if !name_ok {
-                bail!("agent.caches: bad cache name {name:?} (letters, digits, '-', '_' only)");
-            }
-            let mut chars = var.chars();
-            let var_ok = chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !var_ok {
-                bail!("agent.caches: bad environment variable name {var:?} for {name:?}");
-            }
-        }
+        validate_cache_map("agent.caches", &self.caches)?;
+        validate_cache_map("agent.slot_caches", &self.slot_caches)?;
         Ok(())
     }
+}
+
+fn cache_docker_args(caches: &[Cache]) -> Vec<String> {
+    caches
+        .iter()
+        .flat_map(|c| {
+            [
+                "-v".to_string(),
+                format!("{}:{}", c.host.display(), c.container),
+                "-e".to_string(),
+                format!("{}={}", c.env, c.container),
+            ]
+        })
+        .collect()
+}
+
+fn validate_cache_map(field: &str, caches: &BTreeMap<String, String>) -> Result<()> {
+    for (name, var) in caches {
+        let name_ok = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !name_ok {
+            bail!("{field}: bad cache name {name:?} (letters, digits, '-', '_' only)");
+        }
+        let mut chars = var.chars();
+        let var_ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !var_ok {
+            bail!("{field}: bad environment variable name {var:?} for {name:?}");
+        }
+    }
+    Ok(())
 }
 
 impl Config {
@@ -442,6 +502,70 @@ mod tests {
             agent("[caches]\ncargo = \"1BAD\"\n")
                 .validate_caches()
                 .is_err()
+        );
+        assert!(
+            agent("[slot_caches]\n\"../x\" = \"CARGO_TARGET_DIR\"\n")
+                .validate_caches()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn default_slot_caches() {
+        let ag = agent("");
+        assert_eq!(
+            ag.slot_caches.get("target").map(String::as_str),
+            Some("CARGO_TARGET_DIR")
+        );
+        assert_eq!(ag.slot_cache_max_gb, 15);
+    }
+
+    #[test]
+    fn slot_cache_docker_args() {
+        let ag = agent("[slot_caches]\ntarget = \"CARGO_TARGET_DIR\"\n");
+        let args = ag.slot_cache_docker_args(Path::new("/work"), "owner/name", 3);
+        let expected = [
+            "-v",
+            "/work/.cache/owner__name/slot-3/target:/cache/slot/target",
+            "-e",
+            "CARGO_TARGET_DIR=/cache/slot/target",
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn slot_caches_are_per_repository_and_slot() {
+        let ag = agent("[slot_caches]\ntarget = \"CARGO_TARGET_DIR\"\n");
+        let a = ag.slot_caches(Path::new("/work"), "alice/one", 0);
+        let b = ag.slot_caches(Path::new("/work"), "alice/one", 1);
+        let c = ag.slot_caches(Path::new("/work"), "alice/two", 0);
+        assert_eq!(
+            a[0].host,
+            Path::new("/work/.cache/alice__one/slot-0/target")
+        );
+        assert_ne!(a[0].host, b[0].host);
+        assert_ne!(a[0].host, c[0].host);
+        assert_eq!(a[0].container, "/cache/slot/target");
+    }
+
+    #[test]
+    fn bad_repository_gets_no_slot_caches() {
+        let ag = agent("[slot_caches]\ntarget = \"CARGO_TARGET_DIR\"\n");
+        for repo in [".hidden/repo", "owner/na me", "owner/naïve", ""] {
+            assert!(ag.slot_caches(Path::new("/work"), repo, 0).is_empty());
+            assert!(
+                ag.slot_cache_docker_args(Path::new("/work"), repo, 0)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn no_slot_caches() {
+        let ag = agent("slot_caches = {}\n");
+        assert!(
+            ag.slot_caches(Path::new("/work"), "owner/name", 0)
+                .is_empty()
         );
     }
 }
