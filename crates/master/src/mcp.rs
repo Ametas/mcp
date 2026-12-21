@@ -935,6 +935,42 @@ fn wait_args(p: &WaitTasks) -> Result<(Vec<i64>, bool), String> {
 }
 
 const PROGRESS_HEARTBEAT: Duration = Duration::from_secs(20);
+const PROGRESS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const PROGRESS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy)]
+struct ProgressTiming {
+    heartbeat: Duration,
+    send_timeout: Duration,
+    shutdown_timeout: Duration,
+}
+
+impl Default for ProgressTiming {
+    fn default() -> Self {
+        Self {
+            heartbeat: PROGRESS_HEARTBEAT,
+            send_timeout: PROGRESS_SEND_TIMEOUT,
+            shutdown_timeout: PROGRESS_SHUTDOWN_TIMEOUT,
+        }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    async fn finish(mut self, timeout: Duration) {
+        if tokio::time::timeout(timeout, &mut self.0).await.is_err() {
+            self.0.abort();
+            let _ = tokio::time::timeout(timeout, &mut self.0).await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Blocking wait that reports the same summary as the Tasks path via MCP
 /// progress notifications, with a heartbeat while the summary is unchanged.
@@ -946,37 +982,91 @@ async fn wait_with_progress(
     token: ProgressToken,
     peer: Peer<RoleServer>,
 ) -> ToolResult {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let forward = tokio::spawn(async move {
-        let mut progress = 0.0;
-        let mut last: Option<String> = None;
-        loop {
-            let message = match &last {
-                Some(previous) => match tokio::time::timeout(PROGRESS_HEARTBEAT, rx.recv()).await {
-                    Ok(Some(message)) => message,
-                    Ok(None) => break,
-                    Err(_) => previous.clone(),
-                },
-                None => match rx.recv().await {
-                    Some(message) => message,
-                    None => break,
-                },
-            };
-            progress += 1.0;
-            last = Some(message.clone());
-            let _ = peer
-                .notify_progress(
-                    ProgressNotificationParam::new(token.clone(), progress).with_message(message),
-                )
-                .await;
-        }
-    });
-    let result = wait_for(st, ids, all, timeout, |m| {
-        let _ = tx.send(m.to_string());
-    })
-    .await;
-    let _ = forward.await;
+    wait_with_progress_core(
+        |tx| {
+            wait_for(st, ids, all, timeout, move |m| {
+                let _ = tx.send(m.to_string());
+            })
+        },
+        token,
+        ProgressTiming::default(),
+        move |param| {
+            let peer = peer.clone();
+            async move {
+                let _ = peer.notify_progress(param).await;
+            }
+        },
+    )
+    .await
+}
+
+async fn wait_with_progress_core<M, W, S, Fut>(
+    make_wait: M,
+    token: ProgressToken,
+    timing: ProgressTiming,
+    notify: S,
+) -> ToolResult
+where
+    M: FnOnce(tokio::sync::mpsc::UnboundedSender<String>) -> W,
+    W: Future<Output = ToolResult>,
+    S: FnMut(ProgressNotificationParam) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let forward = AbortOnDrop(tokio::spawn(forward_progress(rx, token, timing, notify)));
+    let mut wait = Box::pin(make_wait(tx));
+    let result = (&mut wait).await;
+    drop(wait);
+    forward.finish(timing.shutdown_timeout).await;
     result
+}
+
+async fn forward_progress<S, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    token: ProgressToken,
+    timing: ProgressTiming,
+    mut notify: S,
+) where
+    S: FnMut(ProgressNotificationParam) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let mut progress = 0.0;
+    let mut last: Option<String> = None;
+    let mut next_heartbeat = tokio::time::Instant::now() + timing.heartbeat;
+    loop {
+        let message = match &last {
+            Some(previous) => {
+                let sleep = tokio::time::sleep_until(next_heartbeat);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    msg = rx.recv() => match msg {
+                        Some(message) => {
+                            next_heartbeat = tokio::time::Instant::now() + timing.heartbeat;
+                            message
+                        }
+                        None => break,
+                    },
+                    _ = &mut sleep => {
+                        next_heartbeat += timing.heartbeat;
+                        previous.clone()
+                    }
+                }
+            }
+            None => match rx.recv().await {
+                Some(message) => {
+                    next_heartbeat = tokio::time::Instant::now() + timing.heartbeat;
+                    message
+                }
+                None => break,
+            },
+        };
+        progress += 1.0;
+        last = Some(message.clone());
+        let notification =
+            ProgressNotificationParam::new(token.clone(), progress).with_message(message);
+        let _ = tokio::time::timeout(timing.send_timeout, notify(notification)).await;
+    }
 }
 
 /// Waits until any/all of `ids` stop being active or `timeout` passes, then
@@ -1081,7 +1171,23 @@ fn filter_diff(diff: &str, prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_diff, instructions};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use rmcp::model::{NumberOrString, ProgressNotificationParam, ProgressToken};
+    use tokio::sync::mpsc;
+
+    use super::{
+        ProgressTiming, ToolResult, filter_diff, forward_progress, instructions,
+        wait_with_progress_core,
+    };
+
+    fn progress_token() -> ProgressToken {
+        ProgressToken(NumberOrString::Number(7))
+    }
 
     #[test]
     fn instructions_include_configured_max_wait() {
@@ -1104,5 +1210,298 @@ mod tests {
             "diff --git a/README.md b/README.md\n+r\n"
         );
         assert_eq!(filter_diff(d, "nope"), "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn token_wait_returns_result_and_early_error() {
+        let timing = ProgressTiming {
+            heartbeat: Duration::from_secs(20),
+            send_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(3600),
+        };
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ProgressNotificationParam>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_with_progress_core(
+                |tx| async move {
+                    tx.send("#1 running".into()).unwrap();
+                    Ok("готово".to_string())
+                },
+                progress_token(),
+                timing,
+                move |param| {
+                    let events_tx = events_tx.clone();
+                    async move {
+                        let _ = events_tx.send(param);
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("blocking wait with a progress token returns its result");
+        assert_eq!(result, Ok("готово".to_string()));
+        let note = events_rx.try_recv().expect("summary notification");
+        assert_eq!(note.message.as_deref(), Some("#1 running"));
+        assert!(events_rx.try_recv().is_err());
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ProgressNotificationParam>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_with_progress_core(
+                |_tx| async move { Err("Ошибка: нет задач".to_string()) },
+                progress_token(),
+                timing,
+                move |param| {
+                    let events_tx = events_tx.clone();
+                    async move {
+                        let _ = events_tx.send(param);
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("blocking wait with a progress token returns an early error");
+        assert_eq!(result, Err("Ошибка: нет задач".to_string()));
+        assert!(events_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_forwarder_sends_summary_changes_and_heartbeats() {
+        let timing = ProgressTiming {
+            heartbeat: Duration::from_secs(20),
+            send_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(1),
+        };
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ProgressNotificationParam>();
+        let forward = tokio::spawn(forward_progress(
+            rx,
+            progress_token(),
+            timing,
+            move |param| {
+                let events_tx = events_tx.clone();
+                async move {
+                    let _ = events_tx.send(param);
+                }
+            },
+        ));
+
+        tx.send("#1 running".into()).unwrap();
+        let first = events_rx.recv().await.unwrap();
+        assert_eq!(first.progress, 1.0);
+        assert_eq!(first.message.as_deref(), Some("#1 running"));
+
+        tx.send("#1 review".into()).unwrap();
+        let second = events_rx.recv().await.unwrap();
+        assert_eq!(second.progress, 2.0);
+        assert_eq!(second.message.as_deref(), Some("#1 review"));
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let heartbeat = events_rx.recv().await.unwrap();
+        assert_eq!(heartbeat.progress, 3.0);
+        assert_eq!(heartbeat.message.as_deref(), Some("#1 review"));
+
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), forward)
+            .await
+            .expect("forwarder stops after the wait ends")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_keeps_its_schedule_when_a_send_is_slow() {
+        let timing = ProgressTiming {
+            heartbeat: Duration::from_secs(20),
+            send_timeout: Duration::from_secs(60),
+            shutdown_timeout: Duration::from_secs(1),
+        };
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let (calls_tx, mut calls_rx) = mpsc::unbounded_channel::<ProgressNotificationParam>();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let forward = tokio::spawn(forward_progress(rx, progress_token(), timing, {
+            let release = release.clone();
+            move |param| {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let release = release.clone();
+                let calls_tx = calls_tx.clone();
+                let done_tx = done_tx.clone();
+                async move {
+                    let _ = calls_tx.send(param);
+                    if call == 0 {
+                        release.notified().await;
+                        let _ = done_tx.send(());
+                    }
+                }
+            }
+        }));
+
+        tx.send("running".into()).unwrap();
+        let first = calls_rx.recv().await.unwrap();
+        assert_eq!(first.progress, 1.0);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        release.notify_one();
+        done_rx.recv().await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::task::yield_now().await;
+        assert!(calls_rx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let heartbeat = tokio::time::timeout(Duration::from_secs(1), calls_rx.recv())
+            .await
+            .expect("heartbeat fires on its intended deadline")
+            .unwrap();
+        assert_eq!(heartbeat.progress, 2.0);
+        assert_eq!(heartbeat.message.as_deref(), Some("running"));
+
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), forward)
+            .await
+            .expect("forwarder stops after the wait ends")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_progress_send_is_bounded_and_loop_recovers() {
+        let timing = ProgressTiming {
+            heartbeat: Duration::from_secs(20),
+            send_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(1),
+        };
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ProgressNotificationParam>();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let forward = tokio::spawn(forward_progress(rx, progress_token(), timing, {
+            let calls = calls.clone();
+            move |param| {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let started_tx = started_tx.clone();
+                let events_tx = events_tx.clone();
+                async move {
+                    if call == 0 {
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                    } else {
+                        let _ = events_tx.send(param);
+                    }
+                }
+            }
+        }));
+
+        tx.send("first".into()).unwrap();
+        started_rx.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tx.send("second".into()).unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .expect("stalled send times out and the loop continues")
+            .unwrap();
+        assert_eq!(second.progress, 2.0);
+        assert_eq!(second.message.as_deref(), Some("second"));
+
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), forward)
+            .await
+            .expect("forwarder stops after the wait ends")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn token_wait_returns_result_when_progress_send_stalls() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let timing = ProgressTiming {
+            heartbeat: Duration::from_secs(20),
+            send_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(1),
+        };
+        let send_started = Arc::new(AtomicBool::new(false));
+        let send_dropped = Arc::new(AtomicBool::new(false));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_with_progress_core(
+                |tx| async move {
+                    tx.send("#1 running".into()).unwrap();
+                    Ok("готово".to_string())
+                },
+                progress_token(),
+                timing,
+                {
+                    let send_started = send_started.clone();
+                    let send_dropped = send_dropped.clone();
+                    move |_param| {
+                        let send_started = send_started.clone();
+                        let send_dropped = send_dropped.clone();
+                        async move {
+                            let _guard = DropFlag(send_dropped);
+                            send_started.store(true, Ordering::SeqCst);
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("blocking wait returns even if a progress send stalls");
+        assert_eq!(result, Ok("готово".to_string()));
+        assert!(send_started.load(Ordering::SeqCst));
+        assert!(send_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_token_wait_aborts_progress_forwarder() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let timing = ProgressTiming {
+            heartbeat: Duration::from_secs(20),
+            send_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(1),
+        };
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+        let wait = tokio::spawn(wait_with_progress_core(
+            |tx| async move {
+                tx.send("#1 running".into()).unwrap();
+                std::future::pending::<ToolResult>().await
+            },
+            progress_token(),
+            timing,
+            {
+                let dropped = dropped.clone();
+                move |_param| {
+                    let dropped = dropped.clone();
+                    let started_tx = started_tx.clone();
+                    async move {
+                        let _guard = DropFlag(dropped);
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
+        ));
+        started_rx.recv().await.unwrap();
+        wait.abort();
+        let _ = wait.await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelling the wait aborts the forwarder");
     }
 }
