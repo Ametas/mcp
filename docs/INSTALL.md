@@ -360,7 +360,7 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
   --header "Authorization: Bearer <CLUSTER_MCP_TOKEN>"
 ```
 
-В Claude Code выполни `/mcp`: сервер `ai-cluster` должен быть connected, с 11 инструментами.
+В Claude Code выполни `/mcp`: сервер `ai-cluster` должен быть connected. Оркестратор начинает сессию с инструмента `guide` — это `docs/orchestrator/ORCHESTRATOR.md`, вшитый в мастер.
 
 **Облачные сессии** Claude Code (claude.ai/code) не видят `claude mcp add` с твоего компьютера. Для них:
 
