@@ -282,13 +282,14 @@ function renderUsage(d) {
     .map(([k, l]) => `<div class="stat"><div class="n">${money(u[k].cost_usd, d.currency)}</div>
       <div class="l">${l}</div><div class="sub">${tok(u[k].tokens)} ток. · прогонов ${u[k].runs}</div></div>`).join("");
   const row = (v, label, total = false) => `<tr${total ? ' class="usage-total"' : ""}>
-    <td>${esc(label)}</td><td>${esc(v.model || "модель не указана")}</td><td class="num">${esc(v.runs)}</td>
+    <td>${esc(label)}</td><td>${esc(total ? "" : (v.model || "модель не указана"))}</td><td class="num">${esc(v.runs)}</td>
     <td class="num">${esc(tok(v.input_tokens))}</td><td class="num">${esc(tok(v.cache_read_tokens))}</td>
     <td class="num">${esc(tok(v.cache_write_tokens))}</td><td class="num">${esc(tok((v.output_tokens || 0) + (v.reasoning_tokens || 0)))}</td>
     <td class="num">${esc(tok(v.reasoning_tokens))}</td><td class="num">${esc(cacheHit(v))}</td>
     <td class="num">${esc(money(v.cost_usd, d.currency))}</td></tr>`;
   $("usage-details").innerHTML = periods.map(([key, label]) => {
     const period = u[key];
+    if (!period.runs) return `<h3>${esc(label)}</h3><div class="muted">прогонов не было</div>`;
     const groups = period.groups || [];
     const rows = groups.map(g => row(g, g.key_name || "без ключа")).join("") + row(period, "Итого", true);
     return `<h3>${esc(label)}</h3><div class="table-wrap usage-breakdown"><div class="table-scroll"><table>
