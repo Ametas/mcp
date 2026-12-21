@@ -10,6 +10,7 @@ mod mcp;
 mod prompt;
 mod review;
 mod service;
+mod ui;
 mod worker_api;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
