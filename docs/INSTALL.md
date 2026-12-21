@@ -370,6 +370,28 @@ claude mcp add --transport http ai-cluster https://cluster.example.com/mcp \
 3. Если сеть окружения ограничена, добавь `cluster.example.com` в разрешённые хосты.
 4. Начни новую сессию.
 
+### Подключение Codex
+
+На своём компьютере, в шелле, где экспортирован `CLUSTER_MCP_TOKEN`:
+
+```bash
+export CLUSTER_MCP_TOKEN=<секрет 2>
+codex mcp add ai-cluster --url https://cluster.example.com/mcp \
+  --bearer-token-env-var CLUSTER_MCP_TOKEN
+```
+
+То же самое в `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.ai-cluster]
+url = "https://cluster.example.com/mcp"
+bearer_token_env_var = "CLUSTER_MCP_TOKEN"
+tool_timeout_sec = 300   # должен быть больше max_wait_sec
+startup_timeout_sec = 20
+```
+
+Токен `CLUSTER_MCP_TOKEN` должен быть экспортирован в том шелле, из которого запускается Codex. Проверь подключение командой `codex mcp list`. У Codex нет MCP Tasks, поэтому он ждёт задачи повторными блокирующими вызовами `wait_tasks`, а не фоновыми MCP-задачами.
+
 ## 9. Первая задача
 
 Попроси Claude: «через ai-cluster добавь в <репозиторий> эндпоинт /health». Он вызовет `list_repos` и `list_sandboxes`, поставит задачу с критериями и `verify_cmd`, дождётся агента, посмотрит отчёт и дифф и либо смержит, либо вернёт на доработку. Ход работы виден в админке.

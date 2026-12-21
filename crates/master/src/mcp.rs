@@ -17,10 +17,11 @@ use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
-        CreateTaskResult, GetTaskParams, GetTaskResult, UpdateTaskParams,
+        CreateTaskResult, GetTaskParams, GetTaskResult, ProgressNotificationParam, ProgressToken,
+        UpdateTaskParams,
     },
     model::{Implementation, ServerCapabilities, ServerConfig},
-    service::{RequestContext, RoleServer},
+    service::{Peer, RequestContext, RoleServer},
     task_manager::{TaskExit, TaskOptions},
     tool, tool_handler, tool_router,
 };
@@ -42,12 +43,19 @@ Start with list_repos and list_sandboxes: a task runs in a sandbox (stack image)
 it waits while all keys of that model are busy, tasks for other models go ahead.
 Loop: submit_task (one focused change, with acceptance criteria and a verify_cmd) → wait_tasks →
 get_task (agent report, files, verification) → get_diff for the files you need →
-merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.";
+merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.
+Clients without MCP Tasks get `wait_tasks` back after at most {max_wait_sec} seconds and should call it again until the tasks leave queued/running/pre_review.
+Pass `timeout_sec` below the client's own tool-call timeout.";
+
+fn instructions(max_wait_sec: u64) -> String {
+    INSTRUCTIONS.replace("{max_wait_sec}", &max_wait_sec.to_string())
+}
 
 #[derive(Clone)]
 pub struct ClusterMcp {
     st: AppState,
     tool_router: ToolRouter<Self>,
+    instructions: String,
 }
 
 type ToolResult = Result<String, String>;
@@ -119,7 +127,7 @@ pub struct WaitTasks {
     pub ids: Vec<i64>,
     /// "any" (default): return as soon as one leaves queued/running/pre_review. "all": wait for all.
     pub until: Option<String>,
-    /// Seconds to wait at most; capped by the server (a few minutes).
+    /// Seconds to wait at most; capped by the server (a few minutes). Keep it below the client's tool-call timeout.
     pub timeout_sec: Option<u64>,
 }
 
@@ -158,9 +166,11 @@ pub struct CancelTask {
 #[tool_router(router = tool_router)]
 impl ClusterMcp {
     pub fn new(st: AppState) -> Self {
+        let instructions = instructions(st.cfg.max_wait_sec);
         Self {
             st,
             tool_router: Self::tool_router(),
+            instructions,
         }
     }
 
@@ -570,9 +580,14 @@ impl ClusterMcp {
     #[tool(
         description = "Wait until tasks leave queued/running/pre_review (any or all of them). With MCP Tasks support it \
         runs in the background until they finish (up to a few hours) and you are told when it is done; \
-        otherwise it waits a few minutes at most, then call it again. Returns each task's status line."
+        otherwise it waits a few minutes at most, then call it again. Keep timeout_sec below the client's \
+        tool-call timeout. Returns each task's status line."
     )]
-    async fn wait_tasks(&self, Parameters(p): Parameters<WaitTasks>) -> ToolResult {
+    async fn wait_tasks(
+        &self,
+        Parameters(p): Parameters<WaitTasks>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolResult {
         // Blocking form, for clients without the Tasks extension (see call_tool).
         let (ids, all) = wait_args(&p)?;
         let max = Duration::from_secs(self.st.cfg.max_wait_sec);
@@ -580,7 +595,12 @@ impl ClusterMcp {
             .timeout_sec
             .map(Duration::from_secs)
             .map_or(max, |t| t.min(max));
-        wait_for(&self.st, &ids, all, timeout, |_| {}).await
+        match context.meta.get_progress_token() {
+            Some(token) => {
+                wait_with_progress(&self.st, &ids, all, timeout, token, context.peer.clone()).await
+            }
+            None => wait_for(&self.st, &ids, all, timeout, |_| {}).await,
+        }
     }
 
     #[tool(
@@ -897,7 +917,7 @@ impl ServerHandler for ClusterMcp {
                 .build(),
         )
         .with_server_info(Implementation::new("ai-cluster", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(self.instructions.clone())
     }
 }
 
@@ -912,6 +932,51 @@ fn wait_args(p: &WaitTasks) -> Result<(Vec<i64>, bool), String> {
         Some(o) => return Err(err(format!("until: any или all, а не {o}"))),
     };
     Ok((p.ids.clone(), all))
+}
+
+const PROGRESS_HEARTBEAT: Duration = Duration::from_secs(20);
+
+/// Blocking wait that reports the same summary as the Tasks path via MCP
+/// progress notifications, with a heartbeat while the summary is unchanged.
+async fn wait_with_progress(
+    st: &AppState,
+    ids: &[i64],
+    all: bool,
+    timeout: Duration,
+    token: ProgressToken,
+    peer: Peer<RoleServer>,
+) -> ToolResult {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let forward = tokio::spawn(async move {
+        let mut progress = 0.0;
+        let mut last: Option<String> = None;
+        loop {
+            let message = match &last {
+                Some(previous) => match tokio::time::timeout(PROGRESS_HEARTBEAT, rx.recv()).await {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(_) => previous.clone(),
+                },
+                None => match rx.recv().await {
+                    Some(message) => message,
+                    None => break,
+                },
+            };
+            progress += 1.0;
+            last = Some(message.clone());
+            let _ = peer
+                .notify_progress(
+                    ProgressNotificationParam::new(token.clone(), progress).with_message(message),
+                )
+                .await;
+        }
+    });
+    let result = wait_for(st, ids, all, timeout, |m| {
+        let _ = tx.send(m.to_string());
+    })
+    .await;
+    let _ = forward.await;
+    result
 }
 
 /// Waits until any/all of `ids` stop being active or `timeout` passes, then
@@ -1016,7 +1081,16 @@ fn filter_diff(diff: &str, prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::filter_diff;
+    use super::{filter_diff, instructions};
+
+    #[test]
+    fn instructions_include_configured_max_wait() {
+        let text = instructions(123);
+        assert!(text.contains("123 seconds"));
+        assert!(text.contains("MCP Tasks"));
+        assert!(text.contains("call it again"));
+        assert!(text.contains("timeout_sec"));
+    }
 
     #[test]
     fn filters_diff_by_path() {
