@@ -418,6 +418,9 @@ dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--
 dialog .buttons { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; align-items: center; padding-top: 4px; }
 dialog .buttons .err { margin-right: auto; font-size: 12.5px; }
 .field-hint { font-size: 11px; color: var(--muted); }
+.model-prices { margin-bottom: 6px; }
+.model-prices th, .model-prices td { padding: 5px 8px; font-size: 12px; }
+.model-prices input { width: 100%; box-sizing: border-box; }
 @media (max-width: 560px) { dialog form { grid-template-columns: 1fr; } }
 
 /* ---- toasts ---- */

@@ -44,6 +44,7 @@ impl AppState {
         let k = catalog::key(&self.db, job.key_id)
             .await?
             .ok_or_else(|| anyhow!("review key gone"))?;
+        let (price_input, price_output) = catalog::price_for(&k, &job.model);
         let llm = LlmEndpoint {
             key_name: k.name,
             api_format: cluster_protocol::ApiFormat::parse(&k.api_format).unwrap_or_default(),
@@ -53,8 +54,8 @@ impl AppState {
             effort: None,
             context_limit: k.context_limit.map(|v| v as u32),
             output_limit: k.output_limit.map(|v| v as u32),
-            price_input: k.price_input,
-            price_output: k.price_output,
+            price_input,
+            price_output,
         };
         let report = task.report.as_ref().map(|r| &r.0);
         let coder_summary = report.and_then(|r| r.agent_summary.clone());
@@ -111,17 +112,21 @@ impl AppState {
             None => None,
         };
         let llm = match (task.key_id, &task.model) {
-            (Some(id), Some(model)) => catalog::key(&self.db, id).await?.map(|k| LlmEndpoint {
-                key_name: k.name,
-                api_format: cluster_protocol::ApiFormat::parse(&k.api_format).unwrap_or_default(),
-                base_url: k.base_url,
-                api_key: k.api_key,
-                model: model.clone(),
-                context_limit: k.context_limit.map(|v| v as u32),
-                output_limit: k.output_limit.map(|v| v as u32),
-                effort: task.effort.clone(),
-                price_input: k.price_input,
-                price_output: k.price_output,
+            (Some(id), Some(model)) => catalog::key(&self.db, id).await?.map(|k| {
+                let (price_input, price_output) = catalog::price_for(&k, model);
+                LlmEndpoint {
+                    key_name: k.name,
+                    api_format: cluster_protocol::ApiFormat::parse(&k.api_format)
+                        .unwrap_or_default(),
+                    base_url: k.base_url,
+                    api_key: k.api_key,
+                    model: model.clone(),
+                    context_limit: k.context_limit.map(|v| v as u32),
+                    output_limit: k.output_limit.map(|v| v as u32),
+                    effort: task.effort.clone(),
+                    price_input,
+                    price_output,
+                }
             }),
             _ => None,
         };

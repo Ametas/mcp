@@ -484,6 +484,7 @@ mod tests {
             max_concurrent: 1,
             price_input: 0.0,
             price_output: 0.0,
+            model_prices: sqlx::types::Json(std::collections::HashMap::new()),
             context_limit: None,
             output_limit: None,
             enabled: true,

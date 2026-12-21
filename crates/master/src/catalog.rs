@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, types::Json};
 
 use crate::db::Db;
 
@@ -25,9 +25,17 @@ pub struct KeyRow {
     pub max_concurrent: i32,
     pub price_input: f64,
     pub price_output: f64,
+    pub model_prices: Json<HashMap<String, ModelPrice>>,
     pub context_limit: Option<i32>,
     pub output_limit: Option<i32>,
     pub enabled: bool,
+}
+
+/// Price per 1M tokens for one model, in the cluster's currency.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    pub input: f64,
+    pub output: f64,
 }
 
 /// A key as shown in the admin: the secret is masked.
@@ -43,6 +51,7 @@ pub struct KeyView {
     pub busy: i64,
     pub price_input: f64,
     pub price_output: f64,
+    pub model_prices: HashMap<String, ModelPrice>,
     pub context_limit: Option<i32>,
     pub output_limit: Option<i32>,
     pub enabled: bool,
@@ -121,6 +130,8 @@ pub struct KeyInput {
     pub price_input: f64,
     #[serde(default)]
     pub price_output: f64,
+    #[serde(default)]
+    pub model_prices: HashMap<String, ModelPrice>,
     pub context_limit: Option<i32>,
     pub output_limit: Option<i32>,
     #[serde(default = "yes")]
@@ -229,8 +240,33 @@ impl KeyInput {
         if !(1..=64).contains(&self.max_concurrent) {
             bail!("одновременных запросов: от 1 до 64");
         }
-        if self.price_input < 0.0 || self.price_output < 0.0 {
-            bail!("цена не может быть отрицательной");
+        if !self.price_input.is_finite()
+            || !self.price_output.is_finite()
+            || self.price_input < 0.0
+            || self.price_output < 0.0
+        {
+            bail!("цена должна быть конечной и не отрицательной");
+        }
+        for (model, price) in &self.model_prices {
+            if !price.input.is_finite()
+                || !price.output.is_finite()
+                || price.input < 0.0
+                || price.output < 0.0
+            {
+                bail!("цена модели {model} должна быть конечной и не отрицательной");
+            }
+        }
+        let unknown: Vec<&str> = self
+            .model_prices
+            .keys()
+            .filter(|m| !self.models.contains(m))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            bail!(
+                "цены указаны для моделей, которых нет в ключе: {}",
+                unknown.join(", ")
+            );
         }
         for l in [self.context_limit, self.output_limit]
             .into_iter()
@@ -287,6 +323,15 @@ impl SandboxInput {
     }
 }
 
+/// Prices per 1M tokens for `model` on `key`: the model's entry if set, else
+/// the key's default prices.
+pub fn price_for(key: &KeyRow, model: &str) -> (f64, f64) {
+    key.model_prices
+        .0
+        .get(model)
+        .map_or((key.price_input, key.price_output), |p| (p.input, p.output))
+}
+
 // ---- keys ----
 
 pub async fn keys(db: &Db) -> sqlx::Result<Vec<KeyRow>> {
@@ -337,6 +382,7 @@ pub async fn key_views(db: &Db) -> sqlx::Result<Vec<KeyView>> {
                 max_concurrent: k.max_concurrent,
                 price_input: k.price_input,
                 price_output: k.price_output,
+                model_prices: k.model_prices.0,
                 context_limit: k.context_limit,
                 output_limit: k.output_limit,
                 enabled: k.enabled,
@@ -351,8 +397,8 @@ pub async fn create_key(db: &Db, input: KeyInput) -> Result<i32> {
     let k = input.validate(true)?;
     let id: i32 = sqlx::query_scalar(
         "INSERT INTO provider_keys (name, base_url, api_key, models, max_concurrent, price_input, \
-             price_output, context_limit, output_limit, enabled, api_format) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
+             price_output, model_prices, context_limit, output_limit, enabled, api_format) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id",
     )
     .bind(&k.name)
     .bind(&k.base_url)
@@ -361,6 +407,7 @@ pub async fn create_key(db: &Db, input: KeyInput) -> Result<i32> {
     .bind(k.max_concurrent)
     .bind(k.price_input)
     .bind(k.price_output)
+    .bind(Json(&k.model_prices))
     .bind(k.context_limit)
     .bind(k.output_limit)
     .bind(k.enabled)
@@ -377,7 +424,7 @@ pub async fn update_key(db: &Db, id: i32, input: KeyInput) -> Result<()> {
         "UPDATE provider_keys SET name=$2, base_url=$3, \
              api_key = CASE WHEN $4 = '' THEN api_key ELSE $4 END, \
              models=$5, max_concurrent=$6, price_input=$7, price_output=$8, \
-             context_limit=$9, output_limit=$10, enabled=$11, api_format=$12 \
+             model_prices=$9, context_limit=$10, output_limit=$11, enabled=$12, api_format=$13 \
          WHERE id = $1",
     )
     .bind(id)
@@ -388,6 +435,7 @@ pub async fn update_key(db: &Db, id: i32, input: KeyInput) -> Result<()> {
     .bind(k.max_concurrent)
     .bind(k.price_input)
     .bind(k.price_output)
+    .bind(Json(&k.model_prices))
     .bind(k.context_limit)
     .bind(k.output_limit)
     .bind(k.enabled)
@@ -621,6 +669,101 @@ mod tests {
     fn masks_keys() {
         assert_eq!(mask("sk-ahub-1234567890abcdef"), "sk-ahub-…cdef");
         assert_eq!(mask("short"), "••••");
+    }
+
+    fn key_input(models: Vec<&str>, model_prices: HashMap<String, ModelPrice>) -> KeyInput {
+        KeyInput {
+            name: "key".into(),
+            base_url: "https://example.invalid".into(),
+            api_format: "openai-chat".into(),
+            api_key: "secret".into(),
+            models: models.into_iter().map(String::from).collect(),
+            max_concurrent: 1,
+            price_input: 1.0,
+            price_output: 2.0,
+            model_prices,
+            context_limit: None,
+            output_limit: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn validates_model_prices() {
+        let prices = HashMap::from([(
+            "cheap".to_string(),
+            ModelPrice {
+                input: 0.5,
+                output: 1.5,
+            },
+        )]);
+        let ok = key_input(vec!["cheap", "expensive"], prices)
+            .validate(true)
+            .unwrap();
+        assert_eq!(ok.model_prices["cheap"].input, 0.5);
+
+        let unknown = HashMap::from([(
+            "other".to_string(),
+            ModelPrice {
+                input: 0.5,
+                output: 1.5,
+            },
+        )]);
+        let err = key_input(vec!["cheap"], unknown)
+            .validate(true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("other"), "{err}");
+
+        for price in [
+            ModelPrice {
+                input: -0.1,
+                output: 1.0,
+            },
+            ModelPrice {
+                input: 1.0,
+                output: f64::NAN,
+            },
+            ModelPrice {
+                input: f64::INFINITY,
+                output: 1.0,
+            },
+        ] {
+            let prices = HashMap::from([("cheap".to_string(), price)]);
+            let err = key_input(vec!["cheap"], prices)
+                .validate(true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("cheap"), "{err}");
+        }
+    }
+
+    #[test]
+    fn model_prices_override_key_defaults() {
+        let key = KeyRow {
+            id: 1,
+            name: "key".into(),
+            base_url: "https://example.invalid".into(),
+            api_format: "openai-chat".into(),
+            api_key: "secret".into(),
+            models: vec!["cheap".into(), "expensive".into()],
+            max_concurrent: 1,
+            price_input: 1.0,
+            price_output: 2.0,
+            model_prices: Json(HashMap::from([(
+                "expensive".into(),
+                ModelPrice {
+                    input: 10.0,
+                    output: 20.0,
+                },
+            )])),
+            context_limit: None,
+            output_limit: None,
+            enabled: true,
+        };
+        assert_eq!(price_for(&key, "expensive"), (10.0, 20.0));
+        assert_eq!(price_for(&key, "cheap"), (1.0, 2.0));
+        assert_eq!(price_for(&key, "unlisted"), (1.0, 2.0));
     }
 
     #[test]
