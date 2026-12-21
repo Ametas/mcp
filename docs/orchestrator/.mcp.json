@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ai-cluster": {
+      "type": "http",
+      "url": "https://cluster.routaterm.icu/mcp"
+    }
+  }
+}

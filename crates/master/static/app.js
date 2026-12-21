@@ -369,6 +369,13 @@ $("review-settings-btn").addEventListener("click", () => {
   $("reviewDialog").showModal();
 });
 $("review-close").addEventListener("click", () => $("reviewDialog").close());
+$("currencyForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target.elements;
+  const value = f.currency.value;
+  // Saved: let the next refresh show the server's (trimmed) value.
+  if (await send("POST", "api/currency", { currency: value }, $("currencyErr"), "Валюта сохранена")) f.currency.defaultValue = value;
+});
 $("reviewForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target.elements;
@@ -394,7 +401,7 @@ function renderUsage(d) {
   if (!u) return;
   const periods = [["today", "сегодня (UTC)"], ["week", "за 7 дней"], ["total", "всего"]];
   $("usage").innerHTML = periods
-    .map(([k, l]) => `<div class="stat"><div class="n">${money(u[k].cost_usd, d.currency)}</div>
+    .map(([k, l]) => `<div class="stat"><div class="n">${esc(money(u[k].cost_usd, d.currency))}</div>
       <div class="l">${l}</div><div class="sub">${tok(u[k].tokens)} ток. · прогонов ${u[k].runs}</div></div>`).join("");
   const row = (v, label, total = false) => `<tr${total ? ' class="usage-total"' : ""}>
     <td>${esc(label)}</td><td>${esc(total ? "" : (v.model || "модель не указана"))}</td><td class="num">${esc(v.runs)}</td>
@@ -526,8 +533,8 @@ function renderKeys(d) {
       }).join("")}</td>
       <td>${k.busy}/${k.max_concurrent}<div class="bar">${Array.from({ length: Math.min(k.max_concurrent, 16) }, (_, i) =>
         `<i class="${i < k.busy ? "on" : ""}"></i>`).join("")}</div></td>
-      <td class="hide-sm">${k.price_input || k.price_output ? `${money(k.price_input, cur)} / ${money(k.price_output, cur)}` : '<span class="muted">—</span>'}</td>
-      <td class="hide-sm">${tok(k.tokens_used)} ток.<div class="cell-sub">${money(k.cost_used, cur)}</div></td>
+      <td class="hide-sm">${k.price_input || k.price_output ? `${esc(money(k.price_input, cur))} / ${esc(money(k.price_output, cur))}` : '<span class="muted">—</span>'}</td>
+      <td class="hide-sm">${tok(k.tokens_used)} ток.<div class="cell-sub">${esc(money(k.cost_used, cur))}</div></td>
       <td><div class="actions"><button class="btn-ghost sm" data-key-check="${k.id}"${keyChecking.has(k.id) ? " disabled" : ""}>${keyChecking.has(k.id) ? '<span class="key-spin"></span> Проверка…' : "Проверить"}</button>
         <button class="btn-ghost sm" data-key-edit="${k.id}">Изменить</button>
         <button class="btn-ghost sm danger" data-key-del="${k.id}" data-key-name="${esc(k.name)}">Удалить</button></div></td>
@@ -674,7 +681,7 @@ function renderTasks(d) {
     const v = t.verify_passed === null || t.verify_passed === undefined ? '<span class="muted">—</span>'
       : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
     const cost = t.cost_usd == null ? '<span class="muted">—</span>'
-      : `${money(t.cost_usd, d.currency)}<div class="cell-sub">${tok(t.tokens)} ток.</div>`;
+      : `${esc(money(t.cost_usd, d.currency))}<div class="cell-sub">${tok(t.tokens)} ток.</div>`;
     const pr = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" data-stop>#${t.pr_number}</a>` : '<span class="muted">—</span>';
     const it = t.iteration > 1 ? ` <span class="tag">итерация ${t.iteration}</span>` : "";
     const reason = t.failure_reason || t.review_note ? `<div class="cell-sub">${esc(t.failure_reason || t.review_note)}</div>` : "";
@@ -980,6 +987,10 @@ function render(d) {
   // periodic refresh never touches an untouched DOM node (no flicker, form
   // inputs keep focus, scroll position stays put).
   const cur = d.currency;
+  const curInput = $("currency-input");
+  // Keep an unsaved edit: refresh the field only while it holds the saved value.
+  if (curInput && document.activeElement !== curInput && curInput.value === curInput.defaultValue) curInput.value = cur;
+  if (curInput) curInput.defaultValue = cur;
   const sections = {
     counts: [d.counts, d.tasks.length, state.taskFilter, cur],
     usage: [d.usage, cur],

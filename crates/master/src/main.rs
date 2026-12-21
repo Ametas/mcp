@@ -11,6 +11,7 @@ mod prompt;
 mod review;
 mod service;
 mod tg_bot;
+mod ui;
 mod worker_api;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};

@@ -192,7 +192,8 @@ impl Worker {
             running.push(RunningTask {
                 task_id: id,
                 attempt,
-                activity: (self.cfg.role == WorkerRole::Coder).then_some(activity),
+                // Reviews report progress too; the master shows it on the pre-review.
+                activity: Some(activity),
             });
         }
         let hb = Heartbeat {
