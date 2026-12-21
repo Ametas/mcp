@@ -758,7 +758,7 @@ function reviewActivity(r, now) {
   if (peak != null) chips.push(`<span class="act-chip">пик ${esc(gb(peak))}</span>`);
   const usage = liveUsage(a);
   return `<div class="act">${line.length ? `<div class="act-line">${line.join('<span class="act-sep">·</span>')}</div>` : ""}
-    ${usage ? `<div class="act-chips"><span class="act-chip">${esc(usage)}</span></div>` : ""}
+    ${usage ? `<div class="md">${esc(usage)}</div>` : ""}
     ${chips.length ? `<div class="act-chips">${chips.join("")}</div>` : ""}</div>`;
 }
 
