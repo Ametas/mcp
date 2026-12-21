@@ -255,6 +255,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "acceptance": t.acceptance.0,
         "verify_cmd": t.verify_cmd,
         "model": t.model,
+        "effort": t.effort,
         "timeout_sec": t.timeout_sec,
         "priority": t.priority,
         "status": t.status,

@@ -222,6 +222,10 @@ pub struct LlmEndpoint {
     pub model: String,
     pub context_limit: Option<u32>,
     pub output_limit: Option<u32>,
+    /// Reasoning effort for this run: `low`, `medium`, `high` or `xhigh`.
+    /// `None`: nothing is sent and the provider's default applies.
+    #[serde(default)]
+    pub effort: Option<String>,
     /// Price per 1M tokens, in the cluster's currency (0 = unknown).
     pub price_input: f64,
     pub price_output: f64,

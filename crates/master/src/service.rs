@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use cluster_protocol::{
-    Activity, Assignment, LlmEndpoint, Outcome, Report, TaskStatus, TokenStats,
+    Activity, ApiFormat, Assignment, LlmEndpoint, Outcome, Report, TaskStatus, TokenStats,
 };
 use tokio::sync::Notify;
 
@@ -46,6 +46,7 @@ impl AppState {
                 model: model.clone(),
                 context_limit: k.context_limit.map(|v| v as u32),
                 output_limit: k.output_limit.map(|v| v as u32),
+                effort: task.effort.clone(),
                 price_input: k.price_input,
                 price_output: k.price_output,
             }),
@@ -143,7 +144,11 @@ impl AppState {
         let Some(task) = db::get_task(&self.db, report.task_id).await? else {
             return Ok(());
         };
-        let body = report_markdown(&task, &report, &self.cfg.currency);
+        let api_format = match key_id {
+            Some(id) => catalog::key(&self.db, id).await?.map(|k| k.api_format),
+            None => None,
+        };
+        let body = report_markdown(&task, &report, &self.cfg.currency, api_format.as_deref());
         let gh_result = match task.pr_number {
             None => match self
                 .gh
@@ -233,8 +238,25 @@ impl AppState {
     }
 }
 
+/// The report's line about the task's reasoning effort, or `None` when the task
+/// has none. Anthropic keys get nothing: their provider has no effort option.
+pub fn effort_line(effort: Option<&str>, api_format: Option<&str>) -> Option<String> {
+    let effort = effort.filter(|e| !e.is_empty())?;
+    Some(if api_format == Some(ApiFormat::Anthropic.as_str()) {
+        "effort ignored for anthropic keys".to_string()
+    } else {
+        format!("effort: {effort}")
+    })
+}
+
 /// The report as markdown: used for the PR body/comment and for `get_task`.
-pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
+/// `api_format`: the format of the key the run used, when it used one.
+pub fn report_markdown(
+    task: &TaskRow,
+    r: &Report,
+    currency: &str,
+    api_format: Option<&str>,
+) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -261,6 +283,9 @@ pub fn report_markdown(task: &TaskRow, r: &Report, currency: &str) -> String {
                 .map(|m| format!(" · `{m}`"))
                 .unwrap_or_default()
         );
+    }
+    if let Some(line) = effort_line(task.effort.as_deref(), api_format) {
+        let _ = writeln!(s, "{line}");
     }
     if let Some(sync) = &r.base_sync {
         let _ = writeln!(s, "Синхронизация с базовой веткой: {sync}");
@@ -558,6 +583,24 @@ mod tests {
     }
 
     #[test]
+    fn effort_line_per_api_format() {
+        assert_eq!(effort_line(None, Some("openai-chat")), None);
+        assert_eq!(effort_line(Some(""), Some("openai-chat")), None);
+        assert_eq!(
+            effort_line(Some("high"), Some("openai-chat")).as_deref(),
+            Some("effort: high")
+        );
+        assert_eq!(
+            effort_line(Some("xhigh"), Some("openai-responses")).as_deref(),
+            Some("effort: xhigh")
+        );
+        assert_eq!(
+            effort_line(Some("low"), Some("anthropic")).as_deref(),
+            Some("effort ignored for anthropic keys")
+        );
+    }
+
+    #[test]
     fn report_shows_base_sync() {
         let now = Utc.timestamp_opt(10_000, 0).unwrap();
         let task = TaskRow {
@@ -570,6 +613,7 @@ mod tests {
             acceptance: sqlx::types::Json(vec![]),
             verify_cmd: None,
             model: None,
+            effort: None,
             timeout_sec: 60,
             priority: 0,
             status: "review".into(),
@@ -616,7 +660,7 @@ mod tests {
             memory_peak_mb: None,
             token_stats: None,
         };
-        let md = report_markdown(&task, &r, "$");
+        let md = report_markdown(&task, &r, "$", None);
         assert!(md.contains("Синхронизация с базовой веткой: conflicts: a.rs, b.rs"));
     }
 
@@ -634,6 +678,7 @@ mod tests {
             acceptance: sqlx::types::Json(vec![]),
             verify_cmd: None,
             model: None,
+            effort: None,
             timeout_sec: 60,
             priority: 0,
             status: "review".into(),
@@ -680,7 +725,7 @@ mod tests {
             memory_peak_mb: None,
             token_stats: None,
         };
-        assert!(!report_markdown(&task, &r, "$").contains("Куда ушли токены"));
+        assert!(!report_markdown(&task, &r, "$", None).contains("Куда ушли токены"));
         r.token_stats = Some(TokenStats {
             steps: 4,
             base_context: 1600,
@@ -707,7 +752,7 @@ mod tests {
                 partial: true,
             }],
         });
-        let md = report_markdown(&task, &r, "$");
+        let md = report_markdown(&task, &r, "$", None);
         assert!(md.contains("### Куда ушли токены"));
         assert!(md.contains("Шагов 4 · база 1.6k · в среднем 3.0k · макс 5.0k"));
         assert!(md.contains("`bash cargo test` — 2.0k ток. × 2 шагов ≈ 4.0k ток."));

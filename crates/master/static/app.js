@@ -612,6 +612,7 @@ function renderDrawer(t) {
     ${kv("Воркер", t.worker ? esc(t.worker) : '<span class="muted">—</span>')}
     ${kv("Песочница", t.sandbox ? esc(t.sandbox) : '<span class="muted">—</span>')}
     ${kv("Модель", t.model ? esc(t.model) : '<span class="muted">—</span>')}
+    ${t.effort ? kv("Effort", esc(t.effort)) : ""}
     ${kv("Затраты", u.runs ? `${money(u.cost_usd, cur)} · ${tok(u.tokens)} ток. · прогонов ${u.runs}` : '<span class="muted">—</span>')}
     ${t.memory_mb != null ? kv("Память", memDetail(t)) : ""}
     ${kv("Создана", `<span data-ago="${esc(t.created_at)}"></span>`)}
