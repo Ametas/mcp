@@ -192,13 +192,30 @@ impl Runner<'_> {
         // 1. Checkout.
         self.activity.lock().unwrap().set_phase("cloning");
         let url = self.cfg.git.url.replace("{repo}", &a.repo);
-        self.authed_git()
-            .await?
-            .run(
-                ws,
-                &["clone", "--no-tags", "--filter=blob:none", &url, "repo"],
-            )
-            .await?;
+        // GitHub sometimes resets the connection: retry like the push does.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let cloned = match self.authed_git().await {
+                Ok(g) => {
+                    g.run(
+                        ws,
+                        &["clone", "--no-tags", "--filter=blob:none", &url, "repo"],
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match cloned {
+                Ok(_) => break,
+                Err(e) if final_git_error(&e, attempt) => return Err(e),
+                Err(e) => {
+                    tracing::warn!(task = a.task_id, "clone attempt {attempt} failed: {e:#}");
+                    let _ = tokio::fs::remove_dir_all(ws.join("repo")).await;
+                    self.pause(Duration::from_secs(15)).await?;
+                }
+            }
+        }
         if a.branch_exists {
             git.run(
                 &repo,
@@ -433,13 +450,7 @@ impl Runner<'_> {
             match pushed {
                 Ok(_) => break,
                 // Stopped, refused (the task is no longer ours) or out of attempts: give up.
-                Err(e)
-                    if e.downcast_ref::<StopErr>().is_some()
-                        || e.downcast_ref::<TokenRefused>().is_some()
-                        || attempt >= 3 =>
-                {
-                    return Err(e);
-                }
+                Err(e) if final_git_error(&e, attempt) => return Err(e),
                 Err(e) => {
                     tracing::warn!(task = a.task_id, "push attempt {attempt} failed: {e:#}");
                     self.pause(Duration::from_secs(15)).await?;
@@ -582,13 +593,33 @@ impl Runner<'_> {
         tokio::fs::create_dir_all(ws).await?;
         self.activity.lock().unwrap().set_phase("cloning");
         // Full clone: git diff inside the sandbox never needs credentials for lazy fetches.
-        let git = self.git_for(WorkerRole::Reviewer, review.review_id).await?;
         let url = self.cfg.git.url.replace("{repo}", &self.a.repo);
-        git.run(
-            ws,
-            &["clone", "--no-checkout", "--no-tags", "--", &url, "repo"],
-        )
-        .await?;
+        let mut attempt = 0;
+        let git = loop {
+            attempt += 1;
+            let cloned = match self.git_for(WorkerRole::Reviewer, review.review_id).await {
+                Ok(g) => g
+                    .run(
+                        ws,
+                        &["clone", "--no-checkout", "--no-tags", "--", &url, "repo"],
+                    )
+                    .await
+                    .map(|_| g),
+                Err(e) => Err(e),
+            };
+            match cloned {
+                Ok(g) => break g,
+                Err(e) if final_git_error(&e, attempt) => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        review = review.review_id,
+                        "clone attempt {attempt} failed: {e:#}"
+                    );
+                    let _ = tokio::fs::remove_dir_all(ws.join("repo")).await;
+                    self.pause(Duration::from_secs(15)).await?;
+                }
+            }
+        };
         let repo = ws.join("repo");
         git.run(&repo, &["checkout", "--detach", &review.head_sha])
             .await?;
@@ -949,6 +980,15 @@ fn docker_run_args(
     a.push(image.to_string());
     a.extend(argv.iter().cloned());
     a
+}
+
+/// Whether a failed clone or push must not be retried: the run was stopped,
+/// the master refused the token (the task is no longer ours), or this was the
+/// last of three attempts.
+fn final_git_error(e: &anyhow::Error, attempt: u32) -> bool {
+    e.downcast_ref::<StopErr>().is_some()
+        || e.downcast_ref::<TokenRefused>().is_some()
+        || attempt >= 3
 }
 
 /// The master refused a git token: the task was cancelled or moved elsewhere.
