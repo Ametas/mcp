@@ -33,11 +33,11 @@
 .usage-chart { display: flex; flex-direction: column; gap: var(--s-3); padding: var(--s-4); min-width: 0; }
 .chart-metric { flex: none; }
 .chart-wrap { position: relative; min-width: 0; }
-.chart-svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart-svg { display: block; max-width: 100%; overflow: visible; }
 .chart-grid line { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3; }
 .chart-base { stroke: var(--line-2); stroke-width: 1; }
-.chart-tick { fill: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
-.chart-label { fill: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.chart-tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart-label { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chart-hit { fill: transparent; }
 .chart-col { outline: none; cursor: default; }
 .chart-col .chart-bar {
@@ -99,7 +99,8 @@ html[data-motion="on"] .chart-col .chart-bar { animation: chart-grow var(--d-3) 
   .usage-period .tile-cost { font-size: var(--t-l); }
   .usage-period .tile-sub { margin-left: auto; }
   .chart-tip { white-space: normal; width: max-content; text-align: center; }
-  .model-row .share { width: 100%; }
+  .model-row .share { flex: 1; max-width: 220px; }
+  .model-row .model-name { justify-content: flex-end; }
   .model-detail td { padding: var(--s-2) 0; }
   .usage-total td { background: none; }
 }

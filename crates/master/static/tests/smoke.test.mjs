@@ -63,7 +63,7 @@ test("every named import exists in the module it comes from", async () => {
 });
 
 function installDom() {
-  for (const name of ["window", "document", "localStorage", "history", "location", "CSS", "matchMedia", "requestAnimationFrame", "MutationObserver", "ResizeObserver", "IntersectionObserver"]) {
+  for (const name of ["window", "document", "localStorage", "history", "location", "CSS", "matchMedia", "requestAnimationFrame", "getComputedStyle", "MutationObserver", "ResizeObserver", "IntersectionObserver"]) {
     Object.defineProperty(globalThis, name, { value: anything(), configurable: true, writable: true });
   }
 }

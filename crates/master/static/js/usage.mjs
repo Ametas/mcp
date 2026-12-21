@@ -1,4 +1,4 @@
-import { $, esc, tok, money, cacheHit, ICON } from "./core.mjs";
+import { $, esc, tok, money, ICON } from "./core.mjs";
 import { morph } from "./morph.mjs";
 import { countTo, withTransition } from "./motion.mjs";
 
@@ -103,7 +103,7 @@ export function modelRows(groups, total = 0) {
 
 /* ---------- chart ---------- */
 
-const CHART = { w: 640, h: 190, left: 52, right: 12, top: 12, bottom: 28 };
+const CHART = { h: 220, left: 52, right: 4, top: 10, bottom: 26 };
 const WEEKDAY = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
 
 export function dayValue(day, metric) {
@@ -115,7 +115,8 @@ function weekday(iso) {
   return Number.isNaN(d.getTime()) ? "" : WEEKDAY[d.getUTCDay()];
 }
 
-export function chartModel(days, metric) {
+/* Coordinates are real pixels for a chart `width` px wide, so text keeps its size. */
+export function chartModel(days, metric, width = 640) {
   const values = days.map(day => dayValue(day, metric));
   const max = values.reduce((a, v) => Math.max(a, v), 0);
   const ticks = niceTicks(max);
@@ -123,12 +124,12 @@ export function chartModel(days, metric) {
   const plot = {
     x: CHART.left,
     y: CHART.top,
-    w: CHART.w - CHART.left - CHART.right,
+    w: Math.max(120, width - CHART.left - CHART.right),
     h: CHART.h - CHART.top - CHART.bottom,
   };
   const count = Math.max(1, days.length);
   const slot = plot.w / count;
-  const barW = Math.max(6, Math.min(26, slot * 0.56));
+  const barW = Math.max(6, Math.min(44, slot * 0.6));
   const bars = days.map((day, i) => {
     const v = values[i];
     const h = top > 0 ? Math.max(0, Math.min(1, v / top)) * plot.h : 0;
@@ -160,7 +161,7 @@ export function labelEvery(width) {
 }
 
 function tickLabel(v, metric, currency) {
-  return metric === "tokens" ? tok(Math.round(v)) + " ток." : money(v, currency);
+  return metric === "tokens" ? tok(Math.round(v)) : money(v, currency).replace(/[.,]00(?=\D|$)/, "");
 }
 
 function barPath(b, base, r) {
@@ -176,7 +177,7 @@ export function tooltipText(b, currency) {
 }
 
 function chartSvg(days, metric, currency, width) {
-  const cm = chartModel(days, metric);
+  const cm = chartModel(days, metric, width);
   if (!cm.hasData) return "";
   const { plot, top, bars, ticks, slot } = cm;
   const base = plot.y + plot.h;
@@ -185,7 +186,7 @@ function chartSvg(days, metric, currency, width) {
     const y = top > 0 ? base - (t / top) * plot.h : base;
     return `<g class="chart-grid" data-key="tick-${i}">
       <line x1="${plot.x}" y1="${y.toFixed(1)}" x2="${(plot.x + plot.w).toFixed(1)}" y2="${y.toFixed(1)}"></line>
-      <text class="chart-tick" x="${plot.x - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end">${esc(tickLabel(t, metric, currency))}</text>
+      <text class="chart-tick" x="${plot.x - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end">${esc(tickLabel(t, metric, currency))}</text>
     </g>`;
   }).join("");
   const cols = bars.map((b, i) => {
@@ -199,7 +200,7 @@ function chartSvg(days, metric, currency, width) {
       ${showLabel ? `<text class="chart-label" x="${b.cx.toFixed(1)}" y="${CHART.h - 8}" text-anchor="middle">${esc(b.label)}</text>` : ""}
     </g>`;
   }).join("");
-  return `<svg class="chart-svg" viewBox="0 0 ${CHART.w} ${CHART.h}" role="group" aria-label="Расход по дням за 14 дней">
+  return `<svg class="chart-svg" width="${width}" height="${CHART.h}" viewBox="0 0 ${width} ${CHART.h}" role="group" aria-label="Расход по дням за 14 дней">
     ${grid}
     <line class="chart-base" x1="${plot.x}" y1="${base}" x2="${plot.x + plot.w}" y2="${base}"></line>
     ${cols}
@@ -252,12 +253,12 @@ function modelBlockHtml(u, currency, period) {
   }
   const body = rows.map(r => `<tr class="model-row" data-key="${esc("model-" + r.key)}" tabindex="0" aria-expanded="false">
       <td data-label="Модель и ключ">
-        <div class="model-name"><span class="model-text">${esc(r.model)}</span> <span class="tag">${esc(r.role)}</span></div>
-        <div class="cell-sub">${esc(r.keyName)}</div></td>
+        <div><div class="model-name"><span class="model-text">${esc(r.model)}</span> <span class="tag">${esc(r.role)}</span></div>
+          <div class="cell-sub">${esc(r.keyName)}</div></div></td>
       <td data-label="Доля" class="share-cell">${shareBar(r)}</td>
       <td data-label="Прогоны" class="num">${esc(r.runs)}</td>
       <td data-label="Вход" class="num">${esc(tok(r.input_tokens))}</td>
-      <td data-label="Из кэша" class="num">${esc(tok(r.cache_read_tokens))} <span class="muted">(${esc(hitText(r.cache_hit_percent))})</span></td>
+      <td data-label="Из кэша" class="num"><span>${esc(tok(r.cache_read_tokens))} <span class="muted">(${esc(hitText(r.cache_hit_percent))})</span></span></td>
       <td data-label="Выход" class="num">${esc(tok(r.output_tokens + r.reasoning_tokens))}</td>
       <td data-label="Стоимость" class="num">${esc(money(r.cost_usd, currency))}</td>
     </tr>
@@ -282,7 +283,7 @@ function modelBlockHtml(u, currency, period) {
         <td data-label="Доля"></td>
         <td data-label="Прогоны" class="num">${esc(Number(p.runs) || 0)}</td>
         <td data-label="Вход" class="num">${esc(tok(p.input_tokens || 0))}</td>
-        <td data-label="Из кэша" class="num">${esc(tok(p.cache_read_tokens || 0))} <span class="muted">(${esc(hitText(cacheHit(p)))})</span></td>
+        <td data-label="Из кэша" class="num"><span>${esc(tok(p.cache_read_tokens || 0))} <span class="muted">(${esc(hitText(hitPercent(p)))})</span></span></td>
         <td data-label="Выход" class="num">${esc(tok((p.output_tokens || 0) + (p.reasoning_tokens || 0)))}</td>
         <td data-label="Стоимость" class="num">${esc(money(totalCost, currency))}</td>
       </tr>
@@ -387,7 +388,7 @@ function showTip(root, col) {
   tip.style.top = Math.max(0, er.top - vr.top - tip.offsetHeight - 6) + "px";
 }
 
-function render(d) {
+export function render(d) {
   if (!d || !d.usage) return;
   const root = $("view-usage");
   if (!root) return;
@@ -459,17 +460,14 @@ export function mount(root) {
     const col = e.target.closest && e.target.closest(".chart-col");
     if (col) showTip(root, null);
   });
-  metrics.width = root.clientWidth || 640;
-  if (typeof window !== "undefined") {
-    window.addEventListener("resize", () => {
-      const w = root.clientWidth || 640;
-      if (labelEvery(w) === labelEvery(metrics.width)) return;
-      metrics.width = w;
-      if (metrics.data) render(metrics.data);
-    });
-  }
-}
-
-export function renderUsage(d) {
-  render(d);
+  // The chart is drawn in pixels: redraw it when its card changes width.
+  const measure = () => {
+    const card = $("usage-chart");
+    const w = card ? Math.round(card.clientWidth - 2 * parseFloat(getComputedStyle(card).paddingLeft)) : 0;
+    if (!(w > 0) || w === metrics.width) return;
+    metrics.width = w;
+    if (metrics.data) render(metrics.data);
+  };
+  measure();
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(measure).observe(root);
 }
