@@ -134,6 +134,10 @@ test("md renders malformed markdown as readable text without throwing", () => {
   assert.ok(brokenTable.includes("| a | b |"));
   assert.ok(!brokenTable.includes("<table>"));
 
+  const extraCells = md("| a | b |\n| --- | --- |\n| one | two | IMPORTANT |");
+  assert.ok(extraCells.includes("</table></div>"));
+  assert.ok(extraCells.includes("<p>| one | two | IMPORTANT |</p>"));
+
   assert.doesNotThrow(() => md("|".repeat(1000)));
   assert.doesNotThrow(() => md("[".repeat(1000)));
   assert.doesNotThrow(() => md("`".repeat(1000)));
@@ -148,6 +152,7 @@ test("md renders 200 KB adversarial inputs quickly", () => {
     "|".repeat(200000),
     "*a".repeat(100000),
     "`a".repeat(100000),
+    "| a | b |\n| --- | --- |\n" + "| c |\n".repeat(30000),
   ];
   for (const input of cases) {
     const start = performance.now();

@@ -403,8 +403,7 @@ function renderTable(lines, start) {
     if (isBlank(line) || !line.includes("|")) break;
     if (fenceInfo(line) || headingLevel(line) || isHr(line) || quoteContent(line) !== null || listItem(line)) break;
     const cells = splitRow(line);
-    while (cells.length < header.length) cells.push("");
-    if (cells.length > header.length) cells.length = header.length;
+    if (cells.length !== header.length) break;
     rows.push(cells);
     j++;
   }
