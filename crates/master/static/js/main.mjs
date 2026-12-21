@@ -1,7 +1,7 @@
 import {
   $, state, initCore, onRefresh, onRender, scanTimes,
 } from "./core.mjs";
-import { mount as mountOverview, renderCounts, renderSummary } from "./overview.mjs";
+import { mount as mountOverview, render as renderOverview, renderSummary } from "./overview.mjs";
 import { mount as mountTasks, renderTasks, renderEvents } from "./tasks.mjs";
 import { mount as mountTask, openDrawer, closeDrawer, loadDrawer } from "./task.mjs";
 import { mount as mountUsage, render as renderUsage } from "./usage.mjs";
@@ -157,7 +157,7 @@ function renderShell(d) {
 function renderView(view, d) {
   const cur = d.currency;
   if (view === "overview") {
-    renderPart("counts", [d.counts, d.tasks.length, state.taskFilter, cur], () => renderCounts(d));
+    renderPart("overview", [d], () => renderOverview(d));
   } else if (view === "tasks") {
     renderPart("tasks", [d.tasks, d.counts, cur, state.taskFilter, state.taskSearch, state.showActivity, state.selectedTaskId], () => renderTasks(d));
     renderPart("events", [d.events, state.eventsLimit], () => renderEvents(d));
