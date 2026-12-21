@@ -46,10 +46,10 @@ crates/master/static/
   css/workers.css  css/sandboxes.css  css/keys.css  css/settings.css
   js/main.mjs           запуск, опрос API, роутер, горячие клавиши
   js/route.mjs          адрес ↔ раздел и задача, без DOM
-  js/core.mjs           state, esc, форматирование, send, иконки
+  js/core.mjs           state, esc, форматирование, send, toast, иконки
   js/morph.mjs          morph: обновление DOM без перерисовки
   js/motion.mjs         режим анимаций, countTo, withTransition
-  js/ui.mjs             toast, confirmDialog, openDialog, chipInput
+  js/ui.mjs             confirmDialog, openDialog, chipInput
   js/overview.mjs       Обзор
   js/tasks.mjs          Задачи и события
   js/task.mjs           панель задачи
