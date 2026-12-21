@@ -126,6 +126,9 @@ pub struct SandboxSpec {
     /// Bash run as root while building the image (install toolchains etc.).
     #[serde(default)]
     pub setup_script: String,
+    /// Bumped by the master to force a rebuild even when the script is unchanged.
+    #[serde(default)]
+    pub rebuild: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,6 +600,13 @@ pub struct GitTokenResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_spec_without_rebuild_decodes_as_zero() {
+        let spec: SandboxSpec =
+            serde_json::from_str(r#"{"name":"rust","image":null,"setup_script":""}"#).unwrap();
+        assert_eq!(spec.rebuild, 0);
+    }
 
     #[test]
     fn older_workers_default_to_coders() {

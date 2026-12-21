@@ -100,6 +100,7 @@ pub fn router(st: AppState) -> Router<AppState> {
                     "/api/sandboxes/{name}",
                     put(update_sandbox).delete(delete_sandbox),
                 )
+                .route("/api/sandboxes/{name}/rebuild", post(rebuild_sandbox))
                 .route("/api/tasks/{id}/cancel", post(cancel_task))
                 .route_layer(middleware::from_fn(same_origin)),
         )
@@ -540,6 +541,10 @@ async fn update_sandbox(
 
 async fn delete_sandbox(State(st): State<AppState>, Path(name): Path<String>) -> Response {
     result(catalog::delete_sandbox(&st.db, &name).await)
+}
+
+async fn rebuild_sandbox(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    result(catalog::bump_rebuild(&st.db, &name).await.map(|_| ()))
 }
 
 #[cfg(test)]
