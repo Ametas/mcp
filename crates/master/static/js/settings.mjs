@@ -57,7 +57,82 @@ export function renderChecks(d) {
     r ? `доработок: до ${r.max_rounds} · ${r.timeout_min} мин · ${gb(r.memory_mb)}` : "");
 }
 
-export function mount() {
+export function renderCurrency(d) {
+  const cur = d.currency;
+  const curInput = $("currency-input");
+  // Keep an unsaved edit: refresh the field only while it holds the saved value.
+  if (curInput && document.activeElement !== curInput && curInput.value === curInput.defaultValue) curInput.value = cur;
+  if (curInput) curInput.defaultValue = cur;
+}
+
+export function mount(root) {
+  root.innerHTML = `
+    <section class="sec" id="github">
+      <div class="sec-head">
+        <h2>GitHub</h2>
+      </div>
+      <div class="sec-body">
+        <div class="card gh" id="github-box"></div>
+      </div>
+    </section>
+
+    <section class="sec" id="checks">
+      <div class="sec-head">
+        <h2>Проверки задач</h2>
+        <span class="hint">для всех репозиториев</span>
+      </div>
+      <div class="sec-body">
+        <div class="card checks">
+          <div class="check-row">
+            <div class="check-text"><b>Проверка постановки</b>
+              <div class="cell-sub">До создания задачи дешёвая модель читает ТЗ и возвращает оркестратору замечания, если оно плохое.</div></div>
+            <div class="check-state" id="spec-check-state"></div>
+            <button class="btn-ghost sm" type="button" id="spec-check-settings-btn">Настроить</button>
+          </div>
+          <div class="check-row">
+            <div class="check-text"><b>Пред-ревью</b>
+              <div class="cell-sub">После работы агента вторая модель проверяет изменения и сама возвращает их на доработку.</div></div>
+            <div class="check-state" id="review-state"></div>
+            <button class="btn-ghost sm" type="button" id="review-settings-btn">Настроить</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="display">
+      <div class="sec-head">
+        <h2>Отображение</h2>
+        <span class="grow"></span>
+        <form id="currencyForm" class="currency-form">
+          <label class="hint" for="currency-input">Валюта</label>
+          <input id="currency-input" name="currency" type="text" maxlength="16" required autocomplete="off">
+          <button class="btn-ghost sm" type="submit">Сохранить</button>
+          <span class="err" id="currencyErr"></span>
+        </form>
+      </div>
+    </section>
+
+    <dialog id="reviewDialog">
+      <div class="dlg-head"><h3>Пред-ревью</h3></div>
+      <form id="reviewForm">
+        <label class="wide">Кто проверяет<select name="model"></select></label>
+        <label>Максимум раундов<input name="max_rounds" type="number" min="0" max="20" required></label>
+        <label>Тайм-аут, мин<input name="timeout_min" type="number" min="1" max="1440" required></label>
+        <label>Память, МБ<input name="memory_mb" type="number" min="64" required></label>
+        <label>CPU, ядер<input name="cpus" type="number" min="0.01" step="any" required></label>
+        <div class="buttons"><span class="err" id="reviewErr"></span>
+          <button class="btn-ghost" type="button" id="review-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="specCheckDialog">
+      <div class="dlg-head"><h3>Проверка постановки</h3></div>
+      <form id="specCheckForm">
+        <label class="wide">Кто проверяет<select name="model"></select></label>
+        <div class="buttons"><span class="err" id="specCheckErr"></span>
+          <button class="btn-ghost" type="button" id="spec-check-close">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+      </form>
+    </dialog>`;
   $("review-settings-btn").addEventListener("click", () => {
     const r = state.review;
     if (!r) return;
@@ -102,4 +177,5 @@ export function mount() {
 export function render(d) {
   renderGithub(d.github);
   renderChecks(d);
+  renderCurrency(d);
 }

@@ -50,7 +50,18 @@ export function renderWorkers(d) {
   }).join("");
 }
 
-export function mount() {}
+export function mount(root) {
+  root.innerHTML = `
+    <section class="sec" id="workers">
+      <div class="sec-head">
+        <h2>Воркеры</h2>
+        <span class="hint" id="workers-hint"></span>
+      </div>
+      <div class="sec-body">
+        <div class="worker-grid" id="worker-list"></div>
+      </div>
+    </section>`;
+}
 
 export function render(d) {
   renderWorkers(d);

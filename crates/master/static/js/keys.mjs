@@ -90,7 +90,6 @@ function keyCheckHtml(id) {
 export function renderKeys(d) {
   const cur = d.currency;
   document.querySelectorAll(".cur").forEach(e => e.textContent = cur);
-  $("nav-keys").textContent = String(d.keys.length);
   $("keys-hint").textContent = d.keys.length ? `${d.keys.length} шт.` : "";
   const el = $("keys-box");
   if (!d.keys.length) {
@@ -119,7 +118,42 @@ export function renderKeys(d) {
     </tr>`).join("")}</tbody></table></div></div>`;
 }
 
-export function mount() {
+export function mount(root) {
+  root.innerHTML = `
+    <section class="sec" id="keys">
+      <div class="sec-head">
+        <h2>Ключи моделей</h2>
+        <span class="hint" id="keys-hint"></span>
+        <span class="grow"></span>
+        <button class="btn-ghost sm" type="button" id="add-key-btn">+ ключ</button>
+      </div>
+      <div class="sec-body">
+        <div id="keys-box"></div>
+      </div>
+    </section>
+    <dialog id="keyDialog">
+      <div class="dlg-head"><h3 id="keyTitle">Ключ</h3><button class="icon-btn" type="button" onclick="keyDialog.close()" aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+      <form id="keyForm" autocomplete="off">
+        <label>Имя<input name="name" required placeholder="ahub-1"></label>
+        <label>Одновременных запросов<input name="max_concurrent" type="number" min="1" max="64" value="4" required></label>
+        <label class="wide">Base URL<input name="base_url" required placeholder="https://aethel-store.com/v1"></label>
+        <label class="wide">Формат API<select name="api_format">
+          <option value="openai-chat">OpenAI chat completions (…/v1/chat/completions) — большинство реселлеров</option>
+          <option value="anthropic">Anthropic messages (/v1/messages) — Base URL как для Claude Code, без /v1</option>
+          <option value="openai-responses">OpenAI responses (…/v1/responses)</option>
+        </select></label>
+        <label class="wide">Ключ<input name="api_key" type="password" autocomplete="new-password" placeholder="sk-…"></label>
+        <label class="wide">Модели (через запятую или с новой строки)<textarea name="models" required placeholder="deepseek-v4.1-flash-1214-uncensored"></textarea></label>
+        <div class="wide" id="modelPrices"></div>
+        <label><span>Цена входа за 1M, <span class="cur"></span></span><input name="price_input" type="number" step="any" min="0" value="0"></label>
+        <label><span>Цена выхода за 1M, <span class="cur"></span></span><input name="price_output" type="number" step="any" min="0" value="0"></label>
+        <label>Контекст, токенов<input name="context_limit" type="number" min="1" placeholder="128000"></label>
+        <label>Макс. ответ, токенов<input name="output_limit" type="number" min="1" placeholder="65536"></label>
+        <label class="check wide"><input name="enabled" type="checkbox" checked> Включён</label>
+        <div class="buttons"><span class="err" id="keyErr"></span>
+          <button class="btn-ghost" type="button" onclick="keyDialog.close()">Отмена</button><button class="btn" type="submit">Сохранить</button></div>
+      </form>
+    </dialog>`;
   $("add-key-btn").addEventListener("click", () => editKey());
   $("keyForm").models.addEventListener("input", renderModelPrices);
   $("modelPrices").addEventListener("input", e => {

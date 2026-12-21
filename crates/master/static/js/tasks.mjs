@@ -137,12 +137,54 @@ export function renderEvents(d) {
       <span class="m">${esc(e.message)}</span></div>`).join("");
 }
 
-export function mount() {
+export function mount(root) {
+  root.innerHTML = `
+    <div class="cols">
+      <section class="sec" id="recent">
+        <div class="sec-head">
+          <h2>Последние задачи</h2>
+          <span class="hint" id="recent-hint"></span>
+          <span class="grow"></span>
+          <span class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px"><span class="live-dot" id="live-dot"></span><span id="live-text">онлайн</span></span>
+        </div>
+        <div class="sec-body">
+          <div class="toolbar">
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="search" id="task-search" placeholder="Поиск по задачам: номер, название, репо, воркер… (/)" autocomplete="off">
+            </div>
+            <div class="filters" id="task-filters"></div>
+            <span class="grow"></span>
+            <button class="btn-ghost sm" id="toggle-activity" type="button" title="Показывать живую активность">Живая активность</button>
+          </div>
+          <div class="table-wrap">
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>#</th><th>Задача</th><th>Статус</th><th class="hide-sm">Воркер</th><th class="hide-sm">Проверка</th><th>Затраты</th><th class="hide-sm">PR</th><th>Обновлено</th></tr></thead>
+                <tbody id="tasks-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec" id="events">
+        <div class="sec-head">
+          <h2>События</h2>
+          <span class="grow"></span>
+          <button class="btn-ghost sm" id="events-clear" type="button" hidden>Показать все</button>
+        </div>
+        <div class="sec-body">
+          <div class="card feed" id="events-box"></div>
+        </div>
+      </section>
+    </div>`;
   $("task-search").addEventListener("input", e => {
     state.taskSearch = e.target.value;
     if (state.lastOverview) { renderTasks(state.lastOverview); }
   });
   $("task-search").value = state.taskSearch;
+  $("toggle-activity").style.borderColor = state.showActivity ? "var(--info)" : "";
   $("toggle-activity").addEventListener("click", () => {
     state.showActivity = !state.showActivity;
     $("toggle-activity").style.borderColor = state.showActivity ? "var(--info)" : "";
@@ -152,7 +194,7 @@ export function mount() {
     state.eventsLimit = !state.eventsLimit;
     if (state.lastOverview) renderEvents(state.lastOverview);
   });
-  document.addEventListener("click", e => {
+  root.addEventListener("click", e => {
     if (e.target.closest("[data-stop]")) return;
     const filter = e.target.closest("[data-filter]");
     if (filter) {
@@ -162,7 +204,7 @@ export function mount() {
       if (filter.dataset.filter !== "all") document.getElementById("recent").scrollIntoView({ behavior: "smooth", block: "start" });
     }
   });
-  document.addEventListener("keydown", e => {
+  root.addEventListener("keydown", e => {
     const row = e.target.closest && e.target.closest("[data-filter]");
     if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); row.click(); }
   });

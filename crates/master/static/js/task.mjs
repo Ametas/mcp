@@ -4,16 +4,32 @@ import {
   LABEL, ICON, state, toast, send, scanTimes, copyText,
 } from "./core.mjs";
 import { md } from "./md.mjs";
-import { taskHash } from "./route.mjs";
+import { formatHash, parseHash } from "./route.mjs";
 
 /* ---------- task drawer ---------- */
 const drawer = $("drawer");
 let drawerData = null;
 let drawerSeq = 0;
-function syncHash(hash) {
-  history.replaceState(null, "", hash || location.pathname + location.search);
+const APP_TASK_KEY = "taskOpenedByApp";
+function historyState() {
+  const s = history.state;
+  return s && typeof s === "object" ? s : {};
+}
+function isAppTaskEntry() {
+  return historyState()[APP_TASK_KEY] === true;
+}
+function markAppTaskEntry() {
+  history.replaceState({ ...historyState(), [APP_TASK_KEY]: true }, "", location.href);
 }
 export function openDrawer(id, fromHash) {
+  if (!fromHash) {
+    const view = parseHash(location.hash).view;
+    const hash = formatHash({ view, task: id });
+    if (location.hash !== hash) {
+      location.hash = hash;
+      markAppTaskEntry();
+    }
+  }
   state.selectedTaskId = id;
   document.querySelectorAll("#tasks-body tr").forEach(tr => tr.classList.toggle("selected", Number(tr.dataset.task) === id));
   drawer.classList.add("open");
@@ -25,7 +41,6 @@ export function openDrawer(id, fromHash) {
   $("drawer-badges").innerHTML = "";
   $("drawer-body").innerHTML = `<div class="muted">Загружаем детали…</div>`;
   loadDrawer(id, false);
-  if (!fromHash) syncHash(taskHash(id));
 }
 export function closeDrawer(fromHash) {
   state.selectedTaskId = null;
@@ -33,7 +48,14 @@ export function closeDrawer(fromHash) {
   drawer.setAttribute("aria-hidden", "true");
   $("drawer-backdrop").classList.remove("open");
   document.querySelectorAll("#tasks-body tr.selected").forEach(tr => tr.classList.remove("selected"));
-  if (!fromHash) syncHash("");
+  if (fromHash) return;
+  if (isAppTaskEntry()) {
+    history.back();
+    return;
+  }
+  const view = parseHash(location.hash).view;
+  const hash = formatHash({ view });
+  if (location.hash !== hash) history.replaceState({ ...historyState(), [APP_TASK_KEY]: false }, "", hash);
 }
 export async function loadDrawer(id, keepScroll) {
   const seq = ++drawerSeq;
