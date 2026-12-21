@@ -130,6 +130,19 @@ impl AppState {
             }),
             _ => None,
         };
+        let mut resources = sandbox.as_ref().map(catalog::Sandbox::resources);
+        if task.memory_request_mb.is_some() || task.cpus_request.is_some() {
+            let memory_mb = task
+                .memory_request_mb
+                .map(|m| m as u64)
+                .or_else(|| resources.as_ref().map(|r| r.memory_mb));
+            let cpus = task
+                .cpus_request
+                .or_else(|| resources.as_ref().map(|r| r.cpus));
+            if let (Some(memory_mb), Some(cpus)) = (memory_mb, cpus) {
+                resources = Some(cluster_protocol::Resources { memory_mb, cpus });
+            }
+        }
         Ok(Assignment {
             task_id: task.id,
             attempt: task.attempt,
@@ -144,7 +157,7 @@ impl AppState {
             model: task.model.clone(),
             timeout_sec: task.timeout_sec as u64,
             sandbox: sandbox.as_ref().map(catalog::Sandbox::spec),
-            resources: sandbox.as_ref().map(catalog::Sandbox::resources),
+            resources,
             llm,
         })
     }
@@ -831,6 +844,8 @@ mod tests {
             review_note: None,
             activity: None,
             memory_mb: None,
+            memory_request_mb: None,
+            cpus_request: None,
             memory_peak_mb: None,
         };
         let r = Report {
@@ -900,6 +915,8 @@ mod tests {
             review_note: None,
             activity: None,
             memory_mb: None,
+            memory_request_mb: None,
+            cpus_request: None,
             memory_peak_mb: None,
         };
         let mut r = Report {
