@@ -558,14 +558,11 @@ function renderTasks(d) {
   renderTaskFilters(d);
   const list = filteredTasks(d.tasks);
   const el = $("tasks-body");
-  const table = el.closest("table");
   $("recent-hint").textContent = `${list.length} из ${d.tasks.length}`;
   if (!list.length) {
-    if (table) table.classList.remove("has-live");
     el.innerHTML = `<tr><td colspan="8" class="empty">${d.tasks.length ? "Ничего не найдено" : "Задач пока нет"}</td></tr>`;
     return;
   }
-  let hasLive = false;
   el.innerHTML = list.map(t => {
     const v = t.verify_passed === null || t.verify_passed === undefined ? '<span class="muted">—</span>'
       : t.verify_passed ? '<span class="s-merged">✓</span>' : '<span class="s-failed">✗</span>';
@@ -601,8 +598,8 @@ function renderTasks(d) {
         const ratio = t.memory_mb > 0 ? used / t.memory_mb * 100 : 0;
         const pct = Number.isFinite(ratio) ? Math.max(0, Math.min(100, Math.round(ratio))) : 0;
         const high = ratio > 85 ? " high" : "";
-        const peakTxt = peak != null ? `<span class="act-peak">пик ${esc(gb(peak))}</span>` : "";
-        chips.push(`<span class="act-chip act-mem">${esc(gb(used))} / ${esc(gb(t.memory_mb))}<span class="meter${high}"><i style="width:${pct}%"></i></span>${peakTxt}</span>`);
+        chips.push(`<span class="act-chip act-mem">${esc(gb(used))} / ${esc(gb(t.memory_mb))}<span class="meter${high}"><i style="width:${pct}%"></i></span></span>`);
+        if (peak != null) chips.push(`<span class="act-chip">пик ${esc(gb(peak))}</span>`);
       } else {
         chips.push(`<span class="act-chip act-mem">резерв ${esc(gb(t.memory_mb))}</span>`);
       }
@@ -625,17 +622,15 @@ function renderTasks(d) {
     if (chips.length) {
       actParts.push(`<div class="act-chips" title="${esc(liveUsage(a))}">${chips.join("")}</div>`);
     }
-    if (actParts.length) hasLive = true;
     const act = actParts.length ? `<div class="act">${actParts.join("")}</div>` : "";
     return `<tr class="clickable ${selectedTaskId === t.id ? "selected" : ""}" data-task="${t.id}">
       <td class="num">#${t.id}</td>
-      <td class="task-cell"><div class="cell-title">${esc(t.title)}${it}</div>${meta}${act}${reason}</td>
+      <td><div class="cell-title">${esc(t.title)}${it}</div>${meta}${act}${reason}</td>
       <td class="status-cell"><span class="badge s-${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span></td>
       <td class="hide-sm worker-cell">${t.worker ? esc(t.worker) : '<span class="muted">—</span>'}</td>
       <td class="hide-sm">${v}</td><td>${cost}</td><td class="hide-sm">${pr}</td>
       <td class="num" data-ago="${esc(t.updated_at)}">${ago(t.updated_at)}</td></tr>`;
   }).join("");
-  if (table) table.classList.toggle("has-live", hasLive);
   scanTimes(el);
 }
 
