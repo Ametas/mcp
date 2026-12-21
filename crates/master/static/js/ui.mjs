@@ -62,8 +62,10 @@ export function chipInput(el, { value = [], suggestions = [], placeholder = "", 
     if (btn) btn.focus();
     else input.focus();
   };
+  // The input stays in the document: taking it out would drop the focus while typing.
+  root.append(input, dataList);
   const render = () => {
-    root.replaceChildren();
+    for (const chip of root.querySelectorAll(".chip")) chip.remove();
     items.forEach((name, i) => {
       const chip = doc.createElement("span");
       chip.className = "chip";
@@ -82,10 +84,8 @@ export function chipInput(el, { value = [], suggestions = [], placeholder = "", 
       });
       chip.appendChild(text);
       chip.appendChild(remove);
-      root.appendChild(chip);
+      root.insertBefore(chip, input);
     });
-    root.appendChild(input);
-    root.appendChild(dataList);
     syncSuggestions();
   };
 
