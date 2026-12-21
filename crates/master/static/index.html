@@ -68,6 +68,13 @@
         <div class="sec-head">
           <button class="collapse-btn" type="button" data-collapse="usage-sec" aria-label="Свернуть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg></button>
           <h2 data-collapse="usage-sec">Расход</h2>
+          <span class="grow"></span>
+          <form id="currencyForm" class="currency-form">
+            <label class="hint" for="currency-input">Валюта</label>
+            <input id="currency-input" name="currency" type="text" maxlength="16" required autocomplete="off">
+            <button class="btn-ghost sm" type="submit">Сохранить</button>
+            <span class="err" id="currencyErr"></span>
+          </form>
         </div>
         <div class="sec-body">
           <div class="stat-grid usage" id="usage"></div>

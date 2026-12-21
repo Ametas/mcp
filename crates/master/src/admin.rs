@@ -23,6 +23,7 @@ use crate::github_setup;
 use crate::key_check;
 use crate::review;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
+use crate::ui;
 
 fn usage_json(u: &db::UsageTotals) -> Value {
     json!({
@@ -90,6 +91,7 @@ pub fn router(st: AppState) -> Router<AppState> {
             Router::new()
                 .route("/api/keys", post(create_key))
                 .route("/api/review-settings", put(update_review_settings))
+                .route("/api/currency", post(update_currency))
                 .route("/api/keys/{id}", put(update_key).delete(delete_key))
                 .route("/api/keys/{id}/check", post(check_key))
                 .route("/api/sandboxes", post(create_sandbox))
@@ -113,6 +115,18 @@ async fn update_review_settings(
     Json(cfg): Json<crate::config::ReviewConfig>,
 ) -> Response {
     match review::save_settings(&st.db, &cfg).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CurrencyInput {
+    currency: String,
+}
+
+async fn update_currency(State(st): State<AppState>, Json(input): Json<CurrencyInput>) -> Response {
+    match ui::save_currency(&st.db, &input.currency).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -262,7 +276,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
     Ok(
         json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
                "telegram_login": auth::telegram_enabled(st), "usage": usage,
-               "currency": st.cfg.currency,
+               "currency": ui::currency(&st.db, &st.cfg.currency).await?,
                "review": review::settings(&st.db, &st.cfg.review).await?,
                "keys": catalog::key_views(&st.db).await?,
                "sandboxes": catalog::sandboxes(&st.db).await?,

@@ -237,7 +237,8 @@ impl AppState {
             Some(id) => catalog::key(&self.db, id).await?.map(|k| k.api_format),
             None => None,
         };
-        let body = report_markdown(&task, &report, &self.cfg.currency, api_format.as_deref());
+        let currency = crate::ui::currency(&self.db, &self.cfg.currency).await?;
+        let body = report_markdown(&task, &report, &currency, api_format.as_deref());
         let gh_result = match task.pr_number {
             None => match self
                 .gh
