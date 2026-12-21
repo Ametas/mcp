@@ -153,19 +153,6 @@ html[data-motion="on"] .drawer.open { transition: transform var(--d-3) var(--eas
 .d-meta .v { font-size: var(--t-s); margin-top: 2px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .ci-checks { margin-top: var(--s-1); font-size: var(--t-xs); }
 
-/* ---- activity ---- */
-.act { display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; }
-.act-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1); font-size: var(--t-xs); }
-.act-sep { color: var(--muted); }
-.act-phase { color: var(--accent); }
-.act-text { color: var(--fg-2); overflow-wrap: anywhere; }
-.act-chips { display: flex; flex-wrap: wrap; gap: var(--s-1); }
-.act-chip {
-  display: inline-flex; align-items: center; padding: 0 var(--s-2);
-  border: 1px solid var(--line); border-radius: var(--r-full);
-  background: var(--surface-2); color: var(--fg-2); font-size: var(--t-xs);
-}
-
 /* ---- log scroll (pinned to end only while at the end) ---- */
 .log-scroll {
   overflow: auto; max-height: 320px; background: var(--surface-2);

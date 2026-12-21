@@ -72,7 +72,9 @@
   border-radius: var(--r-full); padding: 1px var(--s-2); font-size: var(--t-xs); line-height: 1.5;
 }
 .act-chip.act-mem { color: var(--fg-2); }
-.act-chip .meter { width: 44px; height: 3px; flex: none; }
+.act-chip .meter { width: 44px; height: 4px; flex: none; border-radius: var(--r-full); background: var(--line-2); overflow: hidden; }
+.act-chip .meter > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.act-chip .meter.high > i { background: var(--warn); }
 
 /* ---- events feed ---- */
 .feed { max-height: 380px; overflow-y: auto; padding: var(--s-1) 0; }

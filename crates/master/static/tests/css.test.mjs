@@ -107,3 +107,24 @@ test("braces are balanced in every stylesheet", () => {
     assert.equal(depth, 0, `${f}: balanced braces`);
   }
 });
+
+test("classes used by the modules have a style, and views do not restyle each other", () => {
+  const all = files.map((f) => [f, stripComments(readFileSync(join(cssDir, f), "utf8"))]);
+  const css = all.map(([, text]) => text).join("\n");
+  // Parts that are invisible without a rule: they have no text of their own.
+  for (const name of ["meter", "ov-meter", "share-track", "dot", "run-line", "tab-underline", "skeleton", "switch"]) {
+    assert.match(css, new RegExp(`\\.${name}\\b[^{]*\\{[^}]*(background|width|height)`), `.${name} is styled`);
+  }
+  assert.match(css, /\.meter > i\s*\{[^}]*background/, "the fill of .meter is styled");
+  const owner = new Map();
+  for (const [file, text] of all) {
+    if (["base.css", "ui.css", "motion.css", "shell.css"].includes(file)) continue;
+    for (const [, selectors] of text.replace(/@media[^{]*\{/g, "}").matchAll(/\}\s*([^{}@]+)\{/g)) {
+      for (const selector of selectors.split(",").map((x) => x.trim()).filter((x) => /^\.[\w-]+$/.test(x))) {
+        const first = owner.get(selector) ?? file;
+        assert.equal(file, first, `${selector} is defined in ${first} and in ${file}`);
+        owner.set(selector, file);
+      }
+    }
+  }
+});

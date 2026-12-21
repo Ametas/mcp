@@ -84,6 +84,8 @@
   font-size: var(--t-l); margin: 0; font-weight: 620; letter-spacing: .01em;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
 }
+/* Focused by script on a view change, for screen readers; it is not a control. */
+.top h1:focus { outline: none; }
 .view-actions { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
 .view-actions:empty { display: none; }
 .top .spacer { flex: 1; }
