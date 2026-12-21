@@ -10,6 +10,7 @@ mod mcp;
 mod prompt;
 mod review;
 mod service;
+mod tg_bot;
 mod worker_api;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -89,6 +90,7 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", st.cfg.listen))?;
     tokio::spawn(reaper(st.clone(), shutdown.clone()));
+    tg_bot::spawn(st.clone(), shutdown.clone());
     tracing::info!("cluster-master listening on {}", st.cfg.listen);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

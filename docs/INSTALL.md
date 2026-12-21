@@ -64,11 +64,13 @@ tailscale ip -4
 sudo mkdir -p /etc/systemd/system/docker.service.d && printf '[Unit]\nAfter=tailscaled.service\nWants=tailscaled.service\n' | sudo tee /etc/systemd/system/docker.service.d/tailscale.conf && sudo systemctl daemon-reload
 ```
 
-## 1. Бот для входа в админку
+## 1. Бот для входа в админку и уведомлений
 
 1. В Telegram открой @BotFather → `/newbot`, придумай имя и сохрани **токен бота**.
 2. Там же: `/setdomain` → выбери бота → `cluster.example.com`. Без этого кнопка входа покажет «Bot domain invalid».
 3. Узнай свой Telegram ID, например у @userinfobot.
+
+Этот же бот работает как чат-бот кластера. В `master.toml` в секции `[telegram]` включи `bot = true` (это значение по умолчанию). Открой бота в Telegram и отправь `/start` — он создаст одно живое сообщение со статусом кластера и будет обновлять его при изменениях. Уведомления о завершённых задачах приходят с кнопкой «Скрыть». Команду `/start` можно отправить в любой момент, чтобы пересоздать якорь. Вебхук для этого бота не устанавливай: бот сам опрашивает Telegram через `getUpdates`, и при установленном вебхуке получает ошибку 409.
 
 ## 2. Управляющий сервер
 

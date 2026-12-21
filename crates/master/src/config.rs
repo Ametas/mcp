@@ -109,6 +109,9 @@ pub struct TelegramConfig {
     pub allowed_ids: Vec<i64>,
     #[serde(default = "default_session_days")]
     pub session_days: i64,
+    /// Run the chat bot (live cluster anchor and task notices) in the same bot.
+    #[serde(default = "default_true")]
+    pub bot: bool,
 }
 
 fn default_session_days() -> i64 {
