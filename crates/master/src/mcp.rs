@@ -735,7 +735,7 @@ impl ClusterMcp {
                 .map(|r| (r.task_id, r))
                 .collect();
         let mut ci: std::collections::HashMap<i64, CiStatus> = std::collections::HashMap::new();
-        let mut jobs = tokio::task::JoinSet::new();
+        let mut to_fetch = Vec::new();
         for (id, repo, sha) in rows
             .iter()
             .filter(|t| t.status() == TaskStatus::Review)
@@ -744,8 +744,15 @@ impl ClusterMcp {
                     .as_ref()
                     .map(|sha| (t.id, t.repo.clone(), sha.clone()))
             })
-            .take(20)
         {
+            if let Some(status) = self.st.gh.cached_ci(&repo, &sha).await {
+                ci.insert(id, status);
+            } else {
+                to_fetch.push((id, repo, sha));
+            }
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for (id, repo, sha) in to_fetch.into_iter().take(20) {
             let gh = self.st.gh.clone();
             jobs.spawn(async move { (id, gh.ci_status(&repo, &sha).await.ok()) });
         }

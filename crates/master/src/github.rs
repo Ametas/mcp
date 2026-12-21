@@ -582,35 +582,67 @@ impl GitHub {
         }
         let token = self.token_for(repo).await?;
         let key = (repo.to_string(), sha.to_string());
-        let runs_resp = self
-            .req(
-                reqwest::Method::GET,
-                &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100"),
-                &token,
-            )
-            .timeout(CI_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .context("GitHub check-runs")?;
-        if let Some(ci) = permission_unknown(runs_resp.status().as_u16()) {
-            return Ok(self.store_ci(key, ci).await);
+        let mut run_pages = Vec::new();
+        let mut fetched = 0usize;
+        let mut page = 1u32;
+        loop {
+            let resp = self
+                .req(
+                    reqwest::Method::GET,
+                    &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}"),
+                    &token,
+                )
+                .timeout(CI_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .context("GitHub check-runs")?;
+            if let Some(ci) = permission_unknown(resp.status().as_u16()) {
+                return Ok(self.store_ci(key, ci).await);
+            }
+            let body: Value = check(resp, "check-runs").await?.json().await?;
+            let page_len = body
+                .get("check_runs")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let total = body.get("total_count").and_then(Value::as_u64);
+            fetched += page_len;
+            run_pages.push(body);
+            if !has_more(fetched, page_len, total, 100) {
+                break;
+            }
+            page += 1;
         }
-        let runs: Value = check(runs_resp, "check-runs").await?.json().await?;
-        let status_resp = self
-            .req(
-                reqwest::Method::GET,
-                &format!("/repos/{repo}/commits/{sha}/status"),
-                &token,
-            )
-            .timeout(CI_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .context("GitHub commit status")?;
-        if let Some(ci) = permission_unknown(status_resp.status().as_u16()) {
-            return Ok(self.store_ci(key, ci).await);
+        let mut status_pages = Vec::new();
+        let mut fetched = 0usize;
+        let mut page = 1u32;
+        loop {
+            let resp = self
+                .req(
+                    reqwest::Method::GET,
+                    &format!("/repos/{repo}/commits/{sha}/status?per_page=100&page={page}"),
+                    &token,
+                )
+                .timeout(CI_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .context("GitHub commit status")?;
+            if let Some(ci) = permission_unknown(resp.status().as_u16()) {
+                return Ok(self.store_ci(key, ci).await);
+            }
+            let body: Value = check(resp, "commit status").await?.json().await?;
+            let page_len = body
+                .get("statuses")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let total = body.get("total_count").and_then(Value::as_u64);
+            fetched += page_len;
+            status_pages.push(body);
+            if !has_more(fetched, page_len, total, 100) {
+                break;
+            }
+            page += 1;
         }
-        let combined: Value = check(status_resp, "commit status").await?.json().await?;
-        let ci = summarize(&runs, &combined);
+        let ci = summarize_pages(&run_pages, &status_pages);
         Ok(self.store_ci(key, ci).await)
     }
 
@@ -664,6 +696,16 @@ impl GitHub {
 
 fn permission_unknown(status: u16) -> Option<CiStatus> {
     matches!(status, 403 | 404).then(|| CiStatus::unknown(CI_PERMISSIONS_HINT))
+}
+
+fn has_more(fetched: usize, page_len: usize, total_count: Option<u64>, per_page: usize) -> bool {
+    if page_len == 0 {
+        return false;
+    }
+    match total_count {
+        Some(total) => (fetched as u64) < total,
+        None => page_len >= per_page,
+    }
 }
 
 fn parse_check_runs(v: &Value) -> Vec<CiCheck> {
@@ -734,14 +776,62 @@ fn parse_statuses(v: &Value) -> Vec<CiCheck> {
         .unwrap_or_default()
 }
 
+fn state_rank(state: &str) -> u8 {
+    match state {
+        "failure" | "error" => 2,
+        "pending" => 1,
+        _ => 0,
+    }
+}
+
+fn merge_check_runs(pages: &[Value]) -> Value {
+    let runs: Vec<&Value> = pages
+        .iter()
+        .filter_map(|p| p.get("check_runs").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    json!({ "check_runs": runs })
+}
+
+fn merge_statuses(pages: &[Value]) -> Value {
+    let statuses: Vec<&Value> = pages
+        .iter()
+        .filter_map(|p| p.get("statuses").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    let mut worst: Option<&str> = None;
+    for page in pages {
+        if let Some(state) = page.get("state").and_then(Value::as_str)
+            && worst.is_none_or(|w| state_rank(state) > state_rank(w))
+        {
+            worst = Some(state);
+        }
+    }
+    let mut out = json!({ "statuses": statuses });
+    if let Some(state) = worst {
+        out["state"] = Value::String(state.to_string());
+    }
+    out
+}
+
+pub(crate) fn summarize_pages(check_pages: &[Value], status_pages: &[Value]) -> CiStatus {
+    summarize(
+        &merge_check_runs(check_pages),
+        &merge_statuses(status_pages),
+    )
+}
+
 pub(crate) fn summarize(check_runs: &Value, combined_status: &Value) -> CiStatus {
     let mut checks = parse_check_runs(check_runs);
     checks.extend(parse_statuses(combined_status));
-    let overall = if checks.is_empty() {
+    let aggregate = combined_status.get("state").and_then(Value::as_str);
+    let aggregate_failure = matches!(aggregate, Some("failure" | "error"));
+    let aggregate_pending = aggregate == Some("pending");
+    let overall = if checks.is_empty() && !aggregate_failure && !aggregate_pending {
         CiOverall::None
-    } else if checks.iter().any(|c| c.state == "failure") {
+    } else if aggregate_failure || checks.iter().any(|c| c.state == "failure") {
         CiOverall::Failure
-    } else if checks.iter().any(|c| c.state == "pending") {
+    } else if aggregate_pending || checks.iter().any(|c| c.state == "pending") {
         CiOverall::Pending
     } else {
         CiOverall::Success
@@ -906,6 +996,75 @@ mod tests {
             &json!({"statuses": []}),
         );
         assert_eq!(skipped.overall, CiOverall::Success);
+    }
+
+    #[test]
+    fn summary_follows_pages_beyond_the_first() {
+        let run_page1 = json!({
+            "total_count": 2,
+            "check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"}
+            ]
+        });
+        let run_page2_failure = json!({
+            "total_count": 2,
+            "check_runs": [
+                {"id": 2, "name": "e2e", "status": "completed", "conclusion": "failure"}
+            ]
+        });
+        let ci = summarize_pages(
+            &[run_page1.clone(), run_page2_failure],
+            &[json!({"statuses": []})],
+        );
+        assert_eq!(ci.overall, CiOverall::Failure);
+        assert_eq!(ci.checks.len(), 2);
+
+        let run_page2_pending = json!({
+            "total_count": 2,
+            "check_runs": [
+                {"id": 2, "name": "e2e", "status": "in_progress", "conclusion": null}
+            ]
+        });
+        let ci = summarize_pages(
+            &[run_page1, run_page2_pending],
+            &[json!({"statuses": [], "state": "success"})],
+        );
+        assert_eq!(ci.overall, CiOverall::Pending);
+
+        let status_page1 = json!({
+            "state": "success",
+            "total_count": 2,
+            "statuses": [{"context": "ci/a", "state": "success"}]
+        });
+        let status_page2 = json!({
+            "state": "failure",
+            "total_count": 2,
+            "statuses": [{"context": "ci/b", "state": "failure"}]
+        });
+        let ci = summarize_pages(&[], &[status_page1, status_page2]);
+        assert_eq!(ci.overall, CiOverall::Failure);
+        assert_eq!(ci.checks.len(), 2);
+
+        let aggregate_only = summarize(
+            &json!({"check_runs": []}),
+            &json!({"state": "failure", "statuses": []}),
+        );
+        assert_eq!(aggregate_only.overall, CiOverall::Failure);
+        let aggregate_pending = summarize(
+            &json!({"check_runs": []}),
+            &json!({"state": "pending", "statuses": []}),
+        );
+        assert_eq!(aggregate_pending.overall, CiOverall::Pending);
+    }
+
+    #[test]
+    fn pagination_continues_only_while_more_pages_exist() {
+        assert!(!has_more(100, 100, Some(100), 100));
+        assert!(has_more(100, 100, Some(101), 100));
+        assert!(!has_more(1, 1, Some(1), 100));
+        assert!(has_more(100, 100, None, 100));
+        assert!(!has_more(50, 50, None, 100));
+        assert!(!has_more(0, 0, Some(5), 100));
     }
 
     #[test]
