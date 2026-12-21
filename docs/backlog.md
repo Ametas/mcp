@@ -414,3 +414,4 @@ acceptance criteria and are deterministic.
 ## Потом
 
 - (перенесено в задачу 6)
+- Когда сервер отлажен: один файл `docs/ORCHESTRATOR.md` — как управлять кластером любой модели-оркестратору (Claude Code, Codex и т. п.): подключение, цикл submit → wait → get_task/get_diff → merge/request_changes, ожидание без MCP Tasks, правила выбора модели, размера задачи и effort (из шапки этого файла), как писать постановку и verify_cmd, как ревьюить и когда отправлять на доработку.
