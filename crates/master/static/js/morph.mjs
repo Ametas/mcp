@@ -34,20 +34,13 @@ export function matchPlan(oldNodes, newNodes) {
 }
 const isLeaving = (node) => node.nodeType === 1 && node.classList.contains("is-leave");
 const animationsOf = (el) => (typeof el.getAnimations === "function" ? el.getAnimations() : []);
+// Line breaks between tags come from template formatting and mean nothing, except inside <pre>.
+// A plain space between inline elements is text.
+const isGap = (node) => node.nodeType === 3 && node.data.includes("\n") && node.data.trim() === "";
+const gapsMatter = (parent) => !!(parent.closest && parent.closest("pre"));
 function childrenOf(parent, skipLeaving) {
   const list = Array.from(parent.childNodes).filter((n) => !(skipLeaving && isLeaving(n)));
-  const elements = list.filter((n) => n.nodeType === 1);
-  if (!elements.length) return list;
-  const ignored = new Set(), doc = parent.ownerDocument;
-  if (doc && doc.createTreeWalker) {
-    const walker = doc.createTreeWalker(parent, 4);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.data.trim() === "") ignored.add(n);
-  } else {
-    for (const el of elements) {
-      for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && n.data.trim() === "") ignored.add(n);
-    }
-  }
-  return list.filter((n) => !ignored.has(n));
+  return !parent.firstElementChild || gapsMatter(parent) ? list : list.filter((n) => !isGap(n));
 }
 const describe = (node) => node.nodeType === 1
   ? { key: node.getAttribute("data-key"), tag: node.localName || node.tagName.toLowerCase() }
@@ -138,13 +131,8 @@ function removeNode(node, ctx) {
   afterAnimations(node, finish);
 }
 function place(parent, target, doc) {
-  const ignored = new Set();
-  const doc0 = parent.ownerDocument;
-  if (target.some((n) => n.nodeType === 1) && doc0 && doc0.createTreeWalker) {
-    const walker = doc0.createTreeWalker(parent, 4);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.data.trim() === "") ignored.add(n);
-  }
-  const active = (n) => !!n && !isLeaving(n) && !ignored.has(n);
+  const wanted = new Set(target), all = gapsMatter(parent);
+  const active = (n) => !isLeaving(n) && (all || wanted.has(n) || !isGap(n));
   const focused = doc.activeElement;
   const pinned = focused && focused !== parent
     ? target.findIndex((n) => n.nodeType === 1 && (n === focused || n.contains(focused)))
