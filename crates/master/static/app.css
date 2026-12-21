@@ -213,7 +213,6 @@ section.sec { scroll-margin-top: 70px; min-width: 0; }
 .worker .mem-sub { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .worker .mem-sbs { font-size: 11.5px; color: var(--fg-2); line-height: 1.45; }
 .worker .mem-sb { white-space: nowrap; }
-.act.act-mem { color: var(--fg-2); }
 .meter { flex: 1; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .meter > i { display: block; height: 100%; background: var(--info); border-radius: 2px; transition: width .3s; }
 .meter.high > i { background: var(--warn); }
@@ -301,12 +300,18 @@ input[type=number] { font-variant-numeric: tabular-nums; }
 .live-dot.off { background: var(--bad); }
 
 /* task row activity */
-.act { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; max-width: 520px; min-width: 0; }
-.act .act-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.act .stall { color: var(--warn); white-space: nowrap; }
+.act { color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0; font-variant-numeric: tabular-nums; }
+.act-line { display: flex; align-items: center; gap: 4px; white-space: nowrap; min-width: 0; }
+.act-line > * { flex: none; }
+.act-line .act-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.act-line .stall { color: var(--warn); white-space: nowrap; }
 .act-phase { color: var(--info); white-space: nowrap; }
-.act .act-step, .act .act-idle { white-space: nowrap; flex: none; }
-.act > * + *::before { content: "·"; color: var(--muted); margin: 0 5px; }
+.act-sep { color: var(--muted); }
+.act-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.act-chip { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--muted); background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; font-size: 11.5px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.act-chip.act-mem { color: var(--fg-2); }
+.act-chip .meter { width: 44px; height: 3px; flex: none; }
+.act-chip .act-peak { color: var(--muted); }
 
 /* ---- events feed ---- */
 .feed { max-height: 380px; overflow-y: auto; padding: 4px 0; }
