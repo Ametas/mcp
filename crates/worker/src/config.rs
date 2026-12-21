@@ -87,9 +87,34 @@ pub enum OutputFormat {
     OpencodeJson,
 }
 
+/// Which web search OpenCode gets (OpenCode 1.x enables it by environment flag).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearch {
+    #[default]
+    Parallel,
+    Exa,
+    Off,
+}
+
+impl WebSearch {
+    /// The OpenCode environment flag that turns this provider on.
+    pub fn env_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Parallel => Some("OPENCODE_ENABLE_PARALLEL=1"),
+            Self::Exa => Some("OPENCODE_ENABLE_EXA=1"),
+            Self::Off => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    /// Web search for the agent: `parallel` (default, no key), `exa` (free tier,
+    /// rate-limited) or `off`. `webfetch` is allowed whenever search is on.
+    #[serde(default)]
+    pub websearch: WebSearch,
     #[serde(default = "default_isolation")]
     pub isolation: Isolation,
     /// Docker image with the agent and the project's toolchain.

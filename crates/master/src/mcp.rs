@@ -47,7 +47,7 @@ it waits while all keys of that model are busy, tasks for other models go ahead.
 Loop: submit_task (one focused change, with acceptance criteria and a verify_cmd) → wait_tasks →
 get_task (agent report, files, verification) → get_diff for the files you need →
 merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.
-At the start of a session call `guide` once: the full rules (model choice, how to write a spec, how to review).
+At the start of a session, and again after your context was compacted or summarized, call `guide`: the full rules (model choice, how to write a spec, how to review).
 Clients without MCP Tasks get `wait_tasks` back after at most {max_wait_sec} seconds and should call it again until the tasks leave queued/running/pre_review.
 Pass `timeout_sec` below the client's own tool-call timeout.";
 

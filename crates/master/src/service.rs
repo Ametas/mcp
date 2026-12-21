@@ -91,6 +91,19 @@ impl AppState {
             coder_summary.as_deref().unwrap_or("—"),
             serde_json::to_string(&files)?
         );
+        // Earlier rounds, so a re-review checks them instead of starting over.
+        let earlier = db::feedback(&self.db, task.id).await?;
+        if !earlier.is_empty() {
+            prompt.push_str("\n\n## Earlier review rounds\n");
+            for f in &earlier {
+                let _ = write!(
+                    prompt,
+                    "\n### After iteration {}\n{}\n",
+                    f.iteration,
+                    f.feedback.trim()
+                );
+            }
+        }
         let run = Assignment {
             task_id: task.id,
             attempt: job.attempt,

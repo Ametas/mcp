@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RefusalTracker;
 use crate::agent_output::{self, ActivityTracker};
-use crate::config::{Config, Isolation, OutputFormat, Secrets};
+use crate::config::{Config, Isolation, OutputFormat, Secrets, WebSearch};
 use crate::images::Images;
 use crate::memory::{MemoryTracker, container_oom_killed, oom_message};
 
@@ -288,7 +288,8 @@ impl Runner<'_> {
         // config for it; otherwise the worker's own agent config applies.
         let model = match &a.llm {
             Some(llm) => {
-                let cfg = agent_output::opencode_config(llm);
+                let cfg =
+                    agent_output::opencode_config(llm, self.cfg.agent.websearch != WebSearch::Off);
                 tokio::fs::write(
                     scratch.join("opencode.json"),
                     serde_json::to_vec_pretty(&cfg)?,
@@ -658,7 +659,10 @@ impl Runner<'_> {
         let llm = self.a.llm.as_ref().context("review model missing")?;
         tokio::fs::write(
             scratch.join("opencode.json"),
-            serde_json::to_vec_pretty(&agent_output::opencode_config(llm))?,
+            serde_json::to_vec_pretty(&agent_output::opencode_config(
+                llm,
+                self.cfg.agent.websearch != WebSearch::Off,
+            ))?,
         )
         .await?;
         let model = format!("{}/{}", agent_output::PROVIDER, llm.model);
@@ -1009,6 +1013,9 @@ fn docker_run_args(
             "-e".into(),
             agent_output::KEY_ENV.into(),
         ]);
+        if let Some(flag) = ag.websearch.env_flag() {
+            a.extend(["-e".into(), flag.into()]);
+        }
     }
     a.push(image.to_string());
     a.extend(argv.iter().cloned());

@@ -9,9 +9,17 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
 
 - Work only inside this repository. Do not run `git push`, do not switch or create branches:
   the system commits and pushes your changes when you finish.
-- Keep the change focused on the task. No unrelated refactors or reformatting.
+- Keep the change focused on the task. No unrelated refactors or reformatting. Do not fix
+  unrelated bugs or tests that were already failing; mention them in the report instead.
+- Do not leave backup copies, file variants (`foo_new.rs`, `foo_fixed.ts`), scratch scripts
+  or documents that only describe your change.
+- Fix the root cause, not the symptom. For a bug, first reproduce it (a failing test is best),
+  then fix it and show the test passing.
 - Do not edit CI configuration, secrets or deployment files unless the task asks for it.
 - If something in the task is ambiguous, choose the simplest reasonable interpretation and say so in the report.
+- Do not rely on memory for external APIs, libraries or protocols you are unsure about. If the
+  `websearch` or `webfetch` tools are available, check the official documentation and name the
+  source in the report; otherwise follow what the task and the repository show.
 - Read and run economically: everything a tool prints stays in your context and is sent
   again with every later step, so a large output is paid for many times over.
   - Find before you read: `grep -rn PATTERN dir`, `git ls-files`, `ls`. Then read only the
@@ -25,5 +33,9 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
   - While working, run the narrowest check (one crate, one test: `cargo test -p NAME TEST`);
     run the full check once at the end.
 - When fixing review findings, fix the cause. If a suggested fix needs special cases, global flags or changes to unrelated behaviour, look for a simpler one and say in the report why you chose it.
-- When you are done, write a short report to `.cluster/report.md` (this file is not committed):
-  what you changed, how you checked it, and anything left undone or risky. At most 30 lines.
+- When you are done, write a short report to `.cluster/report.md` (this file is not committed),
+  at most 30 lines, with these parts:
+  - **Changes**: what you changed, by file.
+  - **Checks**: the commands you ran and their results (pass/fail counts), not just "tests pass".
+  - **Deviations**: where you departed from the task or chose an interpretation, and why.
+  - **Not done / risks**: anything left undone, unverified or risky.

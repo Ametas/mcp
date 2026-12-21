@@ -18,7 +18,7 @@ pub const KEY_ENV: &str = "CLUSTER_LLM_API_KEY";
 
 /// OpenCode config for one run against the endpoint the master assigned.
 /// The key itself is referenced as `{env:CLUSTER_LLM_API_KEY}`.
-pub fn opencode_config(llm: &LlmEndpoint) -> Value {
+pub fn opencode_config(llm: &LlmEndpoint, web: bool) -> Value {
     let mut model = json!({
         "name": llm.model,
         // Resellers bill cached prompt tokens like any other input.
@@ -65,7 +65,12 @@ pub fn opencode_config(llm: &LlmEndpoint) -> Value {
         "$schema": "https://opencode.ai/config.json",
         "autoupdate": false,
         "share": "disabled",
-        "permission": { "edit": "allow", "bash": "allow", "webfetch": "deny" },
+        "permission": {
+            "edit": "allow",
+            "bash": "allow",
+            "webfetch": if web { "allow" } else { "deny" },
+            "websearch": if web { "allow" } else { "deny" }
+        },
         "provider": {
             PROVIDER: {
                 "npm": npm,
@@ -449,7 +454,7 @@ mod tests {
             price_input: 0.0,
             price_output: 0.0,
         };
-        let p = opencode_config(&llm)["provider"]["cluster"].clone();
+        let p = opencode_config(&llm, false)["provider"]["cluster"].clone();
         assert_eq!(p["npm"], "@ai-sdk/anthropic");
         assert_eq!(p["options"]["baseURL"], "https://crassusmarket.xyz/v1");
         assert_eq!(
@@ -458,14 +463,14 @@ mod tests {
         );
         llm.base_url = "https://x.example/v1".into();
         assert_eq!(
-            opencode_config(&llm)["provider"]["cluster"]["options"]["baseURL"],
+            opencode_config(&llm, false)["provider"]["cluster"]["options"]["baseURL"],
             "https://x.example/v1"
         );
         llm.api_format = ApiFormat::OpenaiResponses;
-        let p = opencode_config(&llm)["provider"]["cluster"].clone();
+        let p = opencode_config(&llm, false)["provider"]["cluster"].clone();
         assert_eq!(p["npm"], "@ai-sdk/openai");
         assert_eq!(p["options"]["baseURL"], "https://x.example/v1");
-        assert!(!opencode_config(&llm).to_string().contains("secret"));
+        assert!(!opencode_config(&llm, false).to_string().contains("secret"));
     }
 
     #[test]
@@ -482,7 +487,7 @@ mod tests {
             price_input: 3.03,
             price_output: 3.03,
         };
-        let c = opencode_config(&llm);
+        let c = opencode_config(&llm, false);
         let text = c.to_string();
         assert!(!text.contains("sk-ahub-secret"));
         let p = &c["provider"]["cluster"];
@@ -508,7 +513,8 @@ mod tests {
             price_output: 0.0,
         };
         let opts = |f, e| {
-            opencode_config(&llm(f, e))["provider"]["cluster"]["models"]["m"]["options"].clone()
+            opencode_config(&llm(f, e), false)["provider"]["cluster"]["models"]["m"]["options"]
+                .clone()
         };
         // Without an effort nothing is sent to the provider.
         for f in [
@@ -758,5 +764,32 @@ mod tests {
         assert_eq!(bash.chars, 0);
         assert_eq!(bash.label, "");
         assert!(TokenStatsAccumulator::default().finish().is_none());
+    }
+}
+
+#[cfg(test)]
+mod web_tests {
+    use super::*;
+
+    #[test]
+    fn web_tools_follow_the_switch() {
+        let llm = LlmEndpoint {
+            key_name: "k".into(),
+            api_format: ApiFormat::OpenaiChat,
+            base_url: "http://x".into(),
+            api_key: "secret".into(),
+            model: "m".into(),
+            effort: None,
+            context_limit: None,
+            output_limit: None,
+            price_input: 0.0,
+            price_output: 0.0,
+        };
+        let on = opencode_config(&llm, true);
+        assert_eq!(on["permission"]["websearch"], "allow");
+        assert_eq!(on["permission"]["webfetch"], "allow");
+        let off = opencode_config(&llm, false);
+        assert_eq!(off["permission"]["websearch"], "deny");
+        assert_eq!(off["permission"]["webfetch"], "deny");
     }
 }
