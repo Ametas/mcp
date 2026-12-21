@@ -233,12 +233,16 @@ impl AppState {
                 )),
             ),
         };
+        let question = (status == TaskStatus::NeedsInput)
+            .then_some(report.question.as_deref())
+            .flatten();
         let stored = db::store_report(
             &self.db,
             &report,
             diff.as_deref(),
             status,
             reason.as_deref(),
+            question,
         )
         .await?;
         if !stored {
@@ -248,11 +252,6 @@ impl AppState {
                 "stale report ignored"
             );
             return Ok(());
-        }
-        if status == TaskStatus::NeedsInput
-            && let Some(question) = report.question.as_deref()
-        {
-            db::insert_question(&self.db, task.id, report.iteration, question).await?;
         }
 
         let verify = match &report.verify {

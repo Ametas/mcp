@@ -778,30 +778,18 @@ pub async fn questions(db: &Db, task_id: i64) -> sqlx::Result<Vec<QuestionRow>> 
     .await
 }
 
-pub async fn insert_question(
-    db: &Db,
-    task_id: i64,
-    iteration: i32,
-    question: &str,
-) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO task_questions (task_id, iteration, question) VALUES ($1,$2,$3)")
-        .bind(task_id)
-        .bind(iteration)
-        .bind(question)
-        .execute(db)
-        .await?;
-    Ok(())
-}
-
 /// Stores a finished run. Only accepted if the worker still owns this attempt.
 /// Returns false when the report is stale (task re-queued or cancelled meanwhile).
+/// A question is inserted in the same transaction as the accepted report.
 pub async fn store_report(
     db: &Db,
     report: &cluster_protocol::Report,
     diff: Option<&str>,
     new_status: TaskStatus,
     failure_reason: Option<&str>,
+    question: Option<&str>,
 ) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
     let terminal = !new_status.is_active();
     let res = sqlx::query(
         "UPDATE tasks SET status = $1, failure_reason = $2, report = $3, \
@@ -823,9 +811,21 @@ pub async fn store_report(
     .bind(report.memory_peak_mb.map(|v| v as i64))
     .bind(&report.worker)
     .bind(report.iteration)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(res.rows_affected() == 1)
+    if res.rows_affected() != 1 {
+        return Ok(false);
+    }
+    if let Some(question) = question {
+        sqlx::query("INSERT INTO task_questions (task_id, iteration, question) VALUES ($1,$2,$3)")
+            .bind(report.task_id)
+            .bind(report.iteration)
+            .bind(question)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn set_pr(db: &Db, id: i64, number: i32, url: &str) -> sqlx::Result<()> {
@@ -1243,7 +1243,7 @@ mod tests {
     #[sqlx::test]
     #[ignore = "requires a PostgreSQL test server"]
     async fn answer_question_requeues_and_stores_answer(db: crate::db::Db) -> sqlx::Result<()> {
-        use super::{answer_question, insert_question};
+        use super::answer_question;
 
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status,iteration,attempt) \
@@ -1251,7 +1251,11 @@ mod tests {
         )
         .fetch_one(&db)
         .await?;
-        insert_question(&db, id, 1, "Which option?").await?;
+        sqlx::query("INSERT INTO task_questions (task_id, iteration, question) VALUES ($1,1,$2)")
+            .bind(id)
+            .bind("Which option?")
+            .execute(&db)
+            .await?;
 
         assert_eq!(
             answer_question(&db, id, "Option A", "orchestrator").await?,

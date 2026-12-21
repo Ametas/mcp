@@ -537,8 +537,15 @@ mod tests {
                 "diff_truncated":false,"duration_sec":1,
             })).unwrap();
             assert!(
-                db::store_report(&db, &r, None, cluster_protocol::TaskStatus::PreReview, None)
-                    .await?
+                db::store_report(
+                    &db,
+                    &r,
+                    None,
+                    cluster_protocol::TaskStatus::PreReview,
+                    None,
+                    None,
+                )
+                .await?
             );
             after_pr(&db, &task, &r, &cfg, 45).await?;
             assert!(claim(&db, &coder, 90, 45).await?.is_none());
