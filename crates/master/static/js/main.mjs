@@ -10,6 +10,7 @@ import { mount as mountSandboxes, render as renderSandboxes } from "./sandboxes.
 import { mount as mountKeys, render as renderKeys } from "./keys.mjs";
 import { mount as mountSettings, renderGithub, renderChecks } from "./settings.mjs";
 import { parseTaskHash } from "./route.mjs";
+import { initMotion } from "./motion.mjs";
 
 /* ---------- collapse ---------- */
 let collapsed = new Set();
@@ -182,6 +183,7 @@ mountSandboxes();
 mountKeys();
 mountSettings();
 $("toggle-activity").style.borderColor = state.showActivity ? "var(--info)" : "";
+initMotion();
 tick();
 setInterval(tick, 5000);
 initHash();

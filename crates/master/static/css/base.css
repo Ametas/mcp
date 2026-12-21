@@ -150,8 +150,3 @@ section.sec { scroll-margin-top: 70px; min-width: 0; }
   .top .upd { display: none; }
   .top .upd.err { display: block; }
 }
-
-/* reduced motion */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
-}
