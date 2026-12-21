@@ -259,7 +259,7 @@ html[data-motion="on"] dialog[open] { transform: none; }
   html[data-motion="on"] dialog[open] { transform: scale(.96); }
 }
 dialog::backdrop {
-  background: rgba(0, 0, 0, .65); backdrop-filter: blur(3px);
+  background: var(--scrim); backdrop-filter: blur(3px);
   opacity: 0;
   transition: opacity var(--d-2) var(--ease), overlay var(--d-2) allow-discrete, display var(--d-2) allow-discrete;
   transition-behavior: allow-discrete;
