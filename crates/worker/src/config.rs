@@ -99,6 +99,7 @@ pub struct AgentConfig {
     /// (path to it, relative to the repo), `{model}`, `{task_id}`.
     #[serde(default = "default_command")]
     pub command: Vec<String>,
+    #[serde(default = "default_agent_model")]
     pub default_model: String,
     /// How to read the agent's stdout; must match `command`.
     #[serde(default = "default_output")]
@@ -207,6 +208,10 @@ fn default_cpu_shares() -> u32 {
 fn default_oom_score_adj() -> i32 {
     500
 }
+fn default_agent_model() -> String {
+    "deepseek/deepseek-flash".into()
+}
+
 fn default_memory_mb() -> u64 {
     2048
 }
