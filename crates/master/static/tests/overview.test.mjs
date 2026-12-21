@@ -124,3 +124,45 @@ test("attentionItems keeps the order of section 9.1 across rules", () => {
     "#/tasks?task=1", "#/tasks?task=2", "#/tasks?task=4", "#/tasks?task=3",
   ]);
 });
+
+test("eventKeys are stable when a new event is prepended", async () => {
+  const { eventKeys } = await import("../js/overview.mjs");
+  const a = { task_id: 1, at: "2026-12-21T11:00:00Z", kind: "merged", message: "ok" };
+  const b = { task_id: 2, at: "2026-12-21T10:00:00Z", kind: "running", message: "go" };
+  const before = eventKeys([b, a]);
+  const after = eventKeys([a, b]);
+  assert.equal(before[1], after[0]);
+  assert.equal(before[0], after[1]);
+  assert.notEqual(before[0], before[1]);
+  // identical events still get distinct keys
+  assert.deepEqual(eventKeys([a, a]), [`ev-1-2026-12-21T11:00:00Z-merged-ok`, `ev-1-2026-12-21T11:00:00Z-merged-ok~2`]);
+});
+
+test("overviewKey ignores the poll clock when nothing visible changed", async () => {
+  const { overviewKey } = await import("../js/overview.mjs");
+  const base = {
+    now: "2026-12-21T12:00:00Z",
+    tasks: [task({ id: 1, status: "needs_input", title: "Вопрос" })],
+    workers: [{ name: "w", online: true, last_seen_sec: 5 }],
+    sandboxes: [], models: {}, counts: { merged: 1, failed: 0 }, events: [],
+    usage: { today: { cost_usd: 1, tokens: 10 }, week: { cost_usd: 2 } }, currency: "$",
+    github: { connected: true },
+  };
+  const poll = structuredClone(base);
+  poll.now = "2026-12-21T12:00:05Z";
+  assert.equal(overviewKey(base), overviewKey(poll));
+  const changed = structuredClone(poll);
+  changed.counts.merged = 2;
+  assert.notEqual(overviewKey(base), overviewKey(changed));
+});
+
+test("overviewKey changes when a failed task ages past 24 hours", async () => {
+  const { overviewKey } = await import("../js/overview.mjs");
+  const d = {
+    now: "2026-12-21T11:00:00Z",
+    tasks: [task({ id: 9, status: "failed", updated_at: "2026-12-20T11:00:30Z", failure_reason: "x" })],
+  };
+  const later = structuredClone(d);
+  later.now = "2026-12-21T11:01:00Z";
+  assert.notEqual(overviewKey(d), overviewKey(later));
+});

@@ -1,5 +1,5 @@
 import {
-  $, esc, LABEL, state, money, tok, gb, secs, ago, dateTime, idleSec, time, ICON, scanTimes,
+  $, esc, LABEL, state, money, tok, gb, secs, ago, dateTime, idleSec, time, ICON,
 } from "./core.mjs";
 import { formatHash } from "./route.mjs";
 import { morph } from "./morph.mjs";
@@ -191,7 +191,7 @@ function attentionHtml(d) {
   const more = items.length > 5
     ? `<button class="btn-ghost sm ov-more" type="button" data-ov-more>${expanded ? "Свернуть" : `Ещё ${items.length - 5}`}</button>`
     : "";
-  return `<section class="ov-sec" data-sec="attention">
+  return `<section class="ov-sec" data-sec="attention" data-key="sec-attention">
     <div class="sec-head"><h2>Требует внимания</h2></div>
     <div class="ov-attention">${shown.map(attentionRow).join("")}${more}</div>
   </section>`;
@@ -254,16 +254,16 @@ function runningHtml(d) {
   const tasks = (Array.isArray(d.tasks) ? d.tasks : []).filter(t => t.status === "running" || t.status === "pre_review");
   if (!tasks.length) {
     const { ready } = onlineStats(d);
-    return `<section class="ov-sec" data-sec="running">
+    return `<section class="ov-sec" data-sec="running" data-key="sec-running">
       <div class="sec-head"><h2>Сейчас в работе</h2></div>
-      <div class="card empty-state">
+      <div class="card empty-state" data-key="run-empty">
         ${ICON.check}
         <p>Агенты свободны</p>
         <p class="muted">готово слотов: ${esc(ready)}</p>
       </div>
     </section>`;
   }
-  return `<section class="ov-sec" data-sec="running">
+  return `<section class="ov-sec" data-sec="running" data-key="sec-running">
     <div class="sec-head"><h2>Сейчас в работе</h2></div>
     <div class="ov-running">${tasks.map(t => runningCard(t, d)).join("")}</div>
   </section>`;
@@ -294,7 +294,7 @@ function tileValues(d) {
 function tilesHtml(d) {
   const v = tileValues(d);
   const cur = v.cur;
-  return `<section class="ov-sec" data-sec="numbers">
+  return `<section class="ov-sec" data-sec="numbers" data-key="sec-numbers">
     <div class="sec-head"><h2>Показатели</h2></div>
     <div class="ov-tiles">
       <a class="card clickable ov-tile" data-key="tile-today" href="${esc(formatHash({ view: "usage" }))}">
@@ -308,23 +308,34 @@ function tilesHtml(d) {
       </a>
       <a class="card clickable ov-tile" data-key="tile-agents" href="${esc(formatHash({ view: "workers" }))}">
         <span class="ov-label">Агенты</span>
-        <span class="ov-value"><span data-count-key="agents-busy" data-morph-skip>${esc(v.busy)}</span>/<span data-count-key="agents-total" data-morph-skip>${esc(v.total)}</span></span>
+        <span class="ov-value" data-count-key="agents" data-morph-skip>${esc(v.busy)}/${esc(v.total)}</span>
         <span class="ov-sub">слотов на онлайн-воркерах</span>
       </a>
       <a class="card clickable ov-tile" data-key="tile-merged" href="${esc(formatHash({ view: "tasks" }))}" data-ov-filter="merged">
         <span class="ov-label">Смержено</span>
         <span class="ov-value" data-count-key="merged" data-morph-skip>${esc(v.merged)}</span>
-        <span class="ov-sub">ошибок: ${esc(v.failed)}</span>
+        <span class="ov-sub">ошибок: <span data-count-key="failed" data-morph-skip>${esc(v.failed)}</span></span>
       </a>
     </div>
   </section>`;
 }
 
+export function eventKeys(events = []) {
+  const seen = new Map();
+  return events.map(e => {
+    const base = `ev-${e.task_id ?? ""}-${e.at ?? ""}-${e.kind ?? ""}-${e.message ?? ""}`;
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    return n === 1 ? base : `${base}~${n}`;
+  });
+}
+
 function eventsHtml(d) {
   const events = (Array.isArray(d.events) ? d.events : []).slice(0, 12);
+  const keys = eventKeys(events);
   const body = events.length
     ? events.map((e, i) => {
-      const key = `ev-${e.task_id}-${e.at}-${e.kind}-${i}`;
+      const key = keys[i];
       return `<a class="ov-ev" data-key="${esc(key)}" href="${esc(taskHref(e.task_id))}">
         <span class="ov-ev-time" title="${esc(e.at ? dateTime(e.at) : "")}">${esc(e.at ? time(e.at) : "")}</span>
         <span class="ov-ev-icon kind-${esc(e.kind || "")}" aria-hidden="true">${eventIcon(e.kind)}</span>
@@ -332,8 +343,8 @@ function eventsHtml(d) {
         <span class="ov-ev-msg">${esc(e.message || "")}</span>
       </a>`;
     }).join("")
-    : `<div class="empty-state">${ICON.clock}<p>Событий пока нет</p></div>`;
-  return `<section class="ov-sec" data-sec="events">
+    : `<div class="empty-state" data-key="ev-empty">${ICON.clock}<p>Событий пока нет</p></div>`;
+  return `<section class="ov-sec" data-sec="events" data-key="sec-events">
     <div class="sec-head"><h2>Последние события</h2></div>
     <div class="card ov-events">${body}</div>
   </section>`;
@@ -343,10 +354,18 @@ function overviewHtml(d) {
   return attentionHtml(d) + runningHtml(d) + tilesHtml(d) + eventsHtml(d);
 }
 
-function overviewKey(d) {
+export function overviewKey(d) {
+  const tasks = (Array.isArray(d.tasks) ? d.tasks : []).map(t => ({
+    ...t,
+    activity: t.activity ? { ...t.activity, idle_sec: idleSec(t.activity, d.now) } : null,
+  }));
+  const attention = attentionItems(d).map(i => [i.key, i.kind, i.text, i.detail, i.at, i.href]);
+  const workers = (Array.isArray(d.workers) ? d.workers : []).map(w => ({
+    ...w, last_seen_sec: typeof w.last_seen_sec === "number" ? secs(w.last_seen_sec) : w.last_seen_sec,
+  }));
   return JSON.stringify([
-    d.tasks, d.counts, d.workers, d.sandboxes, d.models, d.usage,
-    d.events, d.github, d.currency, d.now,
+    tasks, d.counts, workers, d.sandboxes, d.models, d.usage,
+    d.events, d.github, d.currency, attention, expanded,
   ]);
 }
 
@@ -356,21 +375,21 @@ let lastKey = null;
 const countState = new Map();
 
 const SKELETON_HTML = `
-  <section class="ov-sec" data-sec="attention">
+  <section class="ov-sec" data-sec="attention" data-key="sec-attention">
     <div class="sec-head"><h2>Требует внимания</h2></div>
     <div class="ov-attention">
       <div class="card att-row"><span class="skeleton avatar"></span><span class="skeleton text"></span><span class="skeleton badge"></span></div>
       <div class="card att-row"><span class="skeleton avatar"></span><span class="skeleton text"></span><span class="skeleton badge"></span></div>
     </div>
   </section>
-  <section class="ov-sec" data-sec="running">
+  <section class="ov-sec" data-sec="running" data-key="sec-running">
     <div class="sec-head"><h2>Сейчас в работе</h2></div>
     <div class="ov-running">
       <div class="card run-card"><span class="skeleton title"></span><span class="skeleton text"></span><span class="skeleton text"></span></div>
       <div class="card run-card"><span class="skeleton title"></span><span class="skeleton text"></span><span class="skeleton text"></span></div>
     </div>
   </section>
-  <section class="ov-sec" data-sec="numbers">
+  <section class="ov-sec" data-sec="numbers" data-key="sec-numbers">
     <div class="sec-head"><h2>Показатели</h2></div>
     <div class="ov-tiles">
       <div class="card ov-tile"><span class="skeleton text"></span><span class="skeleton title"></span></div>
@@ -379,7 +398,7 @@ const SKELETON_HTML = `
       <div class="card ov-tile"><span class="skeleton text"></span><span class="skeleton title"></span></div>
     </div>
   </section>
-  <section class="ov-sec" data-sec="events">
+  <section class="ov-sec" data-sec="events" data-key="sec-events">
     <div class="sec-head"><h2>Последние события</h2></div>
     <div class="card ov-events">
       <div class="ov-ev"><span class="skeleton text"></span></div>
@@ -393,20 +412,22 @@ function syncCounts(d) {
   const v = tileValues(d);
   const cur = v.cur;
   const specs = [
-    ["today-cost", v.todayCost, x => money(x, cur)],
-    ["today-tokens", v.todayTokens, x => tok(Math.round(x))],
-    ["week-cost", v.weekCost, x => money(x, cur)],
-    ["agents-busy", v.busy, x => String(Math.round(x))],
-    ["agents-total", v.total, x => String(Math.round(x))],
-    ["merged", v.merged, x => String(Math.round(x))],
+    ["today-cost", v.todayCost, x => money(x, cur), cur],
+    ["today-tokens", v.todayTokens, x => tok(Math.round(x)), null],
+    ["week-cost", v.weekCost, x => money(x, cur), cur],
+    ["agents", `${v.busy}/${v.total}`, null, null],
+    ["merged", v.merged, x => String(Math.round(x)), null],
+    ["failed", v.failed, x => String(Math.round(x)), null],
   ];
-  for (const [key, value, fmt] of specs) {
+  for (const [key, value, fmt, id] of specs) {
     const el = viewRoot.querySelector(`[data-count-key="${key}"]`);
     if (!el) continue;
     const prev = countState.get(key);
-    if (!prev || prev.el !== el || prev.value !== value) {
-      countTo(el, value, fmt);
-      countState.set(key, { el, value });
+    const same = prev && prev.el === el && prev.value === value && prev.id === id;
+    if (!same) {
+      if (fmt) countTo(el, value, fmt);
+      else el.textContent = String(value);
+      countState.set(key, { el, value, id });
     }
   }
 }
@@ -415,7 +436,16 @@ function paint(d) {
   if (!viewRoot) return;
   morph(viewRoot, overviewHtml(d));
   syncCounts(d);
-  scanTimes(viewRoot);
+}
+
+function toggleMore() {
+  expanded = !expanded;
+  if (!lastD) return;
+  const html = attentionHtml(lastD);
+  if (viewRoot && typeof viewRoot.querySelector === "function") {
+    const sec = viewRoot.querySelector('[data-key="sec-attention"]');
+    if (sec) morph(sec, html);
+  }
 }
 
 export function mount(root) {
@@ -424,8 +454,7 @@ export function mount(root) {
   root.addEventListener("click", e => {
     const more = e.target.closest && e.target.closest("[data-ov-more]");
     if (more) {
-      expanded = !expanded;
-      if (lastD) paint(lastD);
+      toggleMore();
       return;
     }
     const filter = e.target.closest && e.target.closest("[data-ov-filter]");
