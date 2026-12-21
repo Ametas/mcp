@@ -86,7 +86,8 @@ export function confirmDialog({ title, text, action, danger = false } = {}) {
       if (dialog.open) dialog.close();
       resolve(result);
     };
-    const onClose = () => finish(false);
+    // The close event comes late: one from the previous question must not answer this one.
+    const onClose = () => { if (!dialog.open) finish(false); };
     const onCancel = e => { e.preventDefault(); finish(false); };
     const onDown = e => { down = e.target === dialog; };
     const onClick = e => {

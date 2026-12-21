@@ -108,7 +108,7 @@ export function toast(msg, kind = "") {
       fade = setTimeout(remove, 400);
     }, kind === "bad" ? 6000 : 3000);
   };
-  el.addEventListener("mouseenter", () => { clearTimeout(timer); clearTimeout(fade); });
+  el.addEventListener("mouseenter", () => { clearTimeout(timer); clearTimeout(fade); el.style.opacity = ""; });
   el.addEventListener("mouseleave", schedule);
   if (kind === "bad") {
     const close = document.createElement("button");
