@@ -17,49 +17,67 @@ export function parseChips(text) {
 }
 
 export function chipInput(el, { value = [], suggestions = [], placeholder = "", label = "" } = {}) {
-  const root = document.createElement("div");
+  const doc = el.ownerDocument || document;
+  const root = doc.createElement("div");
   root.className = "chip-input";
   const listId = `chip-list-${Math.random().toString(36).slice(2, 9)}`;
-  const dataList = document.createElement("datalist");
+  const dataList = doc.createElement("datalist");
   dataList.id = listId;
-  const input = document.createElement("input");
+  const input = doc.createElement("input");
   input.type = "text";
   input.placeholder = placeholder;
   input.setAttribute("aria-label", label);
   input.setAttribute("list", listId);
   const listeners = new Set();
   let items = parseChips((value || []).join(","));
-  let focusAfterRender = null;
 
+  const effective = () => {
+    const typed = parseChips(input.value);
+    if (!typed.length) return items.slice();
+    const seen = new Set(items);
+    const out = items.slice();
+    for (const t of typed) {
+      if (seen.has(t)) continue;
+      seen.add(t);
+      out.push(t);
+    }
+    return out;
+  };
   const notify = () => {
-    for (const fn of listeners) fn(items.slice());
+    for (const fn of listeners) fn(effective());
   };
   const syncSuggestions = () => {
-    const chosen = new Set(items);
+    const chosen = new Set(effective());
     dataList.replaceChildren();
     for (const s of suggestions || []) {
       if (chosen.has(s)) continue;
-      const opt = document.createElement("option");
+      const opt = doc.createElement("option");
       opt.value = s;
       dataList.appendChild(opt);
     }
   };
-  const render = (focusTarget) => {
-    const btn = focusTarget === "input" ? input : focusTarget;
+  const focusChipButton = (index) => {
+    const buttons = root.querySelectorAll(".chip button");
+    const btn = buttons[index];
+    if (btn) btn.focus();
+    else input.focus();
+  };
+  const render = () => {
     root.replaceChildren();
     items.forEach((name, i) => {
-      const chip = document.createElement("span");
+      const chip = doc.createElement("span");
       chip.className = "chip";
-      const text = document.createElement("span");
+      const text = doc.createElement("span");
       text.textContent = name;
-      const remove = document.createElement("button");
+      const remove = doc.createElement("button");
       remove.type = "button";
       remove.setAttribute("aria-label", `Убрать ${name}`);
       remove.textContent = "×";
       remove.addEventListener("click", () => {
         items.splice(i, 1);
-        const next = items[i] ? root.querySelectorAll(".chip button")[i] : "input";
-        render(next);
+        render();
+        syncSuggestions();
+        focusChipButton(i);
         notify();
       });
       chip.appendChild(text);
@@ -69,13 +87,11 @@ export function chipInput(el, { value = [], suggestions = [], placeholder = "", 
     root.appendChild(input);
     root.appendChild(dataList);
     syncSuggestions();
-    if (btn === input) input.focus();
-    else if (btn) btn.focus();
   };
 
   const add = (text) => {
     const next = parseChips(text);
-    if (!next.length) return;
+    if (!next.length) return false;
     const seen = new Set(items);
     let changed = false;
     for (const n of next) {
@@ -84,50 +100,56 @@ export function chipInput(el, { value = [], suggestions = [], placeholder = "", 
       items.push(n);
       changed = true;
     }
-    if (changed) {
-      render();
-      notify();
-    }
+    return changed;
+  };
+  const commit = (text) => {
+    const changed = add(text);
+    if (changed) render();
+    else syncSuggestions();
+    if (changed) notify();
   };
 
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      if (input.value.trim()) {
-        add(input.value);
+      const pending = input.value;
+      if (pending.trim()) {
         input.value = "";
-        syncSuggestions();
+        commit(pending);
+        input.focus();
       }
     } else if (e.key === "Backspace" && input.value === "" && items.length) {
       items.pop();
-      render(input);
+      render();
+      input.focus();
       notify();
     }
   });
   input.addEventListener("input", () => {
-    if (/[,;\r\n]/.test(input.value)) {
-      const trailing = /[,;\r\n]$/.test(input.value);
-      const parts = input.value.split(/[,;\r\n]+/);
-      const tail = trailing ? "" : parts.pop();
-      add(parts.filter(Boolean).join(","));
-      input.value = tail || "";
-    }
-    syncSuggestions();
+    const pending = input.value;
+    const parts = pending.split(/[,;\r\n]+/);
+    const trailing = /[,;\r\n]$/.test(pending);
+    const tail = trailing ? "" : parts.pop();
+    const committed = add(parts.join(","));
+    input.value = tail || "";
+    if (committed) render();
+    else syncSuggestions();
+    notify();
   });
   input.addEventListener("blur", () => {
-    if (input.value.trim()) {
-      add(input.value);
+    const pending = input.value;
+    if (pending.trim()) {
       input.value = "";
-      syncSuggestions();
+      commit(pending);
     }
   });
   input.addEventListener("paste", (e) => {
     const text = e.clipboardData && e.clipboardData.getData("text");
     if (text && /[,;\r\n]/.test(text)) {
       e.preventDefault();
-      add((input.value ? input.value + "," : "") + text);
+      const pending = input.value;
       input.value = "";
-      syncSuggestions();
+      commit((pending ? pending + "," : "") + text);
     }
   });
 
@@ -136,16 +158,7 @@ export function chipInput(el, { value = [], suggestions = [], placeholder = "", 
 
   return {
     get value() {
-      const typed = parseChips(input.value);
-      const seen = new Set(items);
-      const out = items.slice();
-      for (const t of typed) {
-        if (!seen.has(t)) {
-          seen.add(t);
-          out.push(t);
-        }
-      }
-      return out;
+      return effective();
     },
     set value(list) {
       items = parseChips((list || []).join(","));
