@@ -113,6 +113,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../static/js/task.mjs"),
     ),
     (
+        "js/taskview.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/js/taskview.mjs"),
+    ),
+    (
         "js/tasks.mjs",
         "text/javascript; charset=utf-8",
         include_str!("../static/js/tasks.mjs"),
