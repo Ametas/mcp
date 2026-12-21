@@ -30,6 +30,7 @@ use serde::Deserialize;
 
 use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
+use crate::github::{CiOverall, CiStatus};
 use crate::service::{
     AppState, activity_idle_sec, activity_suffix, activity_tokens, activity_usage_suffix, fmt_cost,
     fmt_tokens, memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
@@ -223,6 +224,8 @@ pub struct MergeTask {
     pub sha: Option<String>,
     /// squash (default), merge or rebase.
     pub method: Option<String>,
+    /// Merge even if CI is failing or still running. Only for failures unrelated to the change.
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -442,6 +445,7 @@ impl ClusterMcp {
             s.push_str(&task_line(
                 t,
                 reviews.get(&t.id),
+                None,
                 now,
                 self.st.cfg.stall_warn_min,
             ));
@@ -718,9 +722,37 @@ impl ClusterMcp {
                 .into_iter()
                 .map(|r| (r.task_id, r))
                 .collect();
+        let mut ci: std::collections::HashMap<i64, CiStatus> = std::collections::HashMap::new();
+        let mut jobs = tokio::task::JoinSet::new();
+        for (id, repo, sha) in rows
+            .iter()
+            .filter(|t| t.status() == TaskStatus::Review)
+            .filter_map(|t| {
+                t.head_sha
+                    .as_ref()
+                    .map(|sha| (t.id, t.repo.clone(), sha.clone()))
+            })
+            .take(20)
+        {
+            let gh = self.st.gh.clone();
+            jobs.spawn(async move { (id, gh.ci_status(&repo, &sha).await.ok()) });
+        }
+        while let Some(res) = jobs.join_next().await {
+            if let Ok((id, Some(status))) = res {
+                ci.insert(id, status);
+            }
+        }
         Ok(rows
             .iter()
-            .map(|t| task_line(t, reviews.get(&t.id), now, self.st.cfg.stall_warn_min))
+            .map(|t| {
+                task_line(
+                    t,
+                    reviews.get(&t.id),
+                    ci.get(&t.id),
+                    now,
+                    self.st.cfg.stall_warn_min,
+                )
+            })
             .collect())
     }
 
@@ -821,6 +853,48 @@ impl ClusterMcp {
         }
         if let Some(sha) = &t.merge_sha {
             let _ = writeln!(s, "Merge commit: {sha}");
+        }
+        if matches!(
+            t.status(),
+            TaskStatus::Review | TaskStatus::PreReview | TaskStatus::Merged
+        ) && let Some(sha) = &t.head_sha
+        {
+            match self.st.gh.ci_status(&t.repo, sha).await {
+                Ok(ci) => {
+                    let (logs, log_hint) = if ci.overall == CiOverall::Failure {
+                        self.st.gh.failed_job_logs(&t.repo, &ci).await
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    if let Some(hint) = log_hint {
+                        let _ = writeln!(s, "CI: неизвестно ({hint})");
+                    } else {
+                        let _ = writeln!(s, "CI: {}", ci.label());
+                        for c in ci
+                            .checks
+                            .iter()
+                            .filter(|c| c.state == "failure" || c.state == "pending")
+                        {
+                            let mark = if c.state == "failure" { "✗" } else { "…" };
+                            match &c.url {
+                                Some(url) => {
+                                    let _ = writeln!(s, "  {mark} {} — {url}", c.name);
+                                }
+                                None => {
+                                    let _ = writeln!(s, "  {mark} {}", c.name);
+                                }
+                            }
+                        }
+                        for log in logs {
+                            let _ =
+                                writeln!(s, "\n### Лог CI: {}\n```\n{}\n```", log.name, log.text);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(s, "CI: неизвестно ({e})");
+                }
+            }
         }
         let now = Utc::now();
         let current = if t.status() == TaskStatus::Running {
@@ -999,16 +1073,21 @@ impl ClusterMcp {
         Pass the head sha you reviewed so nothing unreviewed gets merged."
     )]
     async fn merge_task(&self, Parameters(p): Parameters<MergeTask>) -> ToolResult {
-        let sha = self
+        let (sha, ci_unknown) = self
             .st
             .merge(
                 p.id,
                 p.sha.as_deref(),
                 p.method.as_deref().unwrap_or("squash"),
+                p.force.unwrap_or(false),
             )
             .await
             .map_err(err)?;
-        Ok(format!("#{} смержена, коммит {sha}.", p.id))
+        let mut out = format!("#{} смержена, коммит {sha}.", p.id);
+        if ci_unknown {
+            out.push_str("\nCI неизвестно, мерж без проверки CI");
+        }
+        Ok(out)
     }
 
     #[tool(
@@ -1314,6 +1393,7 @@ async fn wait_for(
                         s.push_str(&task_line(
                             &t,
                             review.as_ref(),
+                            None,
                             Utc::now(),
                             st.cfg.stall_warn_min,
                         ));
@@ -1359,6 +1439,7 @@ fn model_key_effort_line(
 fn task_line(
     t: &TaskRow,
     review: Option<&db::ReviewRow>,
+    ci: Option<&CiStatus>,
     now: chrono::DateTime<Utc>,
     stall_warn_min: u64,
 ) -> String {
@@ -1404,6 +1485,19 @@ fn task_line(
         } else {
             " · проверка ✗"
         });
+    }
+    if t.status() == TaskStatus::Review
+        && let Some(ci) = ci
+    {
+        let mark = match ci.overall {
+            CiOverall::Success => "✓",
+            CiOverall::Failure => "✗",
+            CiOverall::Pending => "…",
+            _ => "",
+        };
+        if !mark.is_empty() {
+            let _ = write!(s, " · CI {mark}");
+        }
     }
     if let Some(r) = &t.failure_reason {
         let _ = write!(s, " · {r}");

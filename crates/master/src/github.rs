@@ -21,6 +21,10 @@ use tokio::sync::{Mutex, RwLock};
 use crate::db::Db;
 
 const REPO_CACHE_TTL: Duration = Duration::from_secs(60);
+const CI_CACHE_TTL: Duration = Duration::from_secs(30);
+const CI_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CI_PERMISSIONS_HINT: &str =
+    "у GitHub App нет прав checks/statuses/actions: read — см. INSTALL";
 
 pub const NOT_CONNECTED: &str =
     "GitHub App не подключён: открой админку и нажми «Подключить GitHub»";
@@ -40,6 +44,8 @@ struct Inner {
     tokens: Mutex<HashMap<i64, (String, DateTime<Utc>)>>,
     /// installations and their repositories, cached for `REPO_CACHE_TTL`
     repos: Mutex<Option<Snapshot>>,
+    /// (repo, sha) → CI summary, cached for `CI_CACHE_TTL`
+    ci: Mutex<HashMap<(String, String), (Instant, CiStatus)>>,
 }
 
 /// When it was fetched, installations, repositories.
@@ -85,6 +91,63 @@ pub struct PullRequest {
     pub html_url: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CiOverall {
+    None,
+    Pending,
+    Failure,
+    Success,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CiCheck {
+    pub name: String,
+    pub state: String,
+    pub url: Option<String>,
+    #[serde(skip)]
+    pub job_id: Option<i64>,
+    #[serde(skip)]
+    pub github_actions: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CiStatus {
+    pub overall: CiOverall,
+    pub checks: Vec<CiCheck>,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CiLog {
+    pub name: String,
+    pub text: String,
+}
+
+impl CiStatus {
+    pub fn unknown(hint: impl Into<String>) -> Self {
+        Self {
+            overall: CiOverall::Unknown,
+            checks: Vec::new(),
+            hint: Some(hint.into()),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self.overall {
+            CiOverall::Success => "✓ успешно".into(),
+            CiOverall::Failure => "✗ упало".into(),
+            CiOverall::Pending => "… идёт".into(),
+            CiOverall::None => "нет проверок".into(),
+            CiOverall::Unknown => match &self.hint {
+                Some(h) => format!("неизвестно ({h})"),
+                None => "неизвестно".into(),
+            },
+        }
+    }
+}
+
 impl GitHub {
     pub fn http_client(&self) -> &reqwest::Client {
         &self.inner.http
@@ -128,6 +191,7 @@ impl GitHub {
                 app: RwLock::new(app),
                 tokens: Mutex::new(HashMap::new()),
                 repos: Mutex::new(None),
+                ci: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -495,6 +559,251 @@ impl GitHub {
         check(resp, "delete branch").await?;
         Ok(())
     }
+
+    pub async fn cached_ci(&self, repo: &str, sha: &str) -> Option<CiStatus> {
+        let cache = self.inner.ci.lock().await;
+        let key = (repo.to_string(), sha.to_string());
+        let (at, ci) = cache.get(&key)?;
+        (at.elapsed() < CI_CACHE_TTL).then(|| ci.clone())
+    }
+
+    async fn store_ci(&self, key: (String, String), ci: CiStatus) -> CiStatus {
+        let mut cache = self.inner.ci.lock().await;
+        cache.retain(|_, (at, _)| at.elapsed() < CI_CACHE_TTL);
+        cache.insert(key, (Instant::now(), ci.clone()));
+        ci
+    }
+
+    /// Check runs and legacy commit statuses for `sha`, cached for 30 s.
+    /// Missing App permissions give `unknown` with a hint instead of an error.
+    pub async fn ci_status(&self, repo: &str, sha: &str) -> Result<CiStatus> {
+        if let Some(ci) = self.cached_ci(repo, sha).await {
+            return Ok(ci);
+        }
+        let token = self.token_for(repo).await?;
+        let key = (repo.to_string(), sha.to_string());
+        let runs_resp = self
+            .req(
+                reqwest::Method::GET,
+                &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100"),
+                &token,
+            )
+            .timeout(CI_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .context("GitHub check-runs")?;
+        if let Some(ci) = permission_unknown(runs_resp.status().as_u16()) {
+            return Ok(self.store_ci(key, ci).await);
+        }
+        let runs: Value = check(runs_resp, "check-runs").await?.json().await?;
+        let status_resp = self
+            .req(
+                reqwest::Method::GET,
+                &format!("/repos/{repo}/commits/{sha}/status"),
+                &token,
+            )
+            .timeout(CI_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .context("GitHub commit status")?;
+        if let Some(ci) = permission_unknown(status_resp.status().as_u16()) {
+            return Ok(self.store_ci(key, ci).await);
+        }
+        let combined: Value = check(status_resp, "commit status").await?.json().await?;
+        let ci = summarize(&runs, &combined);
+        Ok(self.store_ci(key, ci).await)
+    }
+
+    /// Logs of failed GitHub Actions jobs in `ci`, cleaned and trimmed.
+    /// The second value is a permission hint when `actions: read` is missing.
+    pub async fn failed_job_logs(&self, repo: &str, ci: &CiStatus) -> (Vec<CiLog>, Option<String>) {
+        let jobs: Vec<(String, i64)> = ci
+            .checks
+            .iter()
+            .filter(|c| c.state == "failure" && c.github_actions)
+            .filter_map(|c| c.job_id.map(|id| (c.name.clone(), id)))
+            .collect();
+        if jobs.is_empty() {
+            return (Vec::new(), None);
+        }
+        let Ok(token) = self.token_for(repo).await else {
+            return (Vec::new(), None);
+        };
+        let mut logs = Vec::new();
+        for (name, job_id) in jobs {
+            // The log endpoint redirects to a plain-text blob on another host.
+            // reqwest follows redirects by default and drops `Authorization` on
+            // cross-host redirects, so the token does not leak to the CDN.
+            let resp = self
+                .req(
+                    reqwest::Method::GET,
+                    &format!("/repos/{repo}/actions/jobs/{job_id}/logs"),
+                    &token,
+                )
+                .timeout(CI_REQUEST_TIMEOUT)
+                .send()
+                .await;
+            let Ok(resp) = resp else { continue };
+            if let Some(unknown) = permission_unknown(resp.status().as_u16()) {
+                return (logs, unknown.hint);
+            }
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(raw) = resp.text().await else {
+                continue;
+            };
+            let text = clean_log(&raw);
+            if !text.trim().is_empty() {
+                logs.push(CiLog { name, text });
+            }
+        }
+        (logs, None)
+    }
+}
+
+fn permission_unknown(status: u16) -> Option<CiStatus> {
+    matches!(status, 403 | 404).then(|| CiStatus::unknown(CI_PERMISSIONS_HINT))
+}
+
+fn parse_check_runs(v: &Value) -> Vec<CiCheck> {
+    v.get("check_runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|r| {
+                    let name = r.get("name")?.as_str()?.to_string();
+                    let status = r.get("status").and_then(Value::as_str).unwrap_or("");
+                    let conclusion = r.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                    let state = if status != "completed" {
+                        "pending"
+                    } else {
+                        match conclusion {
+                            "success" | "neutral" | "skipped" => "success",
+                            "failure" | "cancelled" | "timed_out" | "action_required" | "stale" => {
+                                "failure"
+                            }
+                            _ => "pending",
+                        }
+                    };
+                    let github_actions =
+                        r.pointer("/app/slug").and_then(Value::as_str) == Some("github-actions");
+                    Some(CiCheck {
+                        name,
+                        state: state.into(),
+                        url: r
+                            .get("html_url")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        job_id: r.get("id").and_then(Value::as_i64),
+                        github_actions,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_statuses(v: &Value) -> Vec<CiCheck> {
+    v.get("statuses")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|s| {
+                    let name = s.get("context")?.as_str()?.to_string();
+                    let state = match s.get("state").and_then(Value::as_str).unwrap_or("") {
+                        "success" => "success",
+                        "pending" => "pending",
+                        "failure" | "error" => "failure",
+                        _ => "pending",
+                    };
+                    Some(CiCheck {
+                        name,
+                        state: state.into(),
+                        url: s
+                            .get("target_url")
+                            .and_then(Value::as_str)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_string),
+                        job_id: None,
+                        github_actions: false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn summarize(check_runs: &Value, combined_status: &Value) -> CiStatus {
+    let mut checks = parse_check_runs(check_runs);
+    checks.extend(parse_statuses(combined_status));
+    let overall = if checks.is_empty() {
+        CiOverall::None
+    } else if checks.iter().any(|c| c.state == "failure") {
+        CiOverall::Failure
+    } else if checks.iter().any(|c| c.state == "pending") {
+        CiOverall::Pending
+    } else {
+        CiOverall::Success
+    };
+    CiStatus {
+        overall,
+        checks,
+        hint: None,
+    }
+}
+
+fn strip_timestamp(line: &str) -> &str {
+    if let Some((ts, rest)) = line.split_once(' ')
+        && ts.len() >= 20
+        && ts.as_bytes().get(4) == Some(&b'-')
+        && ts.as_bytes().get(7) == Some(&b'-')
+        && ts.contains('T')
+        && ts.ends_with('Z')
+    {
+        return rest;
+    }
+    line
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let mut out = String::from("…");
+    out.extend(s.chars().skip(n - keep));
+    out
+}
+
+pub(crate) fn clean_log(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| strip_ansi(strip_timestamp(line)))
+        .collect();
+    let start = lines.len().saturating_sub(60);
+    tail_chars(&lines[start..].join("\n"), 6000)
 }
 
 async fn check(resp: reqwest::Response, what: &str) -> Result<reqwest::Response> {
@@ -525,8 +834,123 @@ pub fn manifest(name: &str, public_url: &str) -> Value {
         "default_permissions": {
             "contents": "write",
             "pull_requests": "write",
-            "metadata": "read"
+            "metadata": "read",
+            "checks": "read",
+            "statuses": "read",
+            "actions": "read"
         },
         "default_events": []
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_combinations() {
+        let none = summarize(&json!({"check_runs": []}), &json!({"statuses": []}));
+        assert_eq!(none.overall, CiOverall::None);
+        assert!(none.checks.is_empty());
+
+        let only_statuses = summarize(
+            &json!({}),
+            &json!({"statuses": [
+                {"context": "ci/build", "state": "success", "target_url": "https://ci/1"}
+            ]}),
+        );
+        assert_eq!(only_statuses.overall, CiOverall::Success);
+        assert_eq!(only_statuses.checks.len(), 1);
+        assert_eq!(only_statuses.checks[0].name, "ci/build");
+        assert_eq!(only_statuses.checks[0].state, "success");
+        assert_eq!(only_statuses.checks[0].url.as_deref(), Some("https://ci/1"));
+
+        let failed_status = summarize(
+            &json!({}),
+            &json!({"statuses": [{"context": "old", "state": "error"}]}),
+        );
+        assert_eq!(failed_status.overall, CiOverall::Failure);
+
+        let pending_status = summarize(
+            &json!({}),
+            &json!({"statuses": [{"context": "old", "state": "pending"}]}),
+        );
+        assert_eq!(pending_status.overall, CiOverall::Pending);
+
+        let mixed = summarize(
+            &json!({"check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success",
+                 "html_url": "https://gh/1", "app": {"slug": "github-actions"}},
+                {"id": 2, "name": "e2e", "status": "in_progress", "conclusion": null,
+                 "html_url": "https://gh/2", "app": {"slug": "github-actions"}}
+            ]}),
+            &json!({"statuses": []}),
+        );
+        assert_eq!(mixed.overall, CiOverall::Pending);
+        assert_eq!(mixed.checks.len(), 2);
+
+        let failure_wins = summarize(
+            &json!({"check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "cancelled"},
+                {"id": 2, "name": "e2e", "status": "queued", "conclusion": null}
+            ]}),
+            &json!({"statuses": []}),
+        );
+        assert_eq!(failure_wins.overall, CiOverall::Failure);
+
+        let skipped = summarize(
+            &json!({"check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "skipped"},
+                {"id": 2, "name": "test", "status": "completed", "conclusion": "neutral"}
+            ]}),
+            &json!({"statuses": []}),
+        );
+        assert_eq!(skipped.overall, CiOverall::Success);
+    }
+
+    #[test]
+    fn permission_errors_map_to_unknown() {
+        for status in [403, 404] {
+            let ci = permission_unknown(status).expect("permission error");
+            assert_eq!(ci.overall, CiOverall::Unknown);
+            assert_eq!(ci.hint.as_deref(), Some(CI_PERMISSIONS_HINT));
+            assert!(ci.label().contains("неизвестно"));
+            assert!(ci.label().contains("checks/statuses/actions: read"));
+        }
+        assert!(permission_unknown(500).is_none());
+        assert!(permission_unknown(200).is_none());
+    }
+
+    #[test]
+    fn clean_log_strips_timestamps_and_ansi() {
+        let raw = "2024-01-02T03:04:05.1234567Z \u{1b}[32mPASS\u{1b}[0m ok\n\
+                   2024-01-02T03:04:06.0000000Z plain line\n\
+                   no timestamp\n";
+        assert_eq!(clean_log(raw), "PASS ok\nplain line\nno timestamp");
+    }
+
+    #[test]
+    fn clean_log_keeps_tail_lines_and_limit() {
+        let raw: String = (0..100)
+            .map(|i| format!("2024-01-02T03:04:05.0000000Z line {i}\n"))
+            .collect();
+        let cleaned = clean_log(&raw);
+        let lines: Vec<&str> = cleaned.lines().collect();
+        assert_eq!(lines.len(), 60);
+        assert_eq!(lines[0], "line 40");
+        assert_eq!(lines[59], "line 99");
+
+        let long = format!("2024-01-02T03:04:05.0000000Z {}\n", "x".repeat(10_000));
+        let cleaned = clean_log(&long);
+        assert!(cleaned.chars().count() <= 6000);
+        assert!(cleaned.ends_with(&"x".repeat(100)));
+    }
+
+    #[test]
+    fn manifest_requests_ci_permissions() {
+        let m = manifest("app", "https://example.com");
+        assert_eq!(m["default_permissions"]["checks"], "read");
+        assert_eq!(m["default_permissions"]["statuses"], "read");
+        assert_eq!(m["default_permissions"]["actions"], "read");
+    }
 }

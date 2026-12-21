@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::catalog;
 use crate::config::{Config, Secrets};
 use crate::db::{self, Db, TaskRow};
-use crate::github::GitHub;
+use crate::github::{CiOverall, GitHub};
 use crate::prompt;
 use crate::review;
 
@@ -292,7 +292,14 @@ impl AppState {
     }
 
     /// Merges a task's PR, but only at the commit that was reviewed.
-    pub async fn merge(&self, id: i64, expected_sha: Option<&str>, method: &str) -> Result<String> {
+    /// Returns the merge sha and whether CI was unknown.
+    pub async fn merge(
+        &self,
+        id: i64,
+        expected_sha: Option<&str>,
+        method: &str,
+        force: bool,
+    ) -> Result<(String, bool)> {
         let task = db::get_task(&self.db, id)
             .await?
             .ok_or_else(|| anyhow!("задача {id} не найдена"))?;
@@ -313,6 +320,39 @@ impl AppState {
         if !matches!(method, "squash" | "merge" | "rebase") {
             bail!("method должен быть squash, merge или rebase");
         }
+        let mut ci_unknown = false;
+        match self.gh.ci_status(&task.repo, head).await {
+            Ok(ci) => match ci.overall {
+                CiOverall::Failure | CiOverall::Pending if !force => {
+                    let what = if ci.overall == CiOverall::Failure {
+                        "CI упал"
+                    } else {
+                        "CI ещё идёт"
+                    };
+                    let mut msg = format!(
+                        "{what}: мерж запрещён. Передай force: true, только если это не связано с изменением. Проверки:"
+                    );
+                    for c in ci
+                        .checks
+                        .iter()
+                        .filter(|c| c.state == "failure" || c.state == "pending")
+                    {
+                        let mark = if c.state == "failure" { "✗" } else { "…" };
+                        let _ = write!(msg, "\n- {mark} {}", c.name);
+                        if let Some(url) = &c.url {
+                            let _ = write!(msg, " — {url}");
+                        }
+                    }
+                    bail!("{msg}");
+                }
+                CiOverall::Unknown => ci_unknown = true,
+                _ => {}
+            },
+            Err(e) => {
+                tracing::warn!(task = id, "CI status: {e:#}");
+                ci_unknown = true;
+            }
+        }
         let sha = self
             .gh
             .merge(
@@ -329,7 +369,7 @@ impl AppState {
         {
             tracing::warn!(task = id, "delete branch: {e:#}");
         }
-        Ok(sha)
+        Ok((sha, ci_unknown))
     }
 
     pub async fn cancel(&self, id: i64, reason: &str) -> Result<()> {
