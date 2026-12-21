@@ -8,8 +8,8 @@ use axum::{
     http::{HeaderMap, header},
     middleware,
     middleware::Next,
+    response::IntoResponse,
     response::Response,
-    response::{Html, IntoResponse},
     routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
@@ -68,7 +68,10 @@ const APP_JS: &str = include_str!("../static/app.js");
 /// The admin page and its API (guarded), plus the login routes (public).
 pub fn router(st: AppState) -> Router<AppState> {
     let guarded = Router::new()
-        .route("/", get(|| async { Html(PAGE) }))
+        .route(
+            "/",
+            get(|| async { asset(PAGE, "text/html; charset=utf-8") }),
+        )
         .route(
             "/assets/app.css",
             get(|| async { asset(APP_CSS, "text/css") }),
@@ -113,8 +116,17 @@ async fn update_review_settings(
     }
 }
 
+/// The page and its assets change with every master update: browsers must
+/// revalidate them, and a CDN in front (Cloudflare) must not cache them at all.
 fn asset(body: &'static str, content_type: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn overview(State(st): State<AppState>) -> impl IntoResponse {
