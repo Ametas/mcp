@@ -20,6 +20,7 @@ use crate::auth;
 use crate::catalog::{self, KeyInput, SandboxInput};
 use crate::db;
 use crate::github_setup;
+use crate::key_check;
 use crate::review;
 use crate::service::{AppState, activity_idle_sec, stall_warning, start_of_today};
 
@@ -90,6 +91,7 @@ pub fn router(st: AppState) -> Router<AppState> {
                 .route("/api/keys", post(create_key))
                 .route("/api/review-settings", put(update_review_settings))
                 .route("/api/keys/{id}", put(update_key).delete(delete_key))
+                .route("/api/keys/{id}/check", post(check_key))
                 .route("/api/sandboxes", post(create_sandbox))
                 .route(
                     "/api/sandboxes/{name}",
@@ -419,6 +421,22 @@ async fn update_key(
 
 async fn delete_key(State(st): State<AppState>, Path(id): Path<i32>) -> Response {
     result(catalog::delete_key(&st.db, id).await)
+}
+
+async fn check_key(State(st): State<AppState>, Path(id): Path<i32>) -> Response {
+    match catalog::key(&st.db, id).await {
+        Ok(Some(key)) => Json(key_check::check_key(&key).await).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "ключ не найден" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn create_sandbox(State(st): State<AppState>, Json(s): Json<SandboxInput>) -> Response {

@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod github;
 mod github_setup;
+mod key_check;
 mod mcp;
 mod prompt;
 mod review;
