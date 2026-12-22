@@ -1,6 +1,7 @@
 mod agent_output;
 mod config;
 mod images;
+mod llm;
 mod memory;
 mod runner;
 mod slots;
