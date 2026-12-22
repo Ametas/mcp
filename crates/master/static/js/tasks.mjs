@@ -155,6 +155,7 @@ export function taskCardHtml(t, d = state, activeKey = null) {
   const it = t.iteration > 1 ? ` <span class="tag">итерация ${esc(t.iteration)}</span>` : "";
   const metaParts = [];
   if (t.repo) metaParts.push(`<span class="repo">${esc(t.repo)}</span>`);
+  if (t.batch_id) metaParts.push(`<span class="batch">${esc(t.batch_id)}</span>`);
   metaParts.push(...modelMeta(t));
   if (t.files != null) metaParts.push(`файлов ${esc(t.files)}`);
   if (t.duration_sec != null) metaParts.push(`${esc(Math.round(t.duration_sec / 60))} мин`);

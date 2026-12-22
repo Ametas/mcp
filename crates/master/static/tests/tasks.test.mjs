@@ -128,3 +128,15 @@ test("resolved filter chip shows when resolved tasks exist", async () => {
   const chips = visibleChips({ resolved: 2, merged: 1 }, "active");
   assert.ok(chips.some(c => c.key === "resolved" && c.label === "закрыта" && c.count === 2));
 });
+
+test("task card shows batch_id when set, escaped", async () => {
+  const { taskCardHtml } = await import("../js/tasks.mjs");
+  const base = { id: 1, title: "T", repo: "acme/app", status: "queued", updated_at: "2026-12-22T12:00:00Z" };
+  const withBatch = taskCardHtml({ ...base, batch_id: "grp<a>&1" }, { currency: "USD" });
+  assert.ok(withBatch.includes('<span class="batch">grp&lt;a&gt;&amp;1</span>'));
+  assert.ok(!withBatch.includes("grp<a>"));
+  const without = taskCardHtml({ ...base, batch_id: null }, { currency: "USD" });
+  assert.ok(!without.includes('class="batch"'));
+  const empty = taskCardHtml({ ...base, batch_id: "" }, { currency: "USD" });
+  assert.ok(!empty.includes('class="batch"'));
+});

@@ -291,6 +291,26 @@ function importantHtml(t) {
   return parts.length ? `<section class="task-important" data-key="important">${parts.join("")}</section>` : "";
 }
 
+/* Parameters of the task panel: [label, html value] pairs. */
+export function taskDetailRows(t, modelValue) {
+  return [
+    ["Репозиторий", esc(t.repo)],
+    t.batch_id ? ["Группа", esc(t.batch_id)] : null,
+    ["Ветка", `<span class="mono">${esc(t.branch)}</span> → <span class="mono">${esc(t.base_branch)}</span>`],
+    ["Воркер", t.worker ? esc(t.worker) : '<span class="muted">—</span>'],
+    ["Песочница", t.sandbox ? esc(t.sandbox) : '<span class="muted">—</span>'],
+    ["Модель", modelValue],
+    t.memory_mb != null ? ["Память", memDetail(t)] : null,
+    ["Создана", `<span data-ago="${esc(t.created_at)}"></span>`],
+    ["Обновлена", `<span data-ago="${esc(t.updated_at)}"></span>`],
+    t.started_at ? ["Начата", esc(dateTime(t.started_at))] : null,
+    t.finished_at ? ["Завершена", esc(dateTime(t.finished_at))] : null,
+    t.head_sha ? ["Head", `<span class="mono">${esc(t.head_sha.slice(0, 12))}</span>`] : null,
+    t.merge_sha ? ["Merge", `<span class="mono">${esc(t.merge_sha.slice(0, 12))}</span>`] : null,
+    t.ci ? ["CI", ciHtml(t.ci)] : null,
+  ].filter(Boolean);
+}
+
 function overviewHtml(t) {
   let html = "";
   const a = t.activity;
@@ -335,21 +355,7 @@ function overviewHtml(t) {
   if (t.key_name) modelBits.push("@ " + esc(t.key_name));
   if (t.effort) modelBits.push(esc(t.effort));
   const modelValue = modelBits.length ? modelBits.join(" · ") : '<span class="muted">—</span>';
-  const details = [
-    kv("Репозиторий", esc(t.repo)),
-    kv("Ветка", `<span class="mono">${esc(t.branch)}</span> → <span class="mono">${esc(t.base_branch)}</span>`),
-    kv("Воркер", t.worker ? esc(t.worker) : '<span class="muted">—</span>'),
-    kv("Песочница", t.sandbox ? esc(t.sandbox) : '<span class="muted">—</span>'),
-    kv("Модель", modelValue),
-    t.memory_mb != null ? kv("Память", memDetail(t)) : "",
-    kv("Создана", `<span data-ago="${esc(t.created_at)}"></span>`),
-    kv("Обновлена", `<span data-ago="${esc(t.updated_at)}"></span>`),
-    t.started_at ? kv("Начата", esc(dateTime(t.started_at))) : "",
-    t.finished_at ? kv("Завершена", esc(dateTime(t.finished_at))) : "",
-    t.head_sha ? kv("Head", `<span class="mono">${esc(t.head_sha.slice(0, 12))}</span>`) : "",
-    t.merge_sha ? kv("Merge", `<span class="mono">${esc(t.merge_sha.slice(0, 12))}</span>`) : "",
-    t.ci ? kv("CI", ciHtml(t.ci)) : "",
-  ].filter(Boolean);
+  const details = taskDetailRows(t, modelValue).map(([k, v]) => kv(k, v));
   html += `<section class="task-block" data-key="details">
     <div class="task-block-head">Сведения</div>
     <div class="task-block-body"><div class="d-meta">${details.join("")}</div></div>

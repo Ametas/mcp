@@ -111,6 +111,14 @@ pub async fn waiting(db: &Db, repo: Option<&str>) -> sqlx::Result<Vec<TaskRow>> 
     crate::db::pending_tasks(db, repo).await
 }
 
+pub async fn waiting_filtered(
+    db: &Db,
+    repo: Option<&str>,
+    batch_id: Option<&str>,
+) -> sqlx::Result<Vec<TaskRow>> {
+    crate::db::pending_tasks_filtered(db, repo, batch_id).await
+}
+
 pub(crate) fn wait_text(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let secs = (now - since).num_seconds().max(0);
     if secs < 3600 {
@@ -209,6 +217,7 @@ mod tests {
             resolution: None,
             resolution_note: None,
             resolution_commit: None,
+            batch_id: None,
         }
     }
 

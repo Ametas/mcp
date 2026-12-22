@@ -1130,6 +1130,7 @@ mod tests {
             resolution: None,
             resolution_note: None,
             resolution_commit: None,
+            batch_id: None,
         };
         let r = Report {
             task_id: 1,
@@ -1228,6 +1229,7 @@ mod tests {
             resolution: None,
             resolution_note: None,
             resolution_commit: None,
+            batch_id: None,
         };
         let mut r = Report {
             task_id: 1,
