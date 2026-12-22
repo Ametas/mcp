@@ -60,7 +60,7 @@ pub(crate) async fn queue_answer_tx(
         .clone()
         .or_else(|| task.head_sha.clone())
         .unwrap_or_default();
-    sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,'answer',$4,$5,now() + make_interval(secs => $5::int),$6,$7)")
+    sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,'answer',$4,$5,now() + interval '6 hours',$6,$7)")
         .bind(task.id)
         .bind(task.iteration)
         .bind(&head_sha)
@@ -82,6 +82,9 @@ enum AfterPush {
     Skip(&'static str),
 }
 
+// `queue_deadline` is a fixed 6 hours, not the review timeout: with one slow
+// review running, the ones waiting behind it must not expire unstarted. A
+// missing reviewer is noticed separately (`reviewers_offline`).
 const NO_REVIEWER: &str = "нет воркера-ревьюера онлайн";
 
 fn after_push(
@@ -161,7 +164,7 @@ pub async fn after_pr(
                 .await?;
         }
         AfterPush::Queue => {
-            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,$4,$5,now() + make_interval(secs => $5::int),$6,$7)")
+            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,$4,$5,now() + interval '6 hours',$6,$7)")
                 .bind(task.id).bind(task.iteration).bind(&report.head_sha).bind(&cfg.model)
                 .bind(cfg.timeout_min.clamp(1, 1440) as i32 * 60).bind(cfg.memory_mb.clamp(64, 1_048_576) as i64)
                 .bind(cfg.cpus.clamp(0.01, 1024.0)).execute(&mut *tx).await?;
@@ -381,7 +384,7 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
                     };
                     sqlx::query("UPDATE reviews SET status = $2, summary = $3, answer = $4, usage = $5, token_stats = $6,
                         finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL, activity = NULL,
-                        queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
+                        queue_deadline = CASE WHEN $2 = 'queued' THEN now() + interval '6 hours' ELSE queue_deadline END,
                         deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
                         .bind(r.review_id)
                         .bind(status)
@@ -445,7 +448,7 @@ pub async fn finish(db: &Db, r: &ReviewReport, max_rounds: i32) -> sqlx::Result<
                         .or(r.error.as_deref());
                     sqlx::query("UPDATE reviews SET status = $2, verdict = $3, summary = $4, findings = $5, usage = $6, token_stats = $7,
                         finished_at = CASE WHEN $2 = 'queued' THEN NULL ELSE now() END, lease_until = NULL, activity = NULL,
-                        queue_deadline = CASE WHEN $2 = 'queued' THEN now() + make_interval(secs => timeout_sec) ELSE queue_deadline END,
+                        queue_deadline = CASE WHEN $2 = 'queued' THEN now() + interval '6 hours' ELSE queue_deadline END,
                         deadline = CASE WHEN $2 = 'queued' THEN NULL ELSE deadline END WHERE id = $1")
                         .bind(r.review_id).bind(if retry { "queued" } else if verdict.is_some() { "done" } else { "failed" })
                         .bind(verdict).bind(summary).bind(Json(r.result.as_ref().map_or(&[][..], |v| v.findings.as_slice())))
@@ -537,7 +540,7 @@ pub async fn reap(db: &Db, offline: i64, uptime: std::time::Duration) -> sqlx::R
                 ReapAction::Retry => {
                     sqlx::query(
                         "UPDATE reviews SET status = 'queued', lease_until = NULL, deadline = NULL, activity = NULL,
-                         queue_deadline = now() + make_interval(secs => timeout_sec) WHERE id = $1",
+                         queue_deadline = now() + interval '6 hours' WHERE id = $1",
                     )
                     .bind(id)
                     .execute(&mut *tx)
