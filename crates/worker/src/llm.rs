@@ -696,6 +696,18 @@ async fn parse_chat(
         }
         let value: Value =
             serde_json::from_str(payload).map_err(|_| AttemptError::fatal(INVALID_SSE_JSON))?;
+        // Sent with HTTP 200 once the stream has started, mostly an overload.
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            let msg = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .unwrap_or("stream error");
+            return Err(AttemptError::retryable(format!(
+                "provider error: {}",
+                provider_snippet(msg, api_key)
+            )));
+        }
         if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
             state.usage = Some(parse_chat_usage(usage));
         }
@@ -858,7 +870,7 @@ async fn parse_responses(
                     .or_else(|| value.pointer("/response/error").and_then(Value::as_str))
                     .or_else(|| value.get("message").and_then(Value::as_str))
                     .unwrap_or("response failed");
-                return Err(AttemptError::fatal(format!(
+                return Err(AttemptError::retryable(format!(
                     "provider error: {}",
                     provider_snippet(msg, api_key)
                 )));
@@ -869,7 +881,7 @@ async fn parse_responses(
                     .and_then(Value::as_str)
                     .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
                     .unwrap_or("stream error");
-                return Err(AttemptError::fatal(format!(
+                return Err(AttemptError::retryable(format!(
                     "provider error: {}",
                     provider_snippet(msg, api_key)
                 )));
@@ -1110,7 +1122,7 @@ async fn parse_anthropic(
                     .and_then(Value::as_str)
                     .or_else(|| value.get("message").and_then(Value::as_str))
                     .unwrap_or("stream error");
-                return Err(AttemptError::fatal(format!(
+                return Err(AttemptError::retryable(format!(
                     "provider error: {}",
                     provider_snippet(msg, api_key)
                 )));
@@ -2294,6 +2306,45 @@ mod tests {
             .unwrap();
         assert_eq!(turn.text, "ok");
         assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn error_inside_the_stream_is_retried() {
+        for (format, error, ok) in [
+            (
+                ApiFormat::OpenaiChat,
+                r#"{"error":{"message":"overloaded"}}"#,
+                chat_minimal_sse(),
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                r#"{"type":"response.failed","response":{"error":{"message":"overloaded"}}}"#,
+                responses_minimal_sse(),
+            ),
+            (
+                ApiFormat::Anthropic,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#,
+                anthropic_minimal_sse(),
+            ),
+        ] {
+            let (base, recorded, _server) = spawn_server(vec![
+                Reply::sse(format!("data: {error}\n\n")),
+                Reply::sse(ok),
+            ])
+            .await;
+            let client = fast_client(test_endpoint(format, base));
+            let turn = client
+                .turn(
+                    "sys",
+                    &[Message::User("hi".into())],
+                    &test_tools(),
+                    ToolChoice::Auto,
+                )
+                .await
+                .unwrap();
+            assert_eq!(turn.text, "ok");
+            assert_eq!(recorded.lock().unwrap().len(), 2);
+        }
     }
 
     #[tokio::test]
