@@ -954,7 +954,7 @@ impl Bot {
 
     async fn deliver_pending_notices(&self) -> sqlx::Result<()> {
         let rows: Vec<PendingNotice> =
-            sqlx::query_as("SELECT id, chat_id, html FROM tg_pending_notices ORDER BY id")
+            sqlx::query_as("SELECT id, task_id, chat_id, html FROM tg_pending_notices ORDER BY id")
                 .fetch_all(&self.db)
                 .await?;
         for row in rows {
@@ -1034,7 +1034,7 @@ impl Bot {
         }
         let rows: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT chat_id, message_id FROM tg_sent_notices \
-             WHERE chat_id = ANY($1) AND sent_at <= now() - make_interval(mins => $2) \
+             WHERE chat_id = ANY($1) AND sent_at <= now() - make_interval(mins => $2::int) \
              ORDER BY sent_at LIMIT 50",
         )
         .bind(self.allowed.as_slice())
