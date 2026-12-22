@@ -1223,23 +1223,27 @@ impl Bot {
     ) -> sqlx::Result<()> {
         let lock = self.chat_lock(chat_id);
         let _guard = lock.lock().await;
-        let row = load_reminder(&self.db, chat_id).await?;
-        let plan = plan_reminder(row.as_ref(), content.map(|c| c.render.as_str()), now);
-        if plan == ReminderPlan::Nothing
-            && let Some(row) = row.as_ref()
-            && row.message_id != row.stale_message_id
-            && let Some(stale) = row.stale_message_id
+        let mut row = load_reminder(&self.db, chat_id).await?;
+        if let Some(current) = row.as_ref()
+            && let Some(stale) = current.stale_message_id
+            && current.message_id != Some(stale)
         {
             match self.delete_msg(chat_id, stale).await {
-                Ok(()) => clear_stale_reminder(&self.db, chat_id, stale).await?,
+                Ok(()) => {
+                    finalize_stale_reminder(&self.db, chat_id, stale).await?;
+                    row = load_reminder(&self.db, chat_id).await?;
+                }
                 Err(e) if is_permanent_api_error(&e) => {
-                    clear_stale_reminder(&self.db, chat_id, stale).await?;
+                    finalize_stale_reminder(&self.db, chat_id, stale).await?;
+                    row = load_reminder(&self.db, chat_id).await?;
                 }
                 Err(e) => {
                     tracing::warn!("telegram bot: deleting stale reminder in chat {chat_id}: {e}");
+                    return Ok(());
                 }
             }
         }
+        let plan = plan_reminder(row.as_ref(), content.map(|c| c.render.as_str()), now);
         match plan {
             ReminderPlan::Nothing => {}
             ReminderPlan::Remove => {
@@ -1306,20 +1310,33 @@ impl Bot {
                     .await
                 {
                     Ok(message_id) => {
-                        if let Some(old_id) = row.message_id
-                            && !self.delete_stale_reminder(chat_id, old_id).await
-                        {
-                            return Ok(());
+                        if let Some(old_id) = row.message_id {
+                            sqlx::query(
+                                "UPDATE tg_reminders SET message_id = $2, \
+                                 stale_message_id = $3, render = $4, sent_at = now() \
+                                 WHERE chat_id = $1",
+                            )
+                            .bind(chat_id)
+                            .bind(message_id)
+                            .bind(old_id)
+                            .bind(&content.render)
+                            .execute(&self.db)
+                            .await?;
+                            if self.delete_stale_reminder(chat_id, old_id).await {
+                                finalize_stale_reminder(&self.db, chat_id, old_id).await?;
+                            }
+                        } else {
+                            sqlx::query(
+                                "UPDATE tg_reminders SET message_id = $2, \
+                                 stale_message_id = NULL, render = $3, sent_at = now(), \
+                                 repeats = repeats + 1 WHERE chat_id = $1",
+                            )
+                            .bind(chat_id)
+                            .bind(message_id)
+                            .bind(&content.render)
+                            .execute(&self.db)
+                            .await?;
                         }
-                        sqlx::query(
-                            "UPDATE tg_reminders SET message_id = $2, render = $3, \
-                             sent_at = now(), repeats = repeats + 1 WHERE chat_id = $1",
-                        )
-                        .bind(chat_id)
-                        .bind(message_id)
-                        .bind(&content.render)
-                        .execute(&self.db)
-                        .await?;
                     }
                     Err(e) => {
                         tracing::warn!("telegram bot: repeating reminder in chat {chat_id}: {e}");
@@ -1512,9 +1529,9 @@ async fn delete_reminder(db: &Db, chat_id: i64) -> sqlx::Result<()> {
     Ok(())
 }
 
-async fn clear_stale_reminder(db: &Db, chat_id: i64, message_id: i64) -> sqlx::Result<()> {
+async fn finalize_stale_reminder(db: &Db, chat_id: i64, message_id: i64) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE tg_reminders SET stale_message_id = NULL \
+        "UPDATE tg_reminders SET stale_message_id = NULL, repeats = repeats + 1 \
          WHERE chat_id = $1 AND stale_message_id = $2",
     )
     .bind(chat_id)
