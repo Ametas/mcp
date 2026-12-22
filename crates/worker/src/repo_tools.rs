@@ -57,6 +57,12 @@ struct CmdOutput {
     cut: bool,
 }
 
+/// A changed file; `old` is its path before a rename.
+struct Changed {
+    old: Option<String>,
+    name: String,
+}
+
 struct Patch {
     text: String,
     cut: bool,
@@ -73,6 +79,8 @@ enum BlobOutcome {
 
 struct AttrTree {
     root: PathBuf,
+    /// The commit whose `.gitattributes` apply.
+    head: String,
 }
 
 impl AttrTree {
@@ -92,7 +100,7 @@ impl Drop for AttrTree {
 }
 
 impl AttrTree {
-    fn create(git_dir: &Path) -> Result<Self> {
+    fn create(git_dir: &Path, head: &str) -> Result<Self> {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -105,7 +113,10 @@ impl AttrTree {
             nanos
         ));
         std::fs::create_dir_all(&root).context("creating temporary git directory")?;
-        let attr = Self { root };
+        let attr = Self {
+            root,
+            head: head.to_string(),
+        };
         std::fs::create_dir_all(attr.git_dir().join("objects/info"))
             .context("creating temporary git directory")?;
         std::fs::create_dir_all(attr.git_dir().join("refs/heads"))
@@ -119,9 +130,8 @@ impl AttrTree {
         .context("writing git alternates")?;
         std::fs::write(attr.git_dir().join("HEAD"), "ref: refs/heads/main\n")
             .context("writing temporary git HEAD")?;
-        // The temporary repository has no attributes of its own: it only serves
-        // the commit objects through `alternates`, so the work tree never decides
-        // how a change is shown.
+        // The temporary repository only serves the commit objects through
+        // `alternates`, so the checkout never decides how a change is shown.
         Ok(attr)
     }
 }
@@ -143,7 +153,7 @@ impl RepoTools {
             bail!("git merge-base returned no commit");
         }
         let git_dir = absolute_git_dir(repo).await?;
-        let attr = AttrTree::create(&git_dir)?;
+        let attr = AttrTree::create(&git_dir, &head)?;
         Ok(Self { attr, base, head })
     }
 
@@ -158,12 +168,15 @@ impl RepoTools {
         let mut text = String::new();
         let mut text_chars = 0u64;
         let mut omitted = Vec::new();
-        for name in names {
+        for Changed { old, name } in names {
             if is_lock_file(&name) {
                 omitted.push(name);
                 continue;
             }
-            let Some(patch) = self.file_diff_text(&self.base, &self.head, &name).await? else {
+            let Some(patch) = self
+                .file_diff_text(&self.base, &self.head, old.as_deref(), &name)
+                .await?
+            else {
                 omitted.push(name);
                 continue;
             };
@@ -277,7 +290,7 @@ impl RepoTools {
         ]
     }
 
-    async fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>> {
+    async fn changed_files(&self, base: &str, head: &str) -> Result<Vec<Changed>> {
         let out = self
             .git(&[
                 "--literal-pathspecs",
@@ -317,37 +330,44 @@ impl RepoTools {
                 if second.is_empty() {
                     break;
                 }
-                if status.starts_with('R') {
-                    files.push(first.to_string());
-                    if second != first {
-                        files.push(second.to_string());
-                    }
-                } else {
-                    files.push(second.to_string());
-                }
+                files.push(Changed {
+                    old: status.starts_with('R').then(|| first.to_string()),
+                    name: second.to_string(),
+                });
             } else {
-                files.push(first.to_string());
+                files.push(Changed {
+                    old: None,
+                    name: first.to_string(),
+                });
             }
         }
         Ok(files)
     }
 
-    async fn file_diff_text(&self, base: &str, head: &str, path: &str) -> Result<Option<Patch>> {
+    /// `old` is the path before a rename: with both paths git shows the rename and
+    /// the changed lines instead of a whole new file.
+    async fn file_diff_text(
+        &self,
+        base: &str,
+        head: &str,
+        old: Option<&str>,
+        path: &str,
+    ) -> Result<Option<Patch>> {
         let unified = format!("--unified={DIFF_CONTEXT}");
-        let out = self
-            .git(&[
-                "--literal-pathspecs",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--find-renames",
-                &unified,
-                base,
-                head,
-                "--",
-                path,
-            ])
-            .await?;
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            &unified,
+            base,
+            head,
+            "--",
+        ];
+        args.extend(old);
+        args.push(path);
+        let out = self.git(&args).await?;
         if !out.status.success() && !out.cut {
             bail!(
                 "git diff failed for {path}: {}",
@@ -391,7 +411,7 @@ impl RepoTools {
         let entry = self.ls_tree_entry(sha, &path).await.map_err(map_err)?;
         let Some((mode, kind, _oid)) = entry else {
             return Err(format!(
-                "read_file: {path} does not exist in the {sha} commit"
+                "read_file: {path} does not exist in the {version} commit"
             ));
         };
         if kind == "tree" || mode == "040000" {
@@ -408,7 +428,7 @@ impl RepoTools {
                 .map_err(map_err)?;
             if !out.status.success() {
                 return Err(format!(
-                    "read_file: {path} does not exist in the {sha} commit"
+                    "read_file: {path} does not exist in the {version} commit"
                 ));
             }
             let target = String::from_utf8_lossy(&out.stdout);
@@ -733,6 +753,9 @@ impl RepoTools {
             names.retain(|name| glob_match_path(glob, name));
         }
         let total = names.len();
+        if total == 0 && !out.cut {
+            return Ok("no files match\n".to_string());
+        }
         let shown: Vec<&str> = names.into_iter().take(LIST_MAX_NAMES).collect();
         let mut result = String::new();
         for name in &shown {
@@ -755,8 +778,15 @@ impl RepoTools {
         ensure_object(args, "file_diff", FILEDIFF_PARAMS)?;
         let path = arg_string(args, "path", FILEDIFF_PARAMS)?;
         let path = normalize_path(&path).map_err(|e| format!("file_diff: {e}"))?;
+        let old = self
+            .changed_files(&self.base, &self.head)
+            .await
+            .map_err(|e| format!("file_diff: {e}"))?
+            .into_iter()
+            .find(|c| c.name == path)
+            .and_then(|c| c.old);
         let Some(patch) = self
-            .file_diff_text(&self.base, &self.head, &path)
+            .file_diff_text(&self.base, &self.head, old.as_deref(), &path)
             .await
             .map_err(|e| format!("file_diff: {e}"))?
         else {
@@ -902,6 +932,9 @@ fn git_command_in(dir: &Path, attr: Option<&AttrTree>, args: &[&str]) -> Command
     if let Some(attr) = attr {
         command.env("GIT_DIR", attr.git_dir());
         command.env("GIT_WORK_TREE", attr.work_tree());
+        // Files the reviewed commit marks `-diff` are only named. Git before
+        // 2.43 ignores the variable and shows them as text.
+        command.env("GIT_ATTR_SOURCE", &attr.head);
     }
     command
 }
@@ -1090,7 +1123,7 @@ fn opt_string(
     key: &str,
     params: &str,
 ) -> std::result::Result<Option<String>, String> {
-    match args.get(key) {
+    match args.get(key).filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(v) => match v.as_str() {
             Some(s) => Ok(Some(s.to_string())),
@@ -1104,7 +1137,7 @@ fn opt_bool(
     key: &str,
     params: &str,
 ) -> std::result::Result<Option<bool>, String> {
-    match args.get(key) {
+    match args.get(key).filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(v) => match v.as_bool() {
             Some(b) => Ok(Some(b)),
@@ -1118,7 +1151,7 @@ fn opt_usize(
     key: &str,
     params: &str,
 ) -> std::result::Result<Option<usize>, String> {
-    match args.get(key) {
+    match args.get(key).filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(serde_json::Value::Number(n)) => match n.as_u64() {
             Some(v) if v <= usize::MAX as u64 => Ok(Some(v as usize)),
@@ -1142,7 +1175,7 @@ fn opt_version(
     args: &serde_json::Value,
     params: &str,
 ) -> std::result::Result<&'static str, String> {
-    match args.get("version") {
+    match args.get("version").filter(|v| !v.is_null()) {
         None => Ok("head"),
         Some(serde_json::Value::String(s)) if s == "head" => Ok("head"),
         Some(serde_json::Value::String(s)) if s == "base" => Ok("base"),
@@ -1823,26 +1856,10 @@ mod tests {
             ("list_files", serde_json::json!({"version": 1})),
             ("list_files", serde_json::json!("not an object")),
             ("list_files", serde_json::Value::Null),
-            (
-                "search",
-                serde_json::json!({"pattern": "a", "ignore_case": null}),
-            ),
-            (
-                "search",
-                serde_json::json!({"pattern": "a", "context": null}),
-            ),
-            (
-                "read_file",
-                serde_json::json!({"path": "a", "start_line": null}),
-            ),
             ("file_diff", serde_json::json!({})),
             (
                 "file_history",
                 serde_json::json!({"path": "a", "count": -1}),
-            ),
-            (
-                "file_history",
-                serde_json::json!({"path": "a", "count": null}),
             ),
             ("file_history", serde_json::json!({"path": "a", "count": 0})),
         ] {
@@ -1853,6 +1870,47 @@ mod tests {
                 "{name}: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn null_means_an_absent_argument() {
+        let f = fixture();
+        let t = tools(&f).await;
+        let read = t
+            .call(
+                "read_file",
+                &serde_json::json!({"path": "keep.rs", "start_line": null, "end_line": null, "version": null}),
+            )
+            .await
+            .unwrap();
+        assert!(!read.is_empty());
+        let list = t
+            .call("list_files", &serde_json::json!({"path_glob": null}))
+            .await
+            .unwrap();
+        assert!(list.contains("keep.rs"), "{list}");
+        let none = t
+            .call(
+                "list_files",
+                &serde_json::json!({"path_glob": "nothing/**"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(none, "no files match\n");
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_shown_as_a_rename() {
+        let f = fixture();
+        let t = tools(&f).await;
+        let one = t
+            .call("file_diff", &serde_json::json!({"path": "new_name.rs"}))
+            .await
+            .unwrap();
+        assert!(one.contains("rename from old_name.rs"), "{one}");
+        let all = t.diff(60_000).await.unwrap().text;
+        assert_eq!(all.matches("rename to new_name.rs").count(), 1, "{all}");
+        assert!(!all.contains("--- a/old_name.rs\n+++ /dev/null"), "{all}");
     }
 
     #[tokio::test]
@@ -1933,6 +1991,27 @@ mod tests {
             .unwrap();
         assert!(fd.contains("hello head"), "{fd}");
         assert!(!fd.contains("Binary files"), "{fd}");
+    }
+
+    #[tokio::test]
+    async fn diff_uses_attributes_of_the_commit() {
+        let version = git(&std::env::temp_dir(), &["--version"]);
+        let mut parts = version
+            .trim()
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0));
+        if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (2, 43) {
+            return;
+        }
+        let mut f = fixture();
+        std::fs::write(f.dir.join(".gitattributes"), "src.txt -diff\n").unwrap();
+        git(&f.dir, &["add", ".gitattributes"]);
+        git(&f.dir, &["commit", "-qm", "attributes"]);
+        f.head = git(&f.dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let d = tools(&f).await.diff(60_000).await.unwrap();
+        assert!(!d.text.contains("hello head"), "{}", d.text);
+        assert!(d.text.contains("src.txt"), "{}", d.text);
     }
 
     #[tokio::test]
