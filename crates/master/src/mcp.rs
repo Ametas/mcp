@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use cluster_protocol::TaskStatus;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -32,6 +32,7 @@ use serde::Deserialize;
 use crate::catalog;
 use crate::db::{self, NewTask, TaskRow};
 use crate::github::{CiOverall, CiStatus};
+use crate::pending::{self, Pending};
 use crate::service::{
     AppState, activity_idle_sec, activity_suffix, activity_tokens, activity_usage_suffix, fmt_cost,
     fmt_tokens, memory_used_reserved, report_markdown, stall_warning, start_of_today, tail_lines,
@@ -50,6 +51,7 @@ get_task (agent report, files, verification) → get_diff for the files you need
 merge_task, or request_changes with concrete feedback. Run independent tasks in parallel.
 A task in needs_input asks a question: read it with get_task and reply with answer_task.
 At the start of a session, and again after your context was compacted or summarized, call `guide`: the full rules (model choice, how to write a spec, how to review).
+Before you end your turn, and after a break, call `get_pending_actions`: finished tasks wait for you, nobody else handles them.
 Clients without MCP Tasks get `wait_tasks` back after at most {max_wait_sec} seconds and should call it again until the tasks leave queued/running/pre_review.
 Pass `timeout_sec` below the client's own tool-call timeout.";
 
@@ -219,6 +221,12 @@ pub struct ListTasks {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetPendingActions {
+    /// Repository as owner/name. Omit for all repositories.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitTasks {
     /// Tasks to wait for.
     pub ids: Vec<i64>,
@@ -360,6 +368,37 @@ impl ClusterMcp {
         check_sandbox_memory_fits(&sb.name, sb.memory_mb as i64, memory_request_mb, max_memory)
             .map_err(err)?;
         Ok((Some(sb.name.clone()), Some(model)))
+    }
+
+    async fn ci_statuses(&self, rows: &[TaskRow]) -> HashMap<i64, CiStatus> {
+        let mut ci = HashMap::new();
+        let mut to_fetch = Vec::new();
+        for (id, repo, sha) in rows
+            .iter()
+            .filter(|t| t.status() == TaskStatus::Review)
+            .filter_map(|t| {
+                t.head_sha
+                    .as_ref()
+                    .map(|sha| (t.id, t.repo.clone(), sha.clone()))
+            })
+        {
+            if let Some(status) = self.st.gh.cached_ci(&repo, &sha).await {
+                ci.insert(id, status);
+            } else {
+                to_fetch.push((id, repo, sha));
+            }
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for (id, repo, sha) in to_fetch.into_iter().take(20) {
+            let gh = self.st.gh.clone();
+            jobs.spawn(async move { (id, gh.ci_status(&repo, &sha).await.ok()) });
+        }
+        while let Some(res) = jobs.join_next().await {
+            if let Ok((id, Some(status))) = res {
+                ci.insert(id, status);
+            }
+        }
+        ci
     }
 
     #[tool(
@@ -893,33 +932,7 @@ impl ClusterMcp {
                 .into_iter()
                 .map(|r| (r.task_id, r))
                 .collect();
-        let mut ci: std::collections::HashMap<i64, CiStatus> = std::collections::HashMap::new();
-        let mut to_fetch = Vec::new();
-        for (id, repo, sha) in rows
-            .iter()
-            .filter(|t| t.status() == TaskStatus::Review)
-            .filter_map(|t| {
-                t.head_sha
-                    .as_ref()
-                    .map(|sha| (t.id, t.repo.clone(), sha.clone()))
-            })
-        {
-            if let Some(status) = self.st.gh.cached_ci(&repo, &sha).await {
-                ci.insert(id, status);
-            } else {
-                to_fetch.push((id, repo, sha));
-            }
-        }
-        let mut jobs = tokio::task::JoinSet::new();
-        for (id, repo, sha) in to_fetch.into_iter().take(20) {
-            let gh = self.st.gh.clone();
-            jobs.spawn(async move { (id, gh.ci_status(&repo, &sha).await.ok()) });
-        }
-        while let Some(res) = jobs.join_next().await {
-            if let Ok((id, Some(status))) = res {
-                ci.insert(id, status);
-            }
-        }
+        let ci = self.ci_statuses(&rows).await;
         Ok(rows
             .iter()
             .map(|t| {
@@ -932,6 +945,46 @@ impl ClusterMcp {
                 )
             })
             .collect())
+    }
+
+    #[tool(
+        description = "What waits for your decision right now, computed from the tasks' state: questions, reviews, \
+        failed CI, failed runs. Call it at the start of a session, after your context was compacted, and before you \
+        end your turn. Handle only tasks of your own project."
+    )]
+    async fn get_pending_actions(
+        &self,
+        Parameters(p): Parameters<GetPendingActions>,
+    ) -> ToolResult {
+        let repo = p.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        let rows = pending::waiting(&self.st.db, repo).await.map_err(err)?;
+        let running = db::active_task_count(&self.st.db, repo)
+            .await
+            .map_err(err)?;
+        let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
+        let questions: HashMap<i64, String> = db::pending_questions(&self.st.db, &ids)
+            .await
+            .map_err(err)?
+            .into_iter()
+            .collect();
+        let verdicts: HashMap<i64, String> = db::pending_verdicts(&self.st.db, &ids)
+            .await
+            .map_err(err)?
+            .into_iter()
+            .collect();
+        let ci = self.ci_statuses(&rows).await;
+        let pending: Vec<Pending> = rows
+            .iter()
+            .filter_map(|t| {
+                pending::classify(
+                    t,
+                    questions.get(&t.id).map(String::as_str),
+                    verdicts.get(&t.id).map(String::as_str),
+                    ci.get(&t.id),
+                )
+            })
+            .collect();
+        Ok(render_pending_actions(&pending, running, Utc::now()))
     }
 
     #[tool(
@@ -1403,8 +1456,17 @@ impl ServerHandler for ClusterMcp {
                 .client_capabilities()
                 .is_some_and(|c| c.supports_tasks());
         if !background {
+            let tool = request.name.to_string();
+            let args = request.arguments.clone().unwrap_or_default();
+            let skip = footer_skip_ids(&tool, &args);
             let tcc = ToolCallContext::new(self, request, context);
-            return self.tool_router.call(tcc).await;
+            let response = self.tool_router.call(tcc).await?;
+            return Ok(match response {
+                CallToolResponse::Complete(result) => {
+                    CallToolResponse::Complete(add_footer(&self.st, &tool, &skip, result).await)
+                }
+                other => other,
+            });
         }
         let p: WaitTasks = serde_json::from_value(serde_json::Value::Object(
             request.arguments.unwrap_or_default(),
@@ -1420,7 +1482,8 @@ impl ServerHandler for ClusterMcp {
             .map(Duration::from_secs)
             .map_or(max, |t| t.min(max));
         let st = self.st.clone();
-        let wait_ids = ids.clone();
+        let footer_ids = ids.clone();
+        let log_ids = ids.clone();
         let options = TaskOptions::new()
             // Kept a while after the wait ends, so the client can still fetch the result.
             .with_ttl_ms((timeout + Duration::from_secs(1800)).as_millis() as u64)
@@ -1431,13 +1494,18 @@ impl ServerHandler for ClusterMcp {
                 tokio::select! {
                     _ = ctx.cancelled() => Err(TaskExit::Cancelled),
                     r = wait_for(&st, &ids, all, timeout, |m| ctx.set_status_message(m)) => Ok(match r {
-                        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                        Ok(text) => add_footer(
+                            &st,
+                            "wait_tasks",
+                            &footer_ids,
+                            CallToolResult::success(vec![ContentBlock::text(text)]),
+                        ).await,
                         Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
                     }),
                 }
             })
         });
-        tracing::info!(task_id = %task.task_id, ?wait_ids, "wait_tasks running as an MCP task");
+        tracing::info!(task_id = %task.task_id, ?log_ids, "wait_tasks running as an MCP task");
         Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
     }
 
@@ -1694,6 +1762,103 @@ async fn wait_for(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+fn render_pending_actions(items: &[Pending], running: i64, now: DateTime<Utc>) -> String {
+    if items.is_empty() {
+        return format!("Решений не требуется. В работе: {running}.");
+    }
+    let mut s = format!("Требуют решения: {} · в работе: {}\n", items.len(), running);
+    for item in items {
+        let _ = write!(
+            s,
+            "#{} {} · ждёт {} · {}",
+            item.task_id,
+            item.action,
+            pending::wait_text(item.since, now),
+            item.repo
+        );
+        if let Some(pr) = item.pr {
+            let _ = write!(s, " · PR #{pr}");
+        }
+        if let Some(sha) = &item.head_sha {
+            let short: String = sha.chars().take(7).collect();
+            let _ = write!(s, " · head {short}");
+        }
+        let _ = writeln!(s, " · {} — {}", item.reason, item.title);
+    }
+    let actions: Vec<&str> = [
+        ("answer_question", "answer_question → answer_task"),
+        (
+            "manual_review",
+            "manual_review → get_task, get_diff, затем merge_task или request_changes",
+        ),
+        ("merge", "merge → merge_task"),
+        (
+            "resolve_ci_failure",
+            "resolve_ci_failure → get_task, затем request_changes",
+        ),
+        (
+            "decide_failed",
+            "decide_failed → request_changes (повторить) или cancel_task",
+        ),
+    ]
+    .into_iter()
+    .filter(|(action, _)| items.iter().any(|i| i.action == *action))
+    .map(|(_, help)| help)
+    .collect();
+    if !actions.is_empty() {
+        s.push('\n');
+        s.push_str(&actions.join("; "));
+    }
+    s
+}
+
+const FOOTER_TOOLS: &[&str] = &[
+    "cluster_status",
+    "list_tasks",
+    "submit_task",
+    "wait_tasks",
+    "answer_task",
+    "request_changes",
+    "merge_task",
+    "cancel_task",
+];
+
+fn footer_skip_ids(tool: &str, args: &serde_json::Map<String, serde_json::Value>) -> Vec<i64> {
+    if tool == "wait_tasks" {
+        return args
+            .get("ids")
+            .and_then(serde_json::Value::as_array)
+            .map(|ids| ids.iter().filter_map(serde_json::Value::as_i64).collect())
+            .unwrap_or_default();
+    }
+    args.get("id")
+        .and_then(serde_json::Value::as_i64)
+        .into_iter()
+        .collect()
+}
+
+async fn add_footer(
+    st: &AppState,
+    tool: &str,
+    skip: &[i64],
+    mut result: CallToolResult,
+) -> CallToolResult {
+    if !FOOTER_TOOLS.contains(&tool) || result.is_error == Some(true) {
+        return result;
+    }
+    let tasks = match pending::waiting(&st.db, None).await {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            tracing::warn!("pending footer: {e}");
+            return result;
+        }
+    };
+    if let Some(line) = pending::footer(&tasks, skip, Utc::now()) {
+        result.content.push(ContentBlock::text(line));
+    }
+    result
 }
 
 fn task_model_key(model: Option<&str>, key_name: Option<&str>) -> Option<String> {
@@ -1989,8 +2154,8 @@ mod tests {
 
     use super::{
         ProgressTiming, ToolResult, check_sandbox_memory_fits, fenced_block, filter_diff,
-        forward_progress, instructions, model_key_effort_line, render_sandbox, task_model_key,
-        validate_resource_request, wait_with_progress_core,
+        forward_progress, instructions, model_key_effort_line, render_pending_actions,
+        render_sandbox, task_model_key, validate_resource_request, wait_with_progress_core,
     };
 
     fn progress_token() -> ProgressToken {
@@ -2434,5 +2599,57 @@ mod tests {
         assert!(!text.contains("HEAD-MARKER"));
         assert!(text.contains("    git: git version 2\n    cargo: cargo 1.0"));
         assert!(text.contains("сборка 7 с"));
+    }
+
+    #[test]
+    fn pending_actions_text_lists_two_tasks_and_present_actions() {
+        use crate::pending::Pending;
+        use chrono::{TimeZone, Utc};
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap();
+        let items = vec![
+            Pending {
+                task_id: 29,
+                repo: "Ametas/anime-digest".into(),
+                title: "feat(admin): add editorial controls".into(),
+                action: "manual_review",
+                reason: "ревьюер не одобрил после 2 кругов".into(),
+                since: now - chrono::Duration::hours(10),
+                pr: Some(119),
+                head_sha: Some("99fd145abcdef".into()),
+            },
+            Pending {
+                task_id: 27,
+                repo: "Ametas/anime-digest".into(),
+                title: "feat(cover): …".into(),
+                action: "decide_failed",
+                reason: "error: …".into(),
+                since: now - chrono::Duration::hours(11),
+                pr: None,
+                head_sha: None,
+            },
+        ];
+        let text = render_pending_actions(&items, 1, now);
+        assert_eq!(
+            text,
+            "Требуют решения: 2 · в работе: 1\n\
+#29 manual_review · ждёт 10 ч · Ametas/anime-digest · PR #119 · head 99fd145 · ревьюер не одобрил после 2 кругов — feat(admin): add editorial controls\n\
+#27 decide_failed · ждёт 11 ч · Ametas/anime-digest · error: … — feat(cover): …\n\n\
+manual_review → get_task, get_diff, затем merge_task или request_changes; decide_failed → request_changes (повторить) или cancel_task"
+        );
+        assert!(!text.contains("answer_question →"));
+        assert!(!text.contains("merge →"));
+        assert!(!text.contains("resolve_ci_failure →"));
+    }
+
+    #[test]
+    fn pending_actions_text_with_nothing_waiting_shows_running_count() {
+        use chrono::{TimeZone, Utc};
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap();
+        assert_eq!(
+            render_pending_actions(&[], 3, now),
+            "Решений не требуется. В работе: 3."
+        );
     }
 }
