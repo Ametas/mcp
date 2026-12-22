@@ -108,7 +108,7 @@ pub fn classify(
 }
 
 pub async fn waiting(db: &Db, repo: Option<&str>) -> sqlx::Result<Vec<TaskRow>> {
-    crate::db::pending_tasks(db, repo).await
+    crate::db::pending_tasks(db, repo, None).await
 }
 
 pub async fn waiting_filtered(
@@ -116,7 +116,7 @@ pub async fn waiting_filtered(
     repo: Option<&str>,
     batch_id: Option<&str>,
 ) -> sqlx::Result<Vec<TaskRow>> {
-    crate::db::pending_tasks_filtered(db, repo, batch_id).await
+    crate::db::pending_tasks(db, repo, batch_id).await
 }
 
 pub(crate) fn wait_text(since: DateTime<Utc>, now: DateTime<Utc>) -> String {

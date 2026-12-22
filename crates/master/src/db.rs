@@ -218,7 +218,7 @@ pub async fn task_id_by_idempotency_key(db: &Db, key: &str) -> sqlx::Result<Opti
 
 /// Inserts a task, or returns the existing one with the same idempotency key.
 /// The bool is `true` when a new task was created.
-pub async fn create_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
+pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     if let Some(key) = &t.idempotency_key {
         let existing: Option<TaskRow> = sqlx::query_as(&format!(
             "SELECT {TASK_COLS} FROM tasks WHERE idempotency_key = $1"
@@ -266,8 +266,6 @@ pub async fn create_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     tx.commit().await?;
     Ok((row, true))
 }
-
-pub use create_task as insert_task;
 
 fn slug(title: &str) -> String {
     let mut s = String::new();
@@ -330,12 +328,8 @@ pub async fn list_tasks_filtered(
     .await
 }
 
-pub async fn pending_tasks(db: &Db, repo: Option<&str>) -> sqlx::Result<Vec<TaskRow>> {
-    pending_tasks_filtered(db, repo, None).await
-}
-
 /// Tasks waiting for a decision, optionally filtered by repository and batch.
-pub async fn pending_tasks_filtered(
+pub async fn pending_tasks(
     db: &Db,
     repo: Option<&str>,
     batch_id: Option<&str>,
@@ -353,14 +347,9 @@ pub async fn pending_tasks_filtered(
     .await
 }
 
-#[allow(dead_code)]
-pub async fn active_task_count(db: &Db, repo: Option<&str>) -> sqlx::Result<i64> {
-    active_task_count_filtered(db, repo, None).await
-}
-
 /// Active (`queued`, `running`, `pre_review`) tasks with optional repository
 /// and batch filters.
-pub async fn active_task_count_filtered(
+pub async fn active_task_count(
     db: &Db,
     repo: Option<&str>,
     batch_id: Option<&str>,
@@ -1923,19 +1912,19 @@ mod usage_tests {
         )
         .await?;
 
-        let all: Vec<i64> = pending_tasks(&db, None)
+        let all: Vec<i64> = pending_tasks(&db, None, None)
             .await?
             .into_iter()
             .map(|t| t.id)
             .collect();
         assert_eq!(all, vec![t3, t1, t2, t5]);
-        let filtered: Vec<i64> = pending_tasks(&db, Some("a/b"))
+        let filtered: Vec<i64> = pending_tasks(&db, Some("a/b"), None)
             .await?
             .into_iter()
             .map(|t| t.id)
             .collect();
         assert_eq!(filtered, vec![t1, t2]);
-        assert_eq!(super::active_task_count(&db, Some("a/b")).await?, 1);
+        assert_eq!(super::active_task_count(&db, Some("a/b"), None).await?, 1);
 
         // t1: current iteration 2 has "changes"; iteration 1's "approve" must be ignored.
         // t5: only iteration 1 has a verdict, so current iteration 2 has none.
@@ -2097,8 +2086,8 @@ mod usage_tests {
     #[ignore = "requires a PostgreSQL test server"]
     async fn task_batch_filters_and_wait_selection(db: crate::db::Db) -> sqlx::Result<()> {
         use super::{
-            NewTask, active_repo_task_ids, active_task_count_filtered, batch_task_ids, create_task,
-            list_tasks_filtered, pending_tasks_filtered, statuses,
+            NewTask, active_repo_task_ids, active_task_count, batch_task_ids, insert_task,
+            list_tasks_filtered, pending_tasks, statuses,
         };
 
         let new =
@@ -2122,14 +2111,14 @@ mod usage_tests {
                 cpus_request: None,
                 batch_id: batch_id.map(str::to_string),
             };
-        let (a, created) = create_task(&db, new("a", "x/y", Some("grp"))).await?;
+        let (a, created) = insert_task(&db, new("a", "x/y", Some("grp"))).await?;
         assert!(created);
         assert_eq!(a.batch_id.as_deref(), Some("grp"));
-        let (b, _) = create_task(&db, new("b", "x/y", Some("grp"))).await?;
-        let (c, _) = create_task(&db, new("c", "x/y", None)).await?;
+        let (b, _) = insert_task(&db, new("b", "x/y", Some("grp"))).await?;
+        let (c, _) = insert_task(&db, new("c", "x/y", None)).await?;
         assert_eq!(c.batch_id, None);
-        let (d, _) = create_task(&db, new("d", "z/w", Some("grp"))).await?;
-        let (e, _) = create_task(&db, new("e", "x/y", Some("other"))).await?;
+        let (d, _) = insert_task(&db, new("d", "z/w", Some("grp"))).await?;
+        let (e, _) = insert_task(&db, new("e", "x/y", Some("other"))).await?;
 
         sqlx::query("UPDATE tasks SET status = 'running' WHERE id = $1")
             .bind(a.id)
@@ -2171,35 +2160,29 @@ mod usage_tests {
             ids(list_tasks_filtered(&db, Some("running"), Some("x/y"), Some("grp"), 50).await?),
             vec![a.id]
         );
-        // pending_tasks filters by repo and batch_id, combined.
+        // pending_tasks filters by repo and batch_id, combined, oldest first.
+        assert_eq!(ids(pending_tasks(&db, None, None).await?), vec![b.id, c.id]);
         assert_eq!(
-            ids(pending_tasks_filtered(&db, None, None).await?),
-            vec![c.id, b.id]
+            ids(pending_tasks(&db, Some("x/y"), None).await?),
+            vec![b.id, c.id]
         );
         assert_eq!(
-            ids(pending_tasks_filtered(&db, Some("x/y"), None).await?),
-            vec![c.id, b.id]
-        );
-        assert_eq!(
-            ids(pending_tasks_filtered(&db, None, Some("grp")).await?),
+            ids(pending_tasks(&db, None, Some("grp")).await?),
             vec![b.id]
         );
         assert_eq!(
-            ids(pending_tasks_filtered(&db, Some("z/w"), Some("grp")).await?),
+            ids(pending_tasks(&db, Some("z/w"), Some("grp")).await?),
             Vec::<i64>::new()
         );
         assert_eq!(
-            ids(pending_tasks_filtered(&db, Some("x/y"), Some("grp")).await?),
+            ids(pending_tasks(&db, Some("x/y"), Some("grp")).await?),
             vec![b.id]
         );
         // The running count uses the same filters.
-        assert_eq!(active_task_count_filtered(&db, None, None).await?, 3);
-        assert_eq!(active_task_count_filtered(&db, Some("x/y"), None).await?, 2);
-        assert_eq!(active_task_count_filtered(&db, None, Some("grp")).await?, 2);
-        assert_eq!(
-            active_task_count_filtered(&db, Some("x/y"), Some("grp")).await?,
-            1
-        );
+        assert_eq!(active_task_count(&db, None, None).await?, 3);
+        assert_eq!(active_task_count(&db, Some("x/y"), None).await?, 2);
+        assert_eq!(active_task_count(&db, None, Some("grp")).await?, 2);
+        assert_eq!(active_task_count(&db, Some("x/y"), Some("grp")).await?, 1);
         // Selection for wait_tasks by batch (newest first) and by repository.
         assert_eq!(
             batch_task_ids(&db, "grp", None, 100).await?,

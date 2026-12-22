@@ -769,7 +769,7 @@ impl ClusterMcp {
         if p.title.trim().is_empty() || p.spec.trim().is_empty() {
             return Err(err("title и spec обязательны"));
         }
-        let batch_id = parse_batch_id(p.batch_id.as_deref()).map_err(err)?;
+        let batch_id = parse_batch_id(p.batch_id.as_deref())?;
         let effort = match p.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
             None => None,
             Some(e @ ("low" | "medium" | "high" | "xhigh")) => Some(e.to_string()),
@@ -1015,7 +1015,7 @@ impl ClusterMcp {
         let rows = pending::waiting_filtered(&self.st.db, repo, batch_id)
             .await
             .map_err(err)?;
-        let running = db::active_task_count_filtered(&self.st.db, repo, batch_id)
+        let running = db::active_task_count(&self.st.db, repo, batch_id)
             .await
             .map_err(err)?;
         let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
