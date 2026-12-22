@@ -1,0 +1,4 @@
+ALTER TABLE reviews ADD COLUMN engine TEXT NOT NULL DEFAULT 'opencode';
+ALTER TABLE reviews ADD COLUMN max_steps INT;
+ALTER TABLE reviews ADD COLUMN effort TEXT;
+ALTER TABLE reviews ADD COLUMN reserved_mb BIGINT;

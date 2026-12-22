@@ -24,8 +24,11 @@ function workerData(w, d) {
   const slotsBusy = Math.max(0, Math.min(slotsTotal, Number(w.slots_busy) || 0));
 
   // A reviewer runs reviews only: its limit comes from the pre-review settings, not the sandboxes.
+  // The built-in reviewer reserves 128 MB per review, so slots are the only limit.
+  const builtin = d && d.review && d.review.engine === "builtin";
+  const reviewMb = builtin ? 128 : d && d.review && d.review.memory_mb;
   const sources = role === "reviewer"
-    ? (d && d.review && d.review.memory_mb ? [{ name: "пред-ревью", memory_mb: d.review.memory_mb, unit: "на ревью" }] : [])
+    ? (reviewMb ? [{ name: "пред-ревью", memory_mb: reviewMb, unit: "на ревью" }] : [])
     : (((d && d.sandboxes) || []).filter(s => s.enabled).map(s => ({
       name: s.name, memory_mb: s.memory_mb, unit: s.unit || "на задачу",
     })));
