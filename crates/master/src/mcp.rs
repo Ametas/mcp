@@ -212,7 +212,7 @@ pub struct RebuildSandbox {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListTasks {
-    /// queued, running, pre_review, review, merged, failed, needs_input or cancelled. Omit for all.
+    /// queued, running, pre_review, review, merged, failed, needs_input, cancelled or resolved. Omit for all.
     pub status: Option<String>,
     /// Default 20.
     pub limit: Option<i64>,
@@ -267,6 +267,19 @@ pub struct MergeTask {
 pub struct CancelTask {
     pub id: i64,
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResolveTask {
+    pub id: i64,
+    /// integrated (used in your own commit), superseded or rejected.
+    pub resolution: String,
+    /// The commit that used the result, 7–40 hex chars; required with integrated, not allowed otherwise.
+    pub commit: Option<String>,
+    /// Why, up to 1000 characters.
+    pub note: Option<String>,
+    /// Close the PR after commenting the resolution. Default true.
+    pub close_pr: Option<bool>,
 }
 
 #[tool_router(router = tool_router)]
@@ -963,6 +976,19 @@ impl ClusterMcp {
             .flatten();
         let mut s = String::new();
         let _ = writeln!(s, "#{} {} — {}", t.id, t.title, t.status);
+        if t.status() == TaskStatus::Resolved
+            && let Some(res) = &t.resolution
+        {
+            let _ = writeln!(
+                s,
+                "Итог: {}",
+                db::resolution_text(
+                    res,
+                    t.resolution_note.as_deref(),
+                    t.resolution_commit.as_deref()
+                )
+            );
+        }
         if let Some(r) = &t.failure_reason {
             let _ = writeln!(s, "Причина: {r}");
         }
@@ -1329,6 +1355,35 @@ impl ClusterMcp {
         let reason = p.reason.unwrap_or_else(|| "отменено оркестратором".into());
         self.st.cancel(p.id, &reason).await.map_err(err)?;
         Ok(format!("#{} отменена.", p.id))
+    }
+
+    #[tool(
+        description = "Close a finished task without merging its PR: `integrated` (you used the result in your own commit), `superseded` (replaced by another solution), `rejected` (the result is not usable). Use it instead of cancel_task when the agent finished its work; also for failed tasks that will not be repeated. Works on a cancelled task too, to correct the record."
+    )]
+    async fn resolve_task(&self, Parameters(p): Parameters<ResolveTask>) -> ToolResult {
+        let note = p.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let commit = p.commit.as_deref();
+        crate::service::validate_resolution(&p.resolution, commit, note).map_err(err)?;
+        let warning = self
+            .st
+            .resolve(
+                p.id,
+                &p.resolution,
+                note,
+                commit,
+                p.close_pr.unwrap_or(true),
+            )
+            .await
+            .map_err(err)?;
+        let mut out = format!(
+            "#{} закрыта: {}.",
+            p.id,
+            db::resolution_text(&p.resolution, note, commit)
+        );
+        if let Some(w) = warning {
+            let _ = write!(out, "\nGitHub: {w}");
+        }
+        Ok(out)
     }
 }
 

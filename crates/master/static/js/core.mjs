@@ -4,8 +4,31 @@
 export const STATUSES = [
   ["queued", "в очереди"], ["running", "в работе"], ["pre_review", "пред-ревью"], ["review", "на ревью"],
   ["merged", "смержено"], ["failed", "ошибка"], ["needs_input", "вопрос"], ["cancelled", "отменено"],
+  ["resolved", "закрыта"],
 ];
 export const LABEL = Object.fromEntries(STATUSES);
+export const RESOLUTION_LABEL = {
+  integrated: "использовано",
+  superseded: "заменено",
+  rejected: "отклонено",
+};
+export const RESOLUTION_CLASS = {
+  integrated: "s-merged",
+  superseded: "s-cancelled",
+  rejected: "s-cancelled",
+};
+export function statusLabel(t) {
+  if (t && t.status === "resolved" && t.resolution && RESOLUTION_LABEL[t.resolution]) {
+    return RESOLUTION_LABEL[t.resolution];
+  }
+  return LABEL[t?.status] || t?.status || "";
+}
+export function statusClass(t) {
+  if (t && t.status === "resolved" && t.resolution && RESOLUTION_CLASS[t.resolution]) {
+    return RESOLUTION_CLASS[t.resolution];
+  }
+  return "s-" + (t?.status || "");
+}
 
 /* ---------- helpers ---------- */
 export const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));

@@ -1,5 +1,5 @@
 import {
-  $, esc, LABEL, state, money, tok, gb, secs, ago, dateTime, idleSec, time, ICON, eventKeys,
+  $, esc, statusLabel, statusClass, state, money, tok, gb, secs, ago, dateTime, idleSec, time, ICON, eventKeys,
 } from "./core.mjs";
 import { formatHash } from "./route.mjs";
 import { morph } from "./morph.mjs";
@@ -163,7 +163,7 @@ function attentionIcon(kind) {
 }
 
 function eventIcon(kind) {
-  if (kind === "merged") return ICON.check;
+  if (kind === "merged" || kind === "resolved") return ICON.check;
   if (kind === "cancelled" || kind === "error" || kind === "lease_expired" || kind === "failed") return ICON.x;
   if (kind === "needs_input" || kind === "review") return ICON.alert;
   return ICON.clock;
@@ -202,7 +202,7 @@ function runningCard(t, d) {
   const hasActivity = !!t.activity;
   const worker = t.status === "pre_review" && t.review_worker ? t.review_worker : t.worker;
   const model = t.model || "";
-  const badge = `<span class="badge" data-status="${esc(t.status)}">${esc(LABEL[t.status] || t.status || "")}</span>`;
+  const badge = `<span class="badge ${esc(statusClass(t))}" data-status="${esc(t.status)}">${esc(statusLabel(t))}</span>`;
 
   const parts = [];
   if (a.phase) parts.push(esc(a.phase));
@@ -286,9 +286,16 @@ function tileValues(d) {
     weekCost: n(week.cost_usd),
     busy: stats.busy,
     total: stats.total,
-    merged: n(counts.merged),
+    merged: d.merged_total != null ? n(d.merged_total) : n(counts.merged) + n(counts.integrated),
+    manual: n(d.integrated_manual),
     failed: n(counts.failed),
   };
+}
+
+function manualHtml(manual) {
+  return manual > 0
+    ? `<span data-key="merged-manual-wrap">из них вручную: <span data-count-key="merged-manual" data-morph-skip>${esc(manual)}</span></span> · `
+    : "";
 }
 
 function tilesHtml(d) {
@@ -314,7 +321,7 @@ function tilesHtml(d) {
       <a class="card clickable ov-tile" data-key="tile-merged" href="${esc(formatHash({ view: "tasks" }))}" data-ov-filter="merged">
         <span class="ov-label">Смержено</span>
         <span class="ov-value" data-count-key="merged" data-morph-skip>${esc(v.merged)}</span>
-        <span class="ov-sub">ошибок: <span data-count-key="failed" data-morph-skip>${esc(v.failed)}</span></span>
+        <span class="ov-sub">${manualHtml(v.manual)}<span>ошибок: <span data-count-key="failed" data-morph-skip>${esc(v.failed)}</span></span></span>
       </a>
     </div>
   </section>`;

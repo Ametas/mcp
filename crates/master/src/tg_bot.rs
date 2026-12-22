@@ -706,7 +706,7 @@ impl Bot {
 
         let recent_rows: Vec<(i64, String, String)> = sqlx::query_as(
             "SELECT id, title, status FROM tasks \
-             WHERE status IN ('merged', 'failed', 'cancelled') \
+             WHERE status IN ('merged', 'failed', 'cancelled', 'resolved') \
              ORDER BY finished_at DESC NULLS LAST, id DESC LIMIT 5",
         )
         .fetch_all(&self.db)
@@ -1183,6 +1183,7 @@ pub fn status_label(status: &str) -> &str {
         "failed" => "ошибка",
         "needs_input" => "вопрос",
         "cancelled" => "отменено",
+        "resolved" => "закрыта",
         other => other,
     }
 }
@@ -1438,6 +1439,12 @@ mod tests {
             steps: None,
             phase: None,
         }
+    }
+
+    #[test]
+    fn resolved_is_labeled_closed_and_sends_no_notice() {
+        assert_eq!(status_label("resolved"), "закрыта");
+        assert!(!notify_status("resolved"));
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub enum TaskStatus {
     NeedsInput,
     /// Cancelled by the orchestrator.
     Cancelled,
+    /// Closed without a merge: integrated by hand, superseded or rejected.
+    Resolved,
 }
 
 impl TaskStatus {
@@ -39,6 +41,7 @@ impl TaskStatus {
             TaskStatus::Failed => "failed",
             TaskStatus::NeedsInput => "needs_input",
             TaskStatus::Cancelled => "cancelled",
+            TaskStatus::Resolved => "resolved",
         }
     }
 
@@ -52,6 +55,7 @@ impl TaskStatus {
             "failed" => TaskStatus::Failed,
             "needs_input" => TaskStatus::NeedsInput,
             "cancelled" => TaskStatus::Cancelled,
+            "resolved" => TaskStatus::Resolved,
             _ => return None,
         })
     }
@@ -777,6 +781,13 @@ mod tests {
         assert!(a.sandbox.is_none());
         assert!(a.llm.is_none());
         assert!(a.resources.is_none());
+    }
+
+    #[test]
+    fn resolved_status_round_trips_and_is_not_active() {
+        assert_eq!(TaskStatus::Resolved.as_str(), "resolved");
+        assert_eq!(TaskStatus::parse("resolved"), Some(TaskStatus::Resolved));
+        assert!(!TaskStatus::Resolved.is_active());
     }
 
     #[test]

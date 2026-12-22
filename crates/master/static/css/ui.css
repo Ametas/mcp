@@ -54,7 +54,7 @@
 .card.clickable:hover { background: var(--surface-2); border-color: var(--line-2); }
 
 /* ---- status colors ---- */
-.s-queued, .s-cancelled { color: var(--idle); }
+.s-queued, .s-cancelled, .s-resolved { color: var(--idle); }
 .s-running { color: var(--accent); }
 .s-review, .s-pre_review { color: var(--warn); }
 .s-needs_input { color: var(--ask); }
@@ -79,6 +79,7 @@
 .badge[data-status="merged"], .badge.s-merged { background: var(--ok-soft); color: var(--ok); }
 .badge[data-status="failed"], .badge.s-failed { background: var(--bad-soft); color: var(--bad); }
 .badge[data-status="cancelled"], .badge.s-cancelled { background: var(--idle-soft); color: var(--idle); }
+.badge[data-status="resolved"], .badge.s-resolved { background: var(--idle-soft); color: var(--idle); }
 .badge[data-status]::before {
   content: ""; width: 6px; height: 6px; flex: none; border-radius: var(--r-full);
   background: currentColor;
