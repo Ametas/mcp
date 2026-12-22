@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+// Opens pages in headless Chromium and reports in text what is broken, for
+// agents that cannot look at a screenshot. `ui-check --help` lists the options.
+"use strict";
+const { chromium } = require("playwright");
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+
+const HELP = `ui-check [options] URL...
+
+Opens every URL in headless Chromium at each width and prints what is broken:
+page errors, failed requests, horizontal overflow, covered or unnamed controls.
+Exit code: 0 clean, 1 problems found, 2 wrong usage or the page did not open.
+
+  --serve DIR        serve DIR on a free port; URLs are then paths, e.g. /index.html#/a
+  --widths 1440,390  window widths in px (this is the default); below 700 it is a phone
+  --wait-for CSS     wait until the element is visible (default: network idle, at most 3 s)
+  --click CSS        click after loading; repeat for several clicks, in order
+  --eval JS          evaluate an expression on the page and print the result as JSON
+  --tree             print the page as an accessibility tree (roles, names, states)
+  --shots DIR        save full-page screenshots, e.g. .cluster/shots
+
+For longer scenarios write a script: const { chromium } = require("playwright");
+chromium.launch() needs no options. Keep such scripts in .cluster/, they are not committed.`;
+
+function usage(message) {
+  console.error(message ? `ui-check: ${message}\n\n${HELP}` : HELP);
+  process.exit(message ? 2 : 0);
+}
+
+const opt = { serve: null, widths: [1440, 390], waitFor: null, clicks: [], evals: [], tree: false, shots: null, urls: [] };
+const args = process.argv.slice(2);
+while (args.length) {
+  const a = args.shift();
+  const value = () => args.length ? args.shift() : usage(`${a} needs a value`);
+  if (a === "-h" || a === "--help") usage();
+  else if (a === "--serve") opt.serve = value();
+  else if (a === "--widths") opt.widths = value().split(",").map(Number);
+  else if (a === "--wait-for") opt.waitFor = value();
+  else if (a === "--click") opt.clicks.push(value());
+  else if (a === "--eval") opt.evals.push(value());
+  else if (a === "--tree") opt.tree = true;
+  else if (a === "--shots") opt.shots = value();
+  else if (a.startsWith("--")) usage(`unknown option ${a}`);
+  else opt.urls.push(a);
+}
+if (!opt.urls.length) usage("no URL");
+if (!opt.widths.every(w => w >= 200 && w <= 4000)) usage("--widths: numbers from 200 to 4000");
+
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2" };
+function contentType(file) {
+  const type = TYPES[path.extname(file)] || "application/octet-stream";
+  return /text|json|svg/.test(type) ? `${type}; charset=utf-8` : type;
+}
+function serve(dir) {
+  const root = path.resolve(dir);
+  const server = http.createServer((req, res) => {
+    let file;
+    try { file = path.join(root, decodeURIComponent(new URL(req.url, "http://x").pathname)); } catch { file = ""; }
+    if (file !== root && !file.startsWith(root + path.sep)) { res.writeHead(404); return res.end(); }
+    if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, "index.html");
+    fs.readFile(file, (err, body) => {
+      if (err) { res.writeHead(404); return res.end("not found"); }
+      res.writeHead(200, { "content-type": contentType(file) });
+      res.end(body);
+    });
+  });
+  return new Promise(done => server.listen(0, "127.0.0.1", () => done(server)));
+}
+
+// Runs in the page.
+function inspect() {
+  const visible = e => {
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && (e.checkVisibility ? e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) : true);
+  };
+  const label = e => {
+    const id = e.id ? `#${e.id}` : "";
+    const cls = typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\s+/).slice(0, 3).join(".") : "";
+    const text = (e.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40);
+    return `${e.tagName.toLowerCase()}${id}${cls}${text ? ` "${text}"` : ""}`;
+  };
+  const doc = document.documentElement;
+  const overflow = doc.scrollWidth - doc.clientWidth;
+  const wide = [];
+  if (overflow > 0) {
+    for (const e of document.body.querySelectorAll("*")) {
+      const r = e.getBoundingClientRect();
+      if (!visible(e) || r.right <= doc.clientWidth + 1) continue;
+      // An element inside a scroll container does not widen the page.
+      let inner = false;
+      for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
+        if (getComputedStyle(p).overflowX !== "visible") { inner = true; break; }
+      }
+      if (inner || [...e.children].some(c => c.getBoundingClientRect().right > doc.clientWidth + 1)) continue;
+      wide.push(`${label(e)}: right edge ${Math.round(r.right)} of ${doc.clientWidth} px`);
+    }
+  }
+  const unnamed = [], covered = [], small = [];
+  for (const e of document.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=tab], [role=switch]')) {
+    if (!visible(e) || e.closest("[inert], [aria-hidden=true]")) continue;
+    const name = (e.textContent || "").trim() || e.getAttribute("aria-label") || e.getAttribute("aria-labelledby") || e.title || e.placeholder || (e.labels && e.labels.length) || (e.type === "submit" && e.value) || e.querySelector("img[alt]:not([alt=''])");
+    if (!name || e.tagName === "SELECT" && !(e.labels?.length || e.getAttribute("aria-label") || e.getAttribute("aria-labelledby"))) unnamed.push(label(e));
+    const r = e.getBoundingClientRect();
+    if (innerWidth < 700 && e.type !== "checkbox" && e.type !== "radio" && r.height < 24) small.push(`${label(e)}: ${Math.round(r.width)}x${Math.round(r.height)} px`);
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+    const top = document.elementFromPoint(x, y);
+    if (top && !e.contains(top) && !top.contains(e) && ![...(e.labels || [])].some(l => l.contains(top))) covered.push([label(top), label(e)]);
+  }
+  const viewport = !!document.querySelector("meta[name=viewport]");
+  return { title: document.title, viewport, overflow, wide, unnamed, covered, small, empty: !document.body.innerText.trim() };
+}
+
+const list = (name, items, max = 8) => {
+  if (!items.length) return;
+  const unique = [...new Set(items)];
+  console.log(`  ${name}:`);
+  for (const i of unique.slice(0, max)) console.log(`    - ${i.slice(0, 400)}`);
+  if (unique.length > max) console.log(`    … and ${unique.length - max} more`);
+};
+
+(async () => {
+  const server = opt.serve ? await serve(opt.serve) : null;
+  const base = server ? `http://127.0.0.1:${server.address().port}` : "";
+  const browser = await chromium.launch();
+  let bad = false, broken = false;
+  for (const url of opt.urls) {
+    for (const width of opt.widths) {
+      const phone = width < 700;
+      const context = await browser.newContext({ viewport: { width, height: phone ? 800 : 900 }, isMobile: phone, hasTouch: phone });
+      const page = await context.newPage();
+      page.setDefaultTimeout(5000);
+      const errors = [], failed = [];
+      page.on("pageerror", e => errors.push(String(e.stack || e.message).split("\n").slice(0, 2).join(" ")));
+      page.on("console", m => { if (m.type() === "error" && !m.text().startsWith("Failed to load resource")) errors.push(`console: ${m.text()}`); });
+      page.on("response", r => { if (r.status() >= 400 && !r.url().endsWith("/favicon.ico")) failed.push(`${r.status()} ${r.request().method()} ${r.url()}`); });
+      page.on("requestfailed", r => r.failure()?.errorText !== "net::ERR_ABORTED" && failed.push(`${r.failure()?.errorText} ${r.url()}`));
+      console.log(`== ${url} @ ${width}px`);
+      try {
+        await page.goto(base ? base + (url.startsWith("/") ? url : `/${url}`) : url, { waitUntil: "load", timeout: 20000 });
+        if (opt.waitFor) await page.locator(opt.waitFor).first().waitFor({ state: "visible" });
+        else await page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
+        for (const selector of opt.clicks) {
+          await page.locator(selector).first().click();
+          await page.waitForTimeout(400);
+        }
+        const r = await page.evaluate(inspect);
+        console.log(`  title: ${r.title || "(none)"}`);
+        if (phone && !r.viewport) console.log("  no <meta name=viewport>: phones lay the page out 980 px wide");
+        if (r.empty) console.log("  the page shows no text");
+        list("page errors", errors);
+        list("failed requests", failed);
+        if (r.overflow > 0) {
+          console.log(`  horizontal overflow: ${r.overflow} px`);
+          list("too wide", r.wide);
+        }
+        list("controls without a name", r.unnamed);
+        const covers = new Map();
+        for (const [top, control] of r.covered) covers.set(top, [...(covers.get(top) || []), control]);
+        list("covered controls (on purpose under an open dialog)", [...covers].map(([top, controls]) =>
+          `${top} covers ${controls.slice(0, 3).join(", ")}${controls.length > 3 ? ` and ${controls.length - 3} more` : ""}`));
+        list("small touch targets", r.small);
+        for (const js of opt.evals) console.log(`  eval: ${JSON.stringify(await page.evaluate(js))}`);
+        if (opt.tree) {
+          const tree = (await page.locator("body").ariaSnapshot()).split("\n");
+          console.log(tree.slice(0, 150).map(l => `  | ${l}`).join("\n"));
+          if (tree.length > 150) console.log(`  … ${tree.length - 150} more lines`);
+        }
+        if (errors.length || failed.length || r.overflow > 0 || r.unnamed.length || r.empty) bad = true;
+        else console.log("  ok");
+      } catch (e) {
+        broken = true;
+        list("page errors", errors);
+        list("failed requests", failed);
+        console.log(`  FAILED: ${String(e.message).split("\n").slice(0, 3).join(" ")}`);
+      }
+      if (opt.shots) {
+        fs.mkdirSync(opt.shots, { recursive: true });
+        const file = path.join(opt.shots, `${url.replace(/^https?:\/\//, "").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || "index"}-${width}.png`);
+        await page.screenshot({ path: file, fullPage: true }).then(() => console.log(`  screenshot: ${file}`), () => {});
+      }
+      await context.close();
+    }
+  }
+  await browser.close();
+  server?.close();
+  process.exit(broken ? 2 : bad ? 1 : 0);
+})().catch(e => { console.error(`ui-check: ${e.message}`); process.exit(2); });

@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 const BASE_DOCKERFILE: &str = include_str!("../../../docker/agent/Dockerfile");
 const BASE_OPENCODE_JSON: &str = include_str!("../../../docker/agent/opencode.json");
+const BASE_UI_CHECK: &str = include_str!("../../../docker/agent/ui-check");
 
 /// Prints `name: version` for common tools present in the image.
 const PROBE: &str = r#"for t in git node npm pnpm yarn bun python3 pip3 uv go rustc cargo java mvn gradle dotnet php composer ruby gcc g++ make cmake psql sqlite3 docker; do
@@ -239,7 +240,7 @@ impl Images {
             docker: docker.to_string(),
             timeout,
             workdir: workdir.join(".images"),
-            base_hash: sha(&[BASE_DOCKERFILE, BASE_OPENCODE_JSON]),
+            base_hash: sha(&[BASE_DOCKERFILE, BASE_OPENCODE_JSON, BASE_UI_CHECK]),
             entries: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             builds: tokio::sync::Semaphore::new(1),
@@ -488,6 +489,7 @@ impl Images {
                 &[
                     ("Dockerfile", BASE_DOCKERFILE),
                     ("opencode.json", BASE_OPENCODE_JSON),
+                    ("ui-check", BASE_UI_CHECK),
                 ],
             )?;
             let base_log = self.log_path(&format!("base-{}", self.base_hash));
