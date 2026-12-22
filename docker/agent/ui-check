@@ -97,20 +97,22 @@ function inspect() {
       wide.push(`${label(e)}: right edge ${Math.round(r.right)} of ${doc.clientWidth} px`);
     }
   }
-  const unnamed = [], covered = [], small = [];
+  const unnamed = [], covered = [], small = [], stretched = [];
   for (const e of document.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=tab], [role=switch]')) {
     if (!visible(e) || e.closest("[inert], [aria-hidden=true]")) continue;
     const name = (e.textContent || "").trim() || e.getAttribute("aria-label") || e.getAttribute("aria-labelledby") || e.title || e.placeholder || (e.labels && e.labels.length) || (e.type === "submit" && e.value) || e.querySelector("img[alt]:not([alt=''])");
     if (!name || e.tagName === "SELECT" && !(e.labels?.length || e.getAttribute("aria-label") || e.getAttribute("aria-labelledby"))) unnamed.push(label(e));
     const r = e.getBoundingClientRect();
     if (innerWidth < 700 && e.type !== "checkbox" && e.type !== "radio" && r.height < 24) small.push(`${label(e)}: ${Math.round(r.width)}x${Math.round(r.height)} px`);
+    // A width meant for text fields moves the box away from its text.
+    if ((e.type === "checkbox" || e.type === "radio") && r.width > 2.5 * r.height) stretched.push(`${label(e)}[name=${e.name}]: ${Math.round(r.width)}x${Math.round(r.height)} px`);
     const x = r.left + r.width / 2, y = r.top + r.height / 2;
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
     const top = document.elementFromPoint(x, y);
     if (top && !e.contains(top) && !top.contains(e) && ![...(e.labels || [])].some(l => l.contains(top))) covered.push([label(top), label(e)]);
   }
   const viewport = !!document.querySelector("meta[name=viewport]");
-  return { title: document.title, viewport, overflow, wide, unnamed, covered, small, empty: !document.body.innerText.trim() };
+  return { title: document.title, viewport, overflow, wide, unnamed, covered, small, stretched, empty: !document.body.innerText.trim() };
 }
 
 const list = (name, items, max = 8) => {
@@ -157,6 +159,7 @@ const list = (name, items, max = 8) => {
           list("too wide", r.wide);
         }
         list("controls without a name", r.unnamed);
+        list("stretched checkboxes or radios (the box is far from its text)", r.stretched);
         const covers = new Map();
         for (const [top, control] of r.covered) covers.set(top, [...(covers.get(top) || []), control]);
         list("covered controls (on purpose under an open dialog)", [...covers].map(([top, controls]) =>
@@ -168,7 +171,7 @@ const list = (name, items, max = 8) => {
           console.log(tree.slice(0, 150).map(l => `  | ${l}`).join("\n"));
           if (tree.length > 150) console.log(`  … ${tree.length - 150} more lines`);
         }
-        if (errors.length || failed.length || r.overflow > 0 || r.unnamed.length || r.empty) bad = true;
+        if (errors.length || failed.length || r.overflow > 0 || r.unnamed.length || r.stretched.length || r.empty) bad = true;
         else console.log("  ok");
       } catch (e) {
         broken = true;
