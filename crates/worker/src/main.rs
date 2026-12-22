@@ -260,6 +260,7 @@ impl Worker {
                 role: self.cfg.role,
                 instance: self.instance.clone(),
                 answers: true,
+                builtin: false,
             })
             .send()
             .await?;

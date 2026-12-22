@@ -679,6 +679,7 @@ mod tests {
             instance: String::new(),
             role,
             answers: true,
+            builtin: false,
         };
         assert!(db::claim(&db, "reviewer", 90).await?.is_none());
         let coder = req(WorkerRole::Coder, "coder");
@@ -853,10 +854,12 @@ mod tests {
             role: WorkerRole::Reviewer,
             instance: String::new(),
             answers: false,
+            builtin: false,
         };
         assert!(claim(&db, &old, 90, 45).await?.is_none());
         let new = ClaimRequest {
             answers: true,
+            builtin: false,
             ..old
         };
         let job = claim(&db, &new, 90, 45).await?.unwrap();
@@ -906,6 +909,7 @@ mod tests {
             role: WorkerRole::Reviewer,
             instance: String::new(),
             answers: true,
+            builtin: false,
         };
         let job = claim(&db, &new, 90, 45).await?.unwrap();
         finish(
