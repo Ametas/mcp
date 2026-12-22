@@ -507,6 +507,73 @@ impl AppState {
         }
         Ok(())
     }
+
+    /// Closes a task without merging it. Returns a warning when the PR could
+    /// not be commented or closed (the task stays resolved).
+    pub async fn resolve(
+        &self,
+        id: i64,
+        resolution: &str,
+        note: Option<&str>,
+        commit: Option<&str>,
+        close_pr: bool,
+    ) -> Result<Option<String>> {
+        validate_resolution(resolution, commit, note)?;
+        let Some(before) = db::resolve(&self.db, id, resolution, note, commit).await? else {
+            let status = db::get_task(&self.db, id)
+                .await?
+                .map(|t| t.status)
+                .unwrap_or_else(|| "нет такой задачи".into());
+            bail!(
+                "задачу {id} нельзя закрыть с итогом: статус {status}; \
+                 из queued, running и pre_review сначала отмени (cancel_task), \
+                 merged и resolved уже закрыты"
+            );
+        };
+        if !close_pr || before.status == "cancelled" {
+            return Ok(None);
+        }
+        let Some(pr) = before.pr_number else {
+            return Ok(None);
+        };
+        let text = db::resolution_text(resolution, note, commit);
+        let mut warnings = Vec::new();
+        if let Err(e) = self.gh.comment(&before.repo, pr, &text).await {
+            tracing::warn!(task = id, "comment PR: {e:#}");
+            warnings.push(format!("комментарий в PR #{pr} не оставлен: {e:#}"));
+        }
+        if let Err(e) = self.gh.close_pr(&before.repo, pr).await {
+            tracing::warn!(task = id, "close PR: {e:#}");
+            warnings.push(format!("PR #{pr} не закрыт: {e:#}"));
+        }
+        Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
+    }
+}
+
+/// Checks the `resolve_task` arguments: the resolution, the commit (hex, only
+/// with `integrated`) and the note length.
+pub fn validate_resolution(
+    resolution: &str,
+    commit: Option<&str>,
+    note: Option<&str>,
+) -> Result<()> {
+    if !matches!(resolution, "integrated" | "superseded" | "rejected") {
+        bail!("resolution должен быть integrated, superseded или rejected, а не {resolution}");
+    }
+    if let Some(c) = commit {
+        if resolution != "integrated" {
+            bail!("commit передаётся только с resolution: integrated");
+        }
+        if !(7..=40).contains(&c.len()) || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("commit должен быть от 7 до 40 шестнадцатеричных символов, а не {c}");
+        }
+    }
+    if let Some(n) = note
+        && n.chars().count() > 1000
+    {
+        bail!("note длиннее 1000 символов ({})", n.chars().count());
+    }
+    Ok(())
 }
 
 /// The report's line about the task's reasoning effort, or `None` when the task
@@ -1060,6 +1127,9 @@ mod tests {
             memory_request_mb: None,
             cpus_request: None,
             memory_peak_mb: None,
+            resolution: None,
+            resolution_note: None,
+            resolution_commit: None,
         };
         let r = Report {
             task_id: 1,
@@ -1086,6 +1156,29 @@ mod tests {
         };
         let md = report_markdown(&task, &r, "$", None);
         assert!(md.contains("Синхронизация с базовой веткой: conflicts: a.rs, b.rs"));
+    }
+
+    #[test]
+    fn validate_resolution_checks_arguments() {
+        use super::validate_resolution;
+        assert!(validate_resolution("integrated", Some("27fe1a9"), Some("взял кусок")).is_ok());
+        assert!(validate_resolution("superseded", None, None).is_ok());
+        assert!(validate_resolution("rejected", None, None).is_ok());
+        assert!(validate_resolution("done", None, None).is_err());
+        assert!(validate_resolution("rejected", Some("27fe1a9"), None).is_err());
+        assert!(validate_resolution("superseded", Some("27fe1a9"), None).is_err());
+        assert!(validate_resolution("integrated", None, None).is_ok());
+        assert_eq!(
+            db::resolution_text("integrated", Some("частями"), None),
+            "использовано — частями"
+        );
+        assert!(validate_resolution("integrated", Some("27fe1a"), None).is_err());
+        assert!(validate_resolution("integrated", Some("zzzzzzz"), None).is_err());
+        assert!(validate_resolution("integrated", Some("27fe1a9xyz"), None).is_err());
+        let long = "я".repeat(1001);
+        assert!(validate_resolution("superseded", None, Some(&long)).is_err());
+        let ok = "я".repeat(1000);
+        assert!(validate_resolution("superseded", None, Some(&ok)).is_ok());
     }
 
     #[test]
@@ -1132,6 +1225,9 @@ mod tests {
             memory_request_mb: None,
             cpus_request: None,
             memory_peak_mb: None,
+            resolution: None,
+            resolution_note: None,
+            resolution_commit: None,
         };
         let mut r = Report {
             task_id: 1,

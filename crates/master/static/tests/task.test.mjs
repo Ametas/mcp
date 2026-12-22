@@ -172,3 +172,18 @@ test("taskTabs: selected falls back to overview when its tab disappears", () => 
   assert.equal(taskTabs({ report: {} }, "spec").selected, "spec");
   assert.equal(taskTabs({}, null).selected, "overview");
 });
+
+test("taskSteps: resolved ends with the resolution step and label", () => {
+  for (const [res, label, state] of [
+    ["integrated", "Использовано", "resolved"],
+    ["superseded", "Заменено", "superseded"],
+    ["rejected", "Отклонено", "rejected"],
+  ]) {
+    const s = taskSteps({ status: "resolved", resolution: res, reviews: [] });
+    const last = s[s.length - 1];
+    assert.equal(last.id, "merged");
+    assert.equal(last.label, label);
+    assert.equal(last.state, state);
+    assert.equal(states(s).review, "done");
+  }
+});

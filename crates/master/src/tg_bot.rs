@@ -1,7 +1,7 @@
 //! Telegram bot: one live anchor message per chat and finish notices.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -340,6 +340,7 @@ struct TransitionTask {
 struct PendingNotice {
     id: i64,
     chat_id: i64,
+    task_id: i64,
     html: String,
 }
 
@@ -611,11 +612,50 @@ impl Bot {
             self.delete_msg_retry(chat_id, message_id).await
         };
         match res {
-            Ok(()) => self.answer_cb(&cb.id, None, Some(chat_id)).await,
+            Ok(()) => {
+                if let Err(e) = self.forget_notice(chat_id, message_id).await {
+                    tracing::warn!("telegram bot: forgetting notice in chat {chat_id}: {e}");
+                }
+                self.answer_cb(&cb.id, None, Some(chat_id)).await
+            }
             Err(e) => {
+                if is_permanent_api_error(&e)
+                    && let Err(e) = self.forget_notice(chat_id, message_id).await
+                {
+                    tracing::warn!("telegram bot: forgetting notice in chat {chat_id}: {e}");
+                }
                 tracing::warn!("telegram bot: deleting notice in chat {chat_id}: {e}");
                 self.answer_cb(&cb.id, Some(HIDE_OLD_TEXT), Some(chat_id))
                     .await;
+            }
+        }
+    }
+
+    async fn forget_notice(&self, chat_id: i64, message_id: i64) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM tg_sent_notices WHERE chat_id = $1 AND message_id = $2")
+            .bind(chat_id)
+            .bind(message_id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_notice(&self, chat_id: i64, message_id: i64) -> sqlx::Result<bool> {
+        match self.delete_msg(chat_id, message_id).await {
+            Ok(()) => {
+                self.forget_notice(chat_id, message_id).await?;
+                Ok(true)
+            }
+            Err(e) if is_permanent_api_error(&e) => {
+                self.forget_notice(chat_id, message_id).await?;
+                Ok(true)
+            }
+            Err(CallError::RateLimited) => Ok(false),
+            Err(e) => {
+                if matches!(e, CallError::Transport(_)) {
+                    tracing::warn!("telegram bot: deleting notice in chat {chat_id}: {e}");
+                }
+                Ok(false)
             }
         }
     }
@@ -645,6 +685,9 @@ impl Bot {
         if let Err(e) = self.deliver_pending_notices().await {
             tracing::warn!("telegram bot: delivering notices: {e}");
         }
+        if let Err(e) = self.delete_expired_notices().await {
+            tracing::warn!("telegram bot: deleting expired notices: {e}");
+        }
     }
 
     async fn build_anchor_data(&self) -> sqlx::Result<AnchorData> {
@@ -659,11 +702,10 @@ impl Bot {
         let agents_total: i64 = workers.iter().map(|w| i64::from(w.slots_total)).sum();
 
         let mut active = Vec::new();
-        for status in ["queued", "running", "pre_review", "review"] {
+        for status in ["queued", "running", "pre_review", "review", "needs_input"] {
             active.extend(db::list_tasks(&self.db, Some(status), 25).await?);
         }
         active.sort_by_key(|t| std::cmp::Reverse(t.id));
-        active.truncate(25);
         let pre_ids: Vec<i64> = active
             .iter()
             .filter(|t| t.status == "pre_review")
@@ -703,10 +745,11 @@ impl Bot {
                 }
             })
             .collect();
+        let active = order_active_tasks(active);
 
         let recent_rows: Vec<(i64, String, String)> = sqlx::query_as(
             "SELECT id, title, status FROM tasks \
-             WHERE status IN ('merged', 'failed', 'cancelled') \
+             WHERE status IN ('merged', 'failed', 'cancelled', 'resolved') \
              ORDER BY finished_at DESC NULLS LAST, id DESC LIMIT 5",
         )
         .fetch_all(&self.db)
@@ -911,7 +954,7 @@ impl Bot {
 
     async fn deliver_pending_notices(&self) -> sqlx::Result<()> {
         let rows: Vec<PendingNotice> =
-            sqlx::query_as("SELECT id, chat_id, html FROM tg_pending_notices ORDER BY id")
+            sqlx::query_as("SELECT id, task_id, chat_id, html FROM tg_pending_notices ORDER BY id")
                 .fetch_all(&self.db)
                 .await?;
         for row in rows {
@@ -932,11 +975,39 @@ impl Bot {
                     .await
             };
             match res {
-                Ok(_) => {
+                Ok(message_id) => {
+                    let mut tx = self.db.begin().await?;
+                    sqlx::query(
+                        "INSERT INTO tg_sent_notices (chat_id, message_id, task_id) \
+                         VALUES ($1,$2,$3)",
+                    )
+                    .bind(row.chat_id)
+                    .bind(message_id)
+                    .bind(row.task_id)
+                    .execute(&mut *tx)
+                    .await?;
                     sqlx::query("DELETE FROM tg_pending_notices WHERE id = $1")
                         .bind(row.id)
-                        .execute(&self.db)
+                        .execute(&mut *tx)
                         .await?;
+                    tx.commit().await?;
+                    let old_ids: Vec<i64> = sqlx::query_scalar(
+                        "SELECT message_id FROM tg_sent_notices \
+                         WHERE chat_id = $1 AND task_id = $2 AND message_id <> $3 \
+                         ORDER BY message_id",
+                    )
+                    .bind(row.chat_id)
+                    .bind(row.task_id)
+                    .bind(message_id)
+                    .fetch_all(&self.db)
+                    .await?;
+                    if !old_ids.is_empty() {
+                        let lock = self.chat_lock(row.chat_id);
+                        let _guard = lock.lock().await;
+                        for old_id in old_ids {
+                            self.remove_notice(row.chat_id, old_id).await?;
+                        }
+                    }
                 }
                 Err(CallError::RateLimited) => {}
                 Err(e) => {
@@ -948,6 +1019,37 @@ impl Bot {
                             .await?;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_expired_notices(&self) -> sqlx::Result<()> {
+        let ttl = crate::ui::notice_ttl_min(&self.db).await?;
+        sqlx::query("DELETE FROM tg_sent_notices WHERE sent_at < now() - interval '48 hours'")
+            .execute(&self.db)
+            .await?;
+        if ttl <= 0 {
+            return Ok(());
+        }
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT chat_id, message_id FROM tg_sent_notices \
+             WHERE chat_id = ANY($1) AND sent_at <= now() - make_interval(mins => $2::int) \
+             ORDER BY sent_at LIMIT 50",
+        )
+        .bind(self.allowed.as_slice())
+        .bind(ttl)
+        .fetch_all(&self.db)
+        .await?;
+        let mut failed = HashSet::new();
+        for (chat_id, message_id) in rows {
+            if failed.contains(&chat_id) {
+                continue;
+            }
+            let lock = self.chat_lock(chat_id);
+            let _guard = lock.lock().await;
+            if !self.remove_notice(chat_id, message_id).await? {
+                failed.insert(chat_id);
             }
         }
         Ok(())
@@ -1183,6 +1285,7 @@ pub fn status_label(status: &str) -> &str {
         "failed" => "ошибка",
         "needs_input" => "вопрос",
         "cancelled" => "отменено",
+        "resolved" => "закрыта",
         other => other,
     }
 }
@@ -1224,6 +1327,20 @@ fn fmt_duration(secs: u64) -> String {
     }
 }
 
+fn active_rank(status: &str) -> u8 {
+    match status {
+        "needs_input" => 0,
+        "review" => 1,
+        _ => 2,
+    }
+}
+
+fn order_active_tasks(mut tasks: Vec<AnchorTask>) -> Vec<AnchorTask> {
+    tasks.sort_by_key(|t| active_rank(&t.status));
+    tasks.truncate(25);
+    tasks
+}
+
 pub fn render_anchor(data: &AnchorData) -> String {
     let mut s = String::new();
     s.push_str("<h3>Кластер</h3>\n");
@@ -1235,7 +1352,8 @@ pub fn render_anchor(data: &AnchorData) -> String {
         s.push_str("<p>Активных задач нет</p>\n");
     } else {
         s.push_str("<table bordered striped compact><tr><th>#</th><th>Задача</th><th>Статус</th><th>Воркер</th><th>Ход</th></tr>");
-        for t in data.active.iter().take(25) {
+        let active = order_active_tasks(data.active.clone());
+        for t in &active {
             let progress = if t.status == "running" {
                 let phase = t
                     .phase
@@ -1424,6 +1542,8 @@ fn hide_keyboard() -> Value {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 21, hour, minute, 0).unwrap()
@@ -1441,6 +1561,12 @@ mod tests {
     }
 
     #[test]
+    fn resolved_is_labeled_closed_and_sends_no_notice() {
+        assert_eq!(status_label("resolved"), "закрыта");
+        assert!(!notify_status("resolved"));
+    }
+
+    #[test]
     fn needs_input_is_labeled_as_question_and_notifies() {
         assert_eq!(status_label("needs_input"), "вопрос");
         assert!(notify_status("needs_input"));
@@ -1449,6 +1575,43 @@ mod tests {
         stored.insert(1, ("running".to_string(), 1));
         let plan = plan_transitions(&tasks, &stored, false);
         assert_eq!(plan.notices, vec![1]);
+    }
+
+    #[test]
+    fn anchor_orders_waiting_tasks_first_and_cuts_at_25() {
+        let tasks = vec![
+            task(1, "run", "running"),
+            task(2, "review", "review"),
+            task(3, "question", "needs_input"),
+            task(4, "queued", "queued"),
+            task(5, "review2", "review"),
+        ];
+        let ordered = order_active_tasks(tasks);
+        assert_eq!(
+            ordered.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![3, 2, 5, 1, 4]
+        );
+        let many: Vec<_> = (0..30)
+            .map(|i| task(i, "x", if i == 29 { "needs_input" } else { "queued" }))
+            .collect();
+        let ordered = order_active_tasks(many);
+        assert_eq!(ordered.len(), 25);
+        assert_eq!(ordered[0].id, 29);
+    }
+
+    #[test]
+    fn anchor_shows_needs_input_as_question() {
+        let data = AnchorData {
+            workers_online: 1,
+            workers_total: 1,
+            agents_busy: 0,
+            agents_total: 1,
+            active: vec![task(7, "Wait", "needs_input")],
+            recent: vec![],
+            now: at(12, 34),
+        };
+        let html = render_anchor(&data);
+        assert!(html.contains("<td>вопрос</td>"));
     }
 
     #[test]
@@ -1712,6 +1875,206 @@ mod tests {
         assert!(msg.contains("400"));
         assert!(!msg.contains(token));
         assert!(!msg.contains("SECRET"));
+    }
+
+    struct TestTgState {
+        next_message_id: i64,
+        delete_errors: HashMap<i64, i64>,
+    }
+
+    async fn spawn_telegram_server(
+        state: Arc<StdMutex<TestTgState>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut content_len = 0usize;
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body: Value = serde_json::from_slice(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .unwrap_or(Value::Null);
+                    let first = head.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let method = path.rsplit('/').next().unwrap_or("");
+                    let (status, response) = {
+                        let mut st = state.lock().unwrap();
+                        match method {
+                            "sendRichMessage" => {
+                                let id = st.next_message_id;
+                                st.next_message_id += 1;
+                                ("200 OK", json!({"ok": true, "result": {"message_id": id}}))
+                            }
+                            "deleteMessage" => {
+                                let mid =
+                                    body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                                match st.delete_errors.get(&mid).copied() {
+                                    Some(400) => (
+                                        "400 Bad Request",
+                                        json!({"ok": false, "error_code": 400,
+                                            "description": "Bad Request: message to delete not found"}),
+                                    ),
+                                    Some(429) => (
+                                        "429 Too Many Requests",
+                                        json!({"ok": false, "error_code": 429,
+                                            "description": "Too Many Requests",
+                                            "parameters": {"retry_after": 1}}),
+                                    ),
+                                    _ => ("200 OK", json!({"ok": true, "result": true})),
+                                }
+                            }
+                            _ => ("200 OK", json!({"ok": true, "result": true})),
+                        }
+                    };
+                    let body = response.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn test_bot(db: &crate::db::Db, base: String, allowed: Vec<i64>) -> Bot {
+        Bot {
+            db: db.clone(),
+            api: TelegramApi::new(base, "token".into(), reqwest::Client::new()),
+            allowed,
+            currency: "$".into(),
+            offline_sec: 300,
+            locks: StdMutex::new(HashMap::new()),
+            rate_until: StdMutex::new(HashMap::new()),
+            last_edit_attempt: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn notices_expire_replace_and_handle_delete_errors(
+        db: crate::db::Db,
+    ) -> sqlx::Result<()> {
+        let state = Arc::new(StdMutex::new(TestTgState {
+            next_message_id: 1000,
+            delete_errors: HashMap::from([(3, 400), (4, 429)]),
+        }));
+        let (base, handle) = spawn_telegram_server(Arc::clone(&state)).await;
+        let bot = test_bot(&db, base, vec![101, 102, 103, 104, 105]);
+        crate::ui::save_notice_ttl(&db, 60).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO tg_sent_notices (chat_id, message_id, task_id, sent_at) \
+             VALUES (101, 1, 10, now() - interval '2 hours')",
+        )
+        .execute(&db)
+        .await?;
+        bot.delete_expired_notices().await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tg_sent_notices WHERE chat_id = 101")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, 0);
+
+        sqlx::query(
+            "INSERT INTO tg_sent_notices (chat_id, message_id, task_id) VALUES (102, 2, 10)",
+        )
+        .execute(&db)
+        .await?;
+        bot.delete_expired_notices().await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tg_sent_notices WHERE chat_id = 102")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, 1);
+
+        for html in ["<p>first</p>", "<p>second</p>"] {
+            sqlx::query(
+                "INSERT INTO tg_pending_notices (task_id, iteration, status, chat_id, html) \
+                 VALUES (20, 1, 'review', 103, $1)",
+            )
+            .bind(html)
+            .execute(&db)
+            .await?;
+            bot.deliver_pending_notices().await?;
+        }
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT message_id FROM tg_sent_notices WHERE chat_id = 103 AND task_id = 20",
+        )
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(rows, vec![1001]);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tg_pending_notices WHERE chat_id = 103")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(pending, 0);
+
+        sqlx::query(
+            "INSERT INTO tg_sent_notices (chat_id, message_id, task_id) VALUES (104, 3, 10)",
+        )
+        .execute(&db)
+        .await?;
+        assert!(bot.remove_notice(104, 3).await?);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tg_sent_notices WHERE chat_id = 104")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, 0);
+
+        sqlx::query(
+            "INSERT INTO tg_sent_notices (chat_id, message_id, task_id, sent_at) \
+             VALUES (105, 4, 10, now() - interval '2 hours')",
+        )
+        .execute(&db)
+        .await?;
+        bot.delete_expired_notices().await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tg_sent_notices WHERE chat_id = 105")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, 1);
+
+        handle.abort();
+        Ok(())
     }
 
     #[tokio::test]
