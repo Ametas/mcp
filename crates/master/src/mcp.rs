@@ -186,6 +186,31 @@ pub struct SubmitTask {
     /// Skip the spec check. Only for trivial edits or when the user asked; the
     /// skip is recorded.
     pub skip_spec_check: Option<bool>,
+    /// Groups related tasks, e.g. `anime-digest-dec22`. Use one id for all tasks of one piece of work, then pass it to wait_tasks, list_tasks and get_pending_actions instead of keeping task ids.
+    pub batch_id: Option<String>,
+}
+
+/// Validates an optional `batch_id`: empty means none, otherwise 1–64
+/// characters from `A-Z a-z 0-9 . _ : -`.
+fn parse_batch_id(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if v.len() > 64 {
+        return Err(err(format!(
+            "batch_id слишком длинный: {} символов, максимум 64",
+            v.len()
+        )));
+    }
+    if let Some(bad) = v
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-')))
+    {
+        return Err(err(format!(
+            "batch_id содержит недопустимый символ {bad:?}: можно буквы A-Z a-z, цифры 0-9 и . _ : -"
+        )));
+    }
+    Ok(Some(v.to_string()))
 }
 
 fn default_review() -> bool {
@@ -216,6 +241,10 @@ pub struct RebuildSandbox {
 pub struct ListTasks {
     /// queued, running, pre_review, review, merged, failed, needs_input, cancelled or resolved. Omit for all.
     pub status: Option<String>,
+    /// Repository as owner/name. Omit for all repositories.
+    pub repo: Option<String>,
+    /// Only tasks of this group, see submit_task.
+    pub batch_id: Option<String>,
     /// Default 20.
     pub limit: Option<i64>,
 }
@@ -224,12 +253,20 @@ pub struct ListTasks {
 pub struct GetPendingActions {
     /// Repository as owner/name. Omit for all repositories.
     pub repo: Option<String>,
+    /// Only tasks of this group, see submit_task.
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitTasks {
-    /// Tasks to wait for.
-    pub ids: Vec<i64>,
+    /// Tasks to wait for. Choose exactly one way: ids, or batch_id (with or without repo), or repo alone (all its active tasks).
+    pub ids: Option<Vec<i64>>,
+    /// Wait for all tasks of this group (newest first, at most 100), see submit_task.
+    pub batch_id: Option<String>,
+    /// Wait for all active tasks of this repository (owner/name). Omit together with ids and batch_id.
+    pub repo: Option<String>,
+    /// Tasks you already handled; they no longer end the wait. Without it `any` returns at once when one of the selected tasks is finished.
+    pub known: Option<Vec<i64>>,
     /// "any" (default): return as soon as one leaves queued/running/pre_review. "all": wait for all.
     pub until: Option<String>,
     /// Seconds to wait at most; capped by the server (a few minutes). Keep it below the client's tool-call timeout.
@@ -732,6 +769,7 @@ impl ClusterMcp {
         if p.title.trim().is_empty() || p.spec.trim().is_empty() {
             return Err(err("title и spec обязательны"));
         }
+        let batch_id = parse_batch_id(p.batch_id.as_deref()).map_err(err)?;
         let effort = match p.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
             None => None,
             Some(e @ ("low" | "medium" | "high" | "xhigh")) => Some(e.to_string()),
@@ -845,6 +883,7 @@ impl ClusterMcp {
                 review_enabled: p.review,
                 memory_request_mb,
                 cpus_request: p.cpus,
+                batch_id,
             },
         )
         .await
@@ -879,6 +918,9 @@ impl ClusterMcp {
                 "Задача #{} создана, ветка {}. Жди через wait_tasks.",
                 task.id, task.branch
             );
+            if let Some(b) = &task.batch_id {
+                text.push_str(&format!(" Группа: {b}."));
+            }
             if let Some(outcome) = &check_outcome {
                 match outcome {
                     CheckOutcome::Pass { notes } if !notes.is_empty() => {
@@ -902,16 +944,24 @@ impl ClusterMcp {
         }
     }
 
-    #[tool(description = "List tasks, newest first.")]
+    #[tool(description = "List tasks, newest first. Optional filters: status, repo, batch_id.")]
     async fn list_tasks(&self, Parameters(p): Parameters<ListTasks>) -> ToolResult {
         if let Some(s) = &p.status
             && TaskStatus::parse(s).is_none()
         {
             return Err(err(format!("неизвестный статус {s}")));
         }
-        let rows = db::list_tasks(
+        let repo = p.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        let batch_id = p
+            .batch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let rows = db::list_tasks_filtered(
             &self.st.db,
             p.status.as_deref(),
+            repo,
+            batch_id,
             p.limit.unwrap_or(20).clamp(1, 200),
         )
         .await
@@ -950,15 +1000,22 @@ impl ClusterMcp {
     #[tool(
         description = "What waits for your decision right now, computed from the tasks' state: questions, reviews, \
         failed CI, failed runs. Call it at the start of a session, after your context was compacted, and before you \
-        end your turn. Handle only tasks of your own project."
+        end your turn. Filter by repo and/or batch_id. Handle only tasks of your own project."
     )]
     async fn get_pending_actions(
         &self,
         Parameters(p): Parameters<GetPendingActions>,
     ) -> ToolResult {
         let repo = p.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
-        let rows = pending::waiting(&self.st.db, repo).await.map_err(err)?;
-        let running = db::active_task_count(&self.st.db, repo)
+        let batch_id = p
+            .batch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let rows = pending::waiting_filtered(&self.st.db, repo, batch_id)
+            .await
+            .map_err(err)?;
+        let running = db::active_task_count_filtered(&self.st.db, repo, batch_id)
             .await
             .map_err(err)?;
         let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
@@ -988,7 +1045,9 @@ impl ClusterMcp {
     }
 
     #[tool(
-        description = "Wait until tasks leave queued/running/pre_review (any or all of them). With MCP Tasks support it \
+        description = "Wait until tasks leave queued/running/pre_review (any or all of them). Choose one way to \
+        select tasks: ids, or batch_id (with or without repo), or repo alone (all its active tasks). \
+        Pass known with tasks you already handled so they no longer end the wait. With MCP Tasks support it \
         runs in the background until they finish (up to a few hours) and you are told when it is done; \
         otherwise it waits a few minutes at most, then call it again. Keep timeout_sec below the client's \
         tool-call timeout. Returns each task's status line."
@@ -999,7 +1058,11 @@ impl ClusterMcp {
         context: RequestContext<RoleServer>,
     ) -> ToolResult {
         // Blocking form, for clients without the Tasks extension (see call_tool).
-        let (ids, all) = wait_args(&p)?;
+        let (ids, all) = match wait_selection(&self.st.db, &p).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(text)) => return Ok(text),
+            Err(e) => return Err(e),
+        };
         let max = Duration::from_secs(self.st.cfg.max_wait_sec);
         let timeout = p
             .timeout_sec
@@ -1029,6 +1092,9 @@ impl ClusterMcp {
             .flatten();
         let mut s = String::new();
         let _ = writeln!(s, "#{} {} — {}", t.id, t.title, t.status);
+        if let Some(b) = &t.batch_id {
+            let _ = writeln!(s, "Группа: {b}");
+        }
         if t.status() == TaskStatus::Resolved
             && let Some(res) = &t.resolution
         {
@@ -1458,7 +1524,7 @@ impl ServerHandler for ClusterMcp {
         if !background {
             let tool = request.name.to_string();
             let args = request.arguments.clone().unwrap_or_default();
-            let skip = footer_skip_ids(&tool, &args);
+            let skip = footer_skip_ids_for(&self.st, &tool, &args).await;
             let tcc = ToolCallContext::new(self, request, context);
             let response = self.tool_router.call(tcc).await?;
             return Ok(match response {
@@ -1472,8 +1538,14 @@ impl ServerHandler for ClusterMcp {
             request.arguments.unwrap_or_default(),
         ))
         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let (ids, all) = match wait_args(&p) {
-            Ok(v) => v,
+        let (ids, all) = match wait_selection(&self.st.db, &p).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(text)) => {
+                let result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                return Ok(CallToolResponse::Complete(
+                    add_footer(&self.st, "wait_tasks", &[], result).await,
+                ));
+            }
             Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
         };
         let max = Duration::from_secs(self.st.cfg.max_task_wait_min * 60);
@@ -1549,17 +1621,138 @@ impl ServerHandler for ClusterMcp {
     }
 }
 
-/// Validated `wait_tasks` arguments.
-fn wait_args(p: &WaitTasks) -> Result<(Vec<i64>, bool), String> {
-    if p.ids.is_empty() {
-        return Err(err("ids пуст"));
-    }
+/// How `wait_tasks` picks its tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WaitSelect {
+    Ids(Vec<i64>),
+    Batch {
+        batch_id: String,
+        repo: Option<String>,
+    },
+    Repo(String),
+}
+
+/// Picks exactly one selection way for `wait_tasks` and validates `until`.
+/// `batch_id` may be combined with `repo`; `repo` alone selects all active
+/// tasks of the repository.
+fn wait_args(p: &WaitTasks) -> Result<(WaitSelect, bool), String> {
+    let repo = p
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    let batch_id = p
+        .batch_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string);
+    let ids = p.ids.clone().filter(|ids| !ids.is_empty());
+    let select = match (ids, batch_id, repo) {
+        (Some(ids), None, None) => WaitSelect::Ids(ids),
+        (None, Some(batch_id), repo) => WaitSelect::Batch { batch_id, repo },
+        (None, None, Some(repo)) => WaitSelect::Repo(repo),
+        (None, None, None) => {
+            return Err(err(
+                "выбери одно: ids, или batch_id (с repo или без), или repo без остальных",
+            ));
+        }
+        (Some(_), b, r) => {
+            let mut ways = vec!["ids"];
+            if b.is_some() {
+                ways.push("batch_id");
+            }
+            if r.is_some() {
+                ways.push("repo");
+            }
+            return Err(err(format!(
+                "несколько способов выбора сразу ({}): выбери одно — ids, batch_id (с repo или без) или repo без остальных",
+                ways.join(", ")
+            )));
+        }
+    };
     let all = match p.until.as_deref() {
         None | Some("any") => false,
         Some("all") => true,
         Some(o) => return Err(err(format!("until: any или all, а не {o}"))),
     };
-    Ok((p.ids.clone(), all))
+    Ok((select, all))
+}
+
+/// Result of resolving the `wait_tasks` selection: tasks to wait for, or an
+/// answer to return at once.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitPlan {
+    Wait(Vec<i64>),
+    Answer(String),
+}
+
+/// Pure part of the `wait_tasks` selection rules.
+fn plan_wait(
+    select: &WaitSelect,
+    ids: Vec<i64>,
+    known: &[i64],
+    statuses: &[(i64, String)],
+) -> Result<WaitPlan, String> {
+    let active = |id: i64| {
+        statuses
+            .iter()
+            .find(|(sid, _)| *sid == id)
+            .is_some_and(|(_, s)| TaskStatus::parse(s).is_some_and(TaskStatus::is_active))
+    };
+    if ids.is_empty() {
+        return match select {
+            WaitSelect::Batch { batch_id, .. } => {
+                Err(err(format!("в группе {batch_id} нет задач")))
+            }
+            WaitSelect::Repo(_) => Ok(WaitPlan::Answer("Активных задач нет.".to_string())),
+            WaitSelect::Ids(_) => Err(err("ids пуст")),
+        };
+    }
+    let mut selected = ids;
+    if matches!(select, WaitSelect::Batch { .. }) {
+        selected.retain(|id| active(*id));
+    }
+    let selected: Vec<i64> = selected
+        .into_iter()
+        .filter(|id| !known.contains(id) || active(*id))
+        .collect();
+    if selected.is_empty() {
+        return Ok(WaitPlan::Answer(
+            "Новых завершённых задач нет, активных тоже нет.".to_string(),
+        ));
+    }
+    Ok(WaitPlan::Wait(selected))
+}
+
+/// Resolves the selection of `wait_tasks` against the database. Shared by the
+/// blocking and the background forms.
+async fn wait_selection(
+    db: &db::Db,
+    p: &WaitTasks,
+) -> Result<Result<(Vec<i64>, bool), String>, String> {
+    let (select, all) = wait_args(p)?;
+    let ids = match &select {
+        WaitSelect::Ids(ids) => ids.clone(),
+        WaitSelect::Batch { batch_id, repo } => {
+            db::batch_task_ids(db, batch_id, repo.as_deref(), 100)
+                .await
+                .map_err(err)?
+        }
+        WaitSelect::Repo(repo) => db::active_repo_task_ids(db, repo, 100).await.map_err(err)?,
+    };
+    let statuses = if ids.is_empty() {
+        Vec::new()
+    } else {
+        db::statuses(db, &ids).await.map_err(err)?
+    };
+    let known = p.known.as_deref().unwrap_or_default();
+    match plan_wait(&select, ids, known, &statuses) {
+        Ok(WaitPlan::Wait(ids)) => Ok(Ok((ids, all))),
+        Ok(WaitPlan::Answer(text)) => Ok(Err(text)),
+        Err(e) => Err(e),
+    }
 }
 
 const PROGRESS_HEARTBEAT: Duration = Duration::from_secs(20);
@@ -1828,16 +2021,44 @@ const FOOTER_TOOLS: &[&str] = &[
 
 fn footer_skip_ids(tool: &str, args: &serde_json::Map<String, serde_json::Value>) -> Vec<i64> {
     if tool == "wait_tasks" {
-        return args
-            .get("ids")
-            .and_then(serde_json::Value::as_array)
-            .map(|ids| ids.iter().filter_map(serde_json::Value::as_i64).collect())
-            .unwrap_or_default();
+        let p: WaitTasks = match serde_json::from_value(serde_json::Value::Object(args.clone())) {
+            Ok(p) => p,
+            Err(_) => return Vec::new(),
+        };
+        return match wait_args(&p) {
+            Ok((WaitSelect::Ids(ids), _)) => ids,
+            _ => Vec::new(),
+        };
     }
     args.get("id")
         .and_then(serde_json::Value::as_i64)
         .into_iter()
         .collect()
+}
+
+/// The ids of the final `wait_tasks` selection for the reminder footer. Async
+/// because resolving a batch or repository selection needs the database.
+async fn footer_skip_ids_for(
+    st: &AppState,
+    tool: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<i64> {
+    if tool != "wait_tasks" {
+        return footer_skip_ids(tool, args);
+    }
+    let p: WaitTasks = match serde_json::from_value(serde_json::Value::Object(args.clone())) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let needs_db =
+        p.ids.as_ref().is_none_or(Vec::is_empty) || p.known.as_ref().is_some_and(|k| !k.is_empty());
+    if !needs_db {
+        return footer_skip_ids(tool, args);
+    }
+    match wait_selection(&st.db, &p).await {
+        Ok(Ok((ids, _))) => ids,
+        _ => Vec::new(),
+    }
 }
 
 async fn add_footer(
@@ -2154,9 +2375,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        ProgressTiming, ToolResult, check_sandbox_memory_fits, fenced_block, filter_diff,
-        forward_progress, instructions, model_key_effort_line, render_pending_actions,
-        render_sandbox, task_model_key, validate_resource_request, wait_with_progress_core,
+        ProgressTiming, ToolResult, WaitPlan, WaitSelect, WaitTasks, check_sandbox_memory_fits,
+        fenced_block, filter_diff, forward_progress, instructions, model_key_effort_line,
+        parse_batch_id, plan_wait, render_pending_actions, render_sandbox, task_model_key,
+        validate_resource_request, wait_args, wait_with_progress_core,
     };
 
     fn progress_token() -> ProgressToken {
@@ -2651,6 +2873,148 @@ manual_review → get_task, get_diff, затем merge_task, request_changes и�
         assert_eq!(
             render_pending_actions(&[], 3, now),
             "Решений не требуется. В работе: 3."
+        );
+    }
+
+    #[test]
+    fn batch_id_validation() {
+        assert_eq!(parse_batch_id(None), Ok(None));
+        assert_eq!(parse_batch_id(Some("")), Ok(None));
+        assert_eq!(parse_batch_id(Some("   ")), Ok(None));
+        assert_eq!(
+            parse_batch_id(Some("  anime-digest-dec22  ")),
+            Ok(Some("anime-digest-dec22".to_string()))
+        );
+        assert_eq!(
+            parse_batch_id(Some("A_z.0:9-")),
+            Ok(Some("A_z.0:9-".to_string()))
+        );
+        let long = "a".repeat(64);
+        assert_eq!(parse_batch_id(Some(&long)), Ok(Some(long)));
+        let too_long = "a".repeat(65);
+        assert!(parse_batch_id(Some(&too_long)).unwrap_err().contains("64"));
+        let bad = parse_batch_id(Some("bad group")).unwrap_err();
+        assert!(bad.contains("недопустимый символ"), "{bad}");
+        assert!(
+            parse_batch_id(Some("группа"))
+                .unwrap_err()
+                .contains("недопустимый символ")
+        );
+    }
+
+    #[test]
+    fn wait_selection_rules() {
+        let wait = |json: serde_json::Value| -> Result<(WaitSelect, bool), String> {
+            let p: WaitTasks = serde_json::from_value(json).unwrap();
+            wait_args(&p)
+        };
+        let ids = wait(serde_json::json!({ "ids": [1, 2] })).unwrap();
+        assert_eq!(ids, (WaitSelect::Ids(vec![1, 2]), false));
+        let batch = wait(serde_json::json!({ "batch_id": "g1" })).unwrap();
+        assert_eq!(
+            batch,
+            (
+                WaitSelect::Batch {
+                    batch_id: "g1".into(),
+                    repo: None
+                },
+                false
+            )
+        );
+        let batch_repo =
+            wait(serde_json::json!({ "batch_id": "g1", "repo": "a/b", "until": "all" })).unwrap();
+        assert_eq!(
+            batch_repo,
+            (
+                WaitSelect::Batch {
+                    batch_id: "g1".into(),
+                    repo: Some("a/b".into())
+                },
+                true
+            )
+        );
+        assert_eq!(
+            wait(serde_json::json!({ "repo": "a/b" })).unwrap(),
+            (WaitSelect::Repo("a/b".into()), false)
+        );
+        let two = wait(serde_json::json!({ "ids": [1], "batch_id": "g1" })).unwrap_err();
+        assert!(two.contains("ids") && two.contains("batch_id"), "{two}");
+        let two = wait(serde_json::json!({ "ids": [1], "repo": "a/b" })).unwrap_err();
+        assert!(two.contains("ids") && two.contains("repo"), "{two}");
+        let two = wait(serde_json::json!({ "batch_id": "g1", "repo": "a/b" })).is_ok();
+        assert!(two);
+        let three =
+            wait(serde_json::json!({ "ids": [1], "batch_id": "g1", "repo": "a/b" })).unwrap_err();
+        assert!(
+            three.contains("batch_id") && three.contains("repo"),
+            "{three}"
+        );
+        let none = wait(serde_json::json!({})).unwrap_err();
+        assert!(
+            none.contains("ids") && none.contains("batch_id") && none.contains("repo"),
+            "{none}"
+        );
+        let none = wait(serde_json::json!({ "ids": [] })).unwrap_err();
+        assert!(
+            none.contains("ids") && none.contains("batch_id") && none.contains("repo"),
+            "{none}"
+        );
+        let bad = wait(serde_json::json!({ "ids": [1], "until": "x" })).unwrap_err();
+        assert!(bad.contains("until"));
+    }
+
+    fn st(id: i64, status: &str) -> (i64, String) {
+        (id, status.to_string())
+    }
+
+    #[test]
+    fn plan_wait_known_drops_finished_and_keeps_active() {
+        let select = WaitSelect::Ids(vec![1, 2, 3]);
+        let statuses = vec![st(1, "running"), st(2, "review"), st(3, "merged")];
+        // 2 is finished and known -> dropped; 1 is active and known -> kept; 3 is not known.
+        assert_eq!(
+            plan_wait(&select, vec![1, 2, 3], &[1, 2], &statuses).unwrap(),
+            WaitPlan::Wait(vec![1, 3])
+        );
+        assert_eq!(
+            plan_wait(&select, vec![1, 2, 3], &[], &statuses).unwrap(),
+            WaitPlan::Wait(vec![1, 2, 3])
+        );
+        // All handled and nothing active -> answer at once.
+        let statuses = vec![st(1, "review"), st(2, "merged"), st(3, "failed")];
+        assert_eq!(
+            plan_wait(&select, vec![1, 2, 3], &[1, 2, 3], &statuses).unwrap(),
+            WaitPlan::Answer("Новых завершённых задач нет, активных тоже нет.".into())
+        );
+    }
+
+    #[test]
+    fn plan_wait_by_batch_and_repo() {
+        let select = WaitSelect::Batch {
+            batch_id: "g1".into(),
+            repo: None,
+        };
+        let statuses = vec![st(3, "running"), st(2, "merged"), st(1, "queued")];
+        assert_eq!(
+            plan_wait(&select, vec![3, 2, 1], &[], &statuses).unwrap(),
+            WaitPlan::Wait(vec![3, 1])
+        );
+        // Batch with only finished tasks and known ones -> answer at once.
+        let statuses = vec![st(2, "merged")];
+        assert_eq!(
+            plan_wait(&select, vec![2], &[], &statuses).unwrap(),
+            WaitPlan::Answer("Новых завершённых задач нет, активных тоже нет.".into())
+        );
+        let empty = plan_wait(&select, vec![], &[], &[]).unwrap_err();
+        assert_eq!(empty, "Ошибка: в группе g1 нет задач");
+        let repo = WaitSelect::Repo("a/b".into());
+        assert_eq!(
+            plan_wait(&repo, vec![], &[], &[]).unwrap(),
+            WaitPlan::Answer("Активных задач нет.".into())
+        );
+        assert_eq!(
+            plan_wait(&repo, vec![5], &[], &[st(5, "running")]).unwrap(),
+            WaitPlan::Wait(vec![5])
         );
     }
 }

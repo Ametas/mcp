@@ -69,6 +69,8 @@ pub struct TaskRow {
     pub resolution_note: Option<String>,
     /// The commit that used the result (`integrated` only).
     pub resolution_commit: Option<String>,
+    /// Optional group of related tasks, e.g. `anime-digest-dec22`.
+    pub batch_id: Option<String>,
 }
 
 impl TaskRow {
@@ -82,7 +84,7 @@ const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance,
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
     sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb, effort, memory_request_mb, cpus_request, \
-    resolution, resolution_note, resolution_commit";
+    resolution, resolution_note, resolution_commit, batch_id";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -149,6 +151,7 @@ pub struct NewTask {
     pub review_enabled: bool,
     pub memory_request_mb: Option<i64>,
     pub cpus_request: Option<f64>,
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -213,7 +216,7 @@ pub async fn task_id_by_idempotency_key(db: &Db, key: &str) -> sqlx::Result<Opti
 
 /// Inserts a task, or returns the existing one with the same idempotency key.
 /// The bool is `true` when a new task was created.
-pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
+pub async fn create_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     if let Some(key) = &t.idempotency_key {
         let existing: Option<TaskRow> = sqlx::query_as(&format!(
             "SELECT {TASK_COLS} FROM tasks WHERE idempotency_key = $1"
@@ -233,8 +236,8 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     let row: TaskRow = sqlx::query_as(&format!(
         "INSERT INTO tasks (id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
           timeout_sec, priority, idempotency_key, sandbox, pinned_worker, review_enabled, effort, \
-          memory_request_mb, cpus_request) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING {TASK_COLS}"
+          memory_request_mb, cpus_request, batch_id) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING {TASK_COLS}"
     ))
     .bind(id)
     .bind(&t.title)
@@ -254,12 +257,15 @@ pub async fn insert_task(db: &Db, t: NewTask) -> sqlx::Result<(TaskRow, bool)> {
     .bind(&t.effort)
     .bind(t.memory_request_mb)
     .bind(t.cpus_request)
+    .bind(&t.batch_id)
     .fetch_one(&mut *tx)
     .await?;
     add_event_tx(&mut tx, id, "created", &format!("в очереди: {}", t.title)).await?;
     tx.commit().await?;
     Ok((row, true))
 }
+
+pub use create_task as insert_task;
 
 fn slug(title: &str) -> String {
     let mut s = String::new();
@@ -296,35 +302,105 @@ pub async fn get_diff(db: &Db, id: i64) -> sqlx::Result<Option<String>> {
 }
 
 pub async fn list_tasks(db: &Db, status: Option<&str>, limit: i64) -> sqlx::Result<Vec<TaskRow>> {
+    list_tasks_filtered(db, status, None, None, limit).await
+}
+
+/// Tasks with optional status, repository and batch filters, newest first.
+pub async fn list_tasks_filtered(
+    db: &Db,
+    status: Option<&str>,
+    repo: Option<&str>,
+    batch_id: Option<&str>,
+    limit: i64,
+) -> sqlx::Result<Vec<TaskRow>> {
     sqlx::query_as(&format!(
         "SELECT {TASK_COLS}, (SELECT k.name FROM provider_keys k WHERE k.id = tasks.key_id) AS key_name \
-         FROM tasks WHERE ($1::text IS NULL OR status = $1) ORDER BY id DESC LIMIT $2"
+         FROM tasks WHERE ($1::text IS NULL OR status = $1) \
+           AND ($2::text IS NULL OR repo = $2) \
+           AND ($3::text IS NULL OR batch_id = $3) \
+         ORDER BY id DESC LIMIT $4"
     ))
     .bind(status)
+    .bind(repo)
+    .bind(batch_id)
     .bind(limit)
     .fetch_all(db)
     .await
 }
 
 pub async fn pending_tasks(db: &Db, repo: Option<&str>) -> sqlx::Result<Vec<TaskRow>> {
+    pending_tasks_filtered(db, repo, None).await
+}
+
+/// Tasks waiting for a decision, optionally filtered by repository and batch.
+pub async fn pending_tasks_filtered(
+    db: &Db,
+    repo: Option<&str>,
+    batch_id: Option<&str>,
+) -> sqlx::Result<Vec<TaskRow>> {
     sqlx::query_as(&format!(
         "SELECT {TASK_COLS}, (SELECT k.name FROM provider_keys k WHERE k.id = tasks.key_id) AS key_name \
          FROM tasks WHERE status IN ('review', 'failed', 'needs_input') \
            AND ($1::text IS NULL OR repo = $1) \
+           AND ($2::text IS NULL OR batch_id = $2) \
          ORDER BY COALESCE(finished_at, updated_at), id LIMIT 100"
     ))
     .bind(repo)
+    .bind(batch_id)
     .fetch_all(db)
     .await
 }
 
+#[allow(dead_code)]
 pub async fn active_task_count(db: &Db, repo: Option<&str>) -> sqlx::Result<i64> {
+    active_task_count_filtered(db, repo, None).await
+}
+
+/// Active (`queued`, `running`, `pre_review`) tasks with optional repository
+/// and batch filters.
+pub async fn active_task_count_filtered(
+    db: &Db,
+    repo: Option<&str>,
+    batch_id: Option<&str>,
+) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "SELECT count(*) FROM tasks WHERE status IN ('queued', 'running', 'pre_review') \
-           AND ($1::text IS NULL OR repo = $1)",
+           AND ($1::text IS NULL OR repo = $1) \
+           AND ($2::text IS NULL OR batch_id = $2)",
     )
     .bind(repo)
+    .bind(batch_id)
     .fetch_one(db)
+    .await
+}
+
+/// Ids of the newest tasks of a batch, at most `limit`.
+pub async fn batch_task_ids(
+    db: &Db,
+    batch_id: &str,
+    repo: Option<&str>,
+    limit: i64,
+) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE batch_id = $1 AND ($2::text IS NULL OR repo = $2) \
+         ORDER BY id DESC LIMIT $3",
+    )
+    .bind(batch_id)
+    .bind(repo)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Ids of tasks of a repository that are active now, newest first.
+pub async fn active_repo_task_ids(db: &Db, repo: &str, limit: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE repo = $1 AND status IN ('queued', 'running', 'pre_review') \
+         ORDER BY id DESC LIMIT $2",
+    )
+    .bind(repo)
+    .bind(limit)
+    .fetch_all(db)
     .await
 }
 
@@ -2011,6 +2087,143 @@ mod usage_tests {
             .execute(&db)
             .await?;
         assert_eq!(merged_counts(&db).await?, (3, 1));
+        Ok(())
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master task_batch -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn task_batch_filters_and_wait_selection(db: crate::db::Db) -> sqlx::Result<()> {
+        use super::{
+            NewTask, active_repo_task_ids, active_task_count_filtered, batch_task_ids, create_task,
+            list_tasks_filtered, pending_tasks_filtered, statuses,
+        };
+
+        let new =
+            |title: &'static str, repo: &'static str, batch_id: Option<&'static str>| NewTask {
+                title: title.into(),
+                repo: repo.into(),
+                base_branch: "main".into(),
+                branch_prefix: "agent".into(),
+                spec: "spec".into(),
+                acceptance: vec![],
+                verify_cmd: None,
+                model: None,
+                effort: None,
+                sandbox: None,
+                pinned_worker: None,
+                timeout_sec: 120,
+                priority: 0,
+                idempotency_key: None,
+                review_enabled: true,
+                memory_request_mb: None,
+                cpus_request: None,
+                batch_id: batch_id.map(str::to_string),
+            };
+        let (a, created) = create_task(&db, new("a", "x/y", Some("grp"))).await?;
+        assert!(created);
+        assert_eq!(a.batch_id.as_deref(), Some("grp"));
+        let (b, _) = create_task(&db, new("b", "x/y", Some("grp"))).await?;
+        let (c, _) = create_task(&db, new("c", "x/y", None)).await?;
+        assert_eq!(c.batch_id, None);
+        let (d, _) = create_task(&db, new("d", "z/w", Some("grp"))).await?;
+        let (e, _) = create_task(&db, new("e", "x/y", Some("other"))).await?;
+
+        sqlx::query("UPDATE tasks SET status = 'running' WHERE id = $1")
+            .bind(a.id)
+            .execute(&db)
+            .await?;
+        sqlx::query("UPDATE tasks SET status = 'review' WHERE id = $1")
+            .bind(b.id)
+            .execute(&db)
+            .await?;
+        sqlx::query("UPDATE tasks SET status = 'failed' WHERE id = $1")
+            .bind(c.id)
+            .execute(&db)
+            .await?;
+        sqlx::query("UPDATE tasks SET status = 'queued' WHERE id = $1")
+            .bind(d.id)
+            .execute(&db)
+            .await?;
+        sqlx::query("UPDATE tasks SET status = 'queued' WHERE id = $1")
+            .bind(e.id)
+            .execute(&db)
+            .await?;
+
+        let ids =
+            |rows: Vec<crate::db::TaskRow>| rows.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        // list_tasks filters by repo and batch_id, newest first.
+        assert_eq!(
+            ids(list_tasks_filtered(&db, None, Some("x/y"), None, 50).await?),
+            vec![e.id, c.id, b.id, a.id]
+        );
+        assert_eq!(
+            ids(list_tasks_filtered(&db, None, None, Some("grp"), 50).await?),
+            vec![d.id, b.id, a.id]
+        );
+        assert_eq!(
+            ids(list_tasks_filtered(&db, None, Some("x/y"), Some("grp"), 50).await?),
+            vec![b.id, a.id]
+        );
+        assert_eq!(
+            ids(list_tasks_filtered(&db, Some("running"), Some("x/y"), Some("grp"), 50).await?),
+            vec![a.id]
+        );
+        // pending_tasks filters by repo and batch_id, combined.
+        assert_eq!(
+            ids(pending_tasks_filtered(&db, None, None).await?),
+            vec![c.id, b.id]
+        );
+        assert_eq!(
+            ids(pending_tasks_filtered(&db, Some("x/y"), None).await?),
+            vec![c.id, b.id]
+        );
+        assert_eq!(
+            ids(pending_tasks_filtered(&db, None, Some("grp")).await?),
+            vec![b.id]
+        );
+        assert_eq!(
+            ids(pending_tasks_filtered(&db, Some("z/w"), Some("grp")).await?),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            ids(pending_tasks_filtered(&db, Some("x/y"), Some("grp")).await?),
+            vec![b.id]
+        );
+        // The running count uses the same filters.
+        assert_eq!(active_task_count_filtered(&db, None, None).await?, 3);
+        assert_eq!(active_task_count_filtered(&db, Some("x/y"), None).await?, 2);
+        assert_eq!(active_task_count_filtered(&db, None, Some("grp")).await?, 2);
+        assert_eq!(
+            active_task_count_filtered(&db, Some("x/y"), Some("grp")).await?,
+            1
+        );
+        // Selection for wait_tasks by batch (newest first) and by repository.
+        assert_eq!(
+            batch_task_ids(&db, "grp", None, 100).await?,
+            vec![d.id, b.id, a.id]
+        );
+        assert_eq!(
+            batch_task_ids(&db, "grp", Some("x/y"), 100).await?,
+            vec![b.id, a.id]
+        );
+        assert_eq!(
+            batch_task_ids(&db, "grp", Some("x/y"), 1).await?,
+            vec![b.id]
+        );
+        assert!(batch_task_ids(&db, "missing", None, 100).await?.is_empty());
+        assert_eq!(
+            active_repo_task_ids(&db, "x/y", 100).await?,
+            vec![e.id, a.id]
+        );
+        assert_eq!(active_repo_task_ids(&db, "z/w", 100).await?, vec![d.id]);
+        assert!(
+            active_repo_task_ids(&db, "none/none", 100)
+                .await?
+                .is_empty()
+        );
+        let st: Vec<(i64, String)> = statuses(&db, &[a.id, b.id]).await?;
+        assert_eq!(st.len(), 2);
         Ok(())
     }
 }

@@ -167,6 +167,7 @@ mod tests {
             resolution: None,
             resolution_note: None,
             resolution_commit: None,
+            batch_id: None,
         }
     }
 

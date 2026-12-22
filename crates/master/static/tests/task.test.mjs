@@ -187,3 +187,12 @@ test("taskSteps: resolved ends with the resolution step and label", () => {
     assert.equal(states(s).review, "done");
   }
 });
+
+test("task parameters show the task group escaped when set", async () => {
+  const { taskDetailRows } = await import("../js/task.mjs");
+  const base = { id: 1, title: "T", repo: "acme/app", branch: "b", base_branch: "main" };
+  const rows = taskDetailRows({ ...base, batch_id: 'g<"x">&1' }, "m");
+  assert.deepEqual(rows.find(r => r[0] === "Группа"), ["Группа", "g&lt;&quot;x&quot;&gt;&amp;1"]);
+  assert.equal(taskDetailRows({ ...base, batch_id: null }, "m").some(r => r[0] === "Группа"), false);
+  assert.equal(taskDetailRows({ ...base, batch_id: "" }, "m").some(r => r[0] === "Группа"), false);
+});

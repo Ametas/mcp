@@ -411,6 +411,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "id": t.id,
                 "title": t.title,
                 "repo": t.repo,
+                "batch_id": t.batch_id,
                 "model": t.model,
                 "effort": t.effort,
                 "key_name": t.key_name,
@@ -648,6 +649,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "questions": questions,
         "now": now,
     });
+    v["batch_id"] = json!(t.batch_id);
     v["resolution"] = json!(t.resolution);
     v["resolution_note"] = json!(t.resolution_note);
     v["resolution_commit"] = json!(t.resolution_commit);
