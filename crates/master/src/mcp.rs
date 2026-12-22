@@ -1716,11 +1716,7 @@ fn plan_wait(
             WaitSelect::Ids(_) => Err(err("ids пуст")),
         };
     }
-    let mut selected = ids;
-    if matches!(select, WaitSelect::Batch { .. }) {
-        selected.retain(|id| active(*id));
-    }
-    let selected: Vec<i64> = selected
+    let selected: Vec<i64> = ids
         .into_iter()
         .filter(|id| !known.contains(id) || active(*id))
         .collect();
@@ -3057,14 +3053,20 @@ manual_review → get_task, get_diff, затем merge_task, request_changes и�
             repo: None,
         };
         let statuses = vec![st(3, "running"), st(2, "merged"), st(1, "queued")];
+        // Finished tasks stay in the selection unless they are known.
         assert_eq!(
             plan_wait(&select, vec![3, 2, 1], &[], &statuses).unwrap(),
+            WaitPlan::Wait(vec![3, 2, 1])
+        );
+        // A known finished task is dropped; a known active one stays.
+        assert_eq!(
+            plan_wait(&select, vec![3, 2, 1], &[2, 3], &statuses).unwrap(),
             WaitPlan::Wait(vec![3, 1])
         );
-        // Batch with only finished tasks and known ones -> answer at once.
+        // Batch with only a finished known task -> answer at once.
         let statuses = vec![st(2, "merged")];
         assert_eq!(
-            plan_wait(&select, vec![2], &[], &statuses).unwrap(),
+            plan_wait(&select, vec![2], &[2], &statuses).unwrap(),
             WaitPlan::Answer("Новых завершённых задач нет, активных тоже нет.".into())
         );
         let empty = plan_wait(&select, vec![], &[], &[]).unwrap_err();
