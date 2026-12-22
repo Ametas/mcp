@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use cluster_protocol::ReviewEngine;
 use serde::Deserialize;
 
 /// `master.toml`. Secrets never live here: they come from the environment
@@ -87,6 +88,9 @@ pub struct ReviewConfig {
     pub model: Option<String>,
     pub memory_mb: u64,
     pub cpus: f64,
+    pub engine: ReviewEngine,
+    pub max_steps: i32,
+    pub effort: Option<String>,
 }
 
 impl Default for ReviewConfig {
@@ -98,6 +102,9 @@ impl Default for ReviewConfig {
             model: None,
             memory_mb: 1536,
             cpus: 1.0,
+            engine: ReviewEngine::Builtin,
+            max_steps: 40,
+            effort: None,
         }
     }
 }
@@ -237,5 +244,36 @@ impl Secrets {
             worker_token: need("CLUSTER_WORKER_TOKEN", 16)?,
             admin,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_config_old_json_loads_defaults() {
+        let cfg: ReviewConfig = serde_json::from_str(
+            r#"{"enabled":true,"max_rounds":2,"timeout_min":20,"model":"m","memory_mb":1536,"cpus":1.0}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.engine, ReviewEngine::Builtin);
+        assert_eq!(cfg.max_steps, 40);
+        assert_eq!(cfg.effort, None);
+    }
+
+    #[test]
+    fn review_config_new_fields_round_trip() {
+        let cfg = ReviewConfig {
+            engine: ReviewEngine::Opencode,
+            max_steps: 10,
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let back: ReviewConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.engine, ReviewEngine::Opencode);
+        assert_eq!(back.max_steps, 10);
+        assert_eq!(back.effort.as_deref(), Some("high"));
     }
 }

@@ -164,3 +164,29 @@ test("sandbox form validation requires positive CPU", () => {
     assert.equal(res.tab, "resources");
   }
 });
+
+test("workerView for a built-in reviewer uses 128 MB and slots", () => {
+  const worker = {
+    name: "review-01", role: "reviewer", version: "1", online: true, conflict: false,
+    last_seen_sec: 1, slots_total: 6, slots_busy: 0,
+    memory_capacity_mb: 16000, memory_used_mb: 0, memory_reserved_mb: 0,
+  };
+  const html = workerView(worker, { review: { engine: "builtin", memory_mb: 1536 }, sandboxes: [] });
+  assert.match(html, /0\.1 ГБ на ревью/);
+  assert.match(html, /→ 6/);
+});
+
+test("review settings card shows only the fields of the chosen mode", async () => {
+  const { checkCardHtml } = await import("../js/settings.mjs");
+  const base = { enabled: true, model: "rev", max_rounds: 2, timeout_min: 10, memory_mb: 512, cpus: 1, engine: "builtin", max_steps: 40, effort: null };
+  const capacity = { rev: { keys: 1 } };
+  const builtin = checkCardHtml("review", capacity, ["rev"], base, null);
+  assert.match(builtin, /name="max_steps"/);
+  assert.match(builtin, /data-check-engine="review"/);
+  assert.match(builtin, /Читает код без контейнера/);
+  assert.equal((builtin.match(/data-open-only hidden/g) || []).length, 2);
+  const open = checkCardHtml("review", capacity, ["rev"], { ...base, engine: "opencode" }, null);
+  assert.match(open, /Полный агент, занимает память ниже на каждое ревью/);
+  assert.equal(open.indexOf("data-open-only hidden"), -1);
+  assert.match(open, /name="memory_mb"/);
+});

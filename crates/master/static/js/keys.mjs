@@ -53,14 +53,23 @@ export function checkDraft(saved, edits, kind = "review") {
   let enabled = hasSwitch ? !!patch.enabled : !!base.enabled;
   if (hasModel && patch.model && !hasSwitch) enabled = true;
   const valid = !enabled || !!model;
-  const limits = kind === "review" ? ["max_rounds", "timeout_min", "memory_mb", "cpus"] : [];
+  const limits = kind === "review" ? ["max_rounds", "timeout_min", "memory_mb", "cpus", "max_steps"] : [];
+  const texts = kind === "review" ? ["engine", "effort"] : [];
   const body = { enabled: enabled && !!model, model };
   for (const key of limits) {
     const v = has(patch, key) ? patch[key] : base[key];
-    body[key] = v == null || v === "" ? v : Number(v);
+    body[key] = v == null || v === "" ? null : Number(v);
   }
+  const text = (src, key) => {
+    const v = src[key];
+    return v == null || v === "" ? null : String(v);
+  };
+  for (const key of texts) body[key] = text(has(patch, key) ? patch : base, key);
   const dirty = !saved || enabled !== !!base.enabled || model !== (base.model || null) ||
-    limits.some(key => body[key] !== Number(base[key]));
+    limits.some(key => {
+      const v = body[key];
+      return v == null ? base[key] != null : v !== Number(base[key]);
+    }) || texts.some(key => text(has(patch, key) ? patch : base, key) !== text(base, key));
   return { dirty, valid, body };
 }
 

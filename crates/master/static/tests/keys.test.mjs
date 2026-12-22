@@ -53,7 +53,7 @@ test("checkDraft: unchanged saved config is not dirty", () => {
   const r = { enabled: true, model: "rev", max_rounds: 2, timeout_min: 10, memory_mb: 512, cpus: 1 };
   const dr = checkDraft(r, {}, "review");
   assert.equal(dr.dirty, false);
-  assert.deepEqual(dr.body, { enabled: true, model: "rev", max_rounds: 2, timeout_min: 10, memory_mb: 512, cpus: 1 });
+  assert.deepEqual(dr.body, { enabled: true, model: "rev", max_rounds: 2, timeout_min: 10, memory_mb: 512, cpus: 1, max_steps: null, engine: null, effort: null });
 });
 
 test("checkDraft: changed limits make it dirty and are numbers in the body", () => {
@@ -61,5 +61,31 @@ test("checkDraft: changed limits make it dirty and are numbers in the body", () 
   const d = checkDraft(saved, { max_rounds: "4", cpus: "0.5" }, "review");
   assert.equal(d.dirty, true);
   assert.equal(d.valid, true);
-  assert.deepEqual(d.body, { enabled: true, model: "rev", max_rounds: 4, timeout_min: 10, memory_mb: 512, cpus: 0.5 });
+  assert.deepEqual(d.body, { enabled: true, model: "rev", max_rounds: 4, timeout_min: 10, memory_mb: 512, cpus: 0.5, max_steps: null, engine: null, effort: null });
+});
+
+test("checkDraft: review engine, max_steps and effort are in body and dirty check", () => {
+  const saved = { enabled: true, model: "rev", max_rounds: 2, timeout_min: 10, memory_mb: 512, cpus: 1, engine: "builtin", max_steps: 40, effort: null };
+  const same = checkDraft(saved, {}, "review");
+  assert.equal(same.dirty, false);
+  assert.equal(same.body.engine, "builtin");
+  assert.equal(same.body.max_steps, 40);
+  assert.equal(same.body.effort, null);
+  const d = checkDraft(saved, { engine: "opencode", max_steps: "60", effort: "high" }, "review");
+  assert.equal(d.dirty, true);
+  assert.equal(d.body.engine, "opencode");
+  assert.equal(d.body.max_steps, 60);
+  assert.equal(d.body.effort, "high");
+  const empty = checkDraft(saved, { effort: "" }, "review");
+  assert.equal(empty.dirty, false);
+  assert.equal(empty.body.effort, null);
+});
+
+test("checkDraft: old server body without new review fields is not dirty", () => {
+  const saved = { enabled: true, model: "rev", max_rounds: 2, timeout_min: 10, memory_mb: 512, cpus: 1 };
+  const d = checkDraft(saved, {}, "review");
+  assert.equal(d.dirty, false);
+  assert.equal(d.body.engine, null);
+  assert.equal(d.body.max_steps, null);
+  assert.equal(d.body.effort, null);
 });

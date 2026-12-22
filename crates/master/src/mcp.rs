@@ -1180,9 +1180,15 @@ impl ClusterMcp {
             let model_key = task_model_key(r.model.as_deref(), r.key_name.as_deref())
                 .map(|mk| format!(" · {mk}"))
                 .unwrap_or_default();
+            let engine = if r.engine.as_deref() == Some("builtin") {
+                " · встроенный"
+            } else {
+                ""
+            };
+            let timing = review_timing(r.created_at, r.started_at, r.finished_at);
             let _ = writeln!(
                 s,
-                "\n### Пред-ревью, итерация {} · {}{model_key}",
+                "\n### Пред-ревью, итерация {} · {}{model_key}{engine}{timing}",
                 r.iteration,
                 r.verdict.as_deref().unwrap_or(&r.status)
             );
@@ -1641,6 +1647,39 @@ async fn wait_for(
     }
 }
 
+fn fmt_wait(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs} с")
+    } else {
+        format!("{} мин", secs / 60)
+    }
+}
+
+fn review_timing(
+    created_at: chrono::DateTime<chrono::Utc>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    let Some(st) = started_at else {
+        return match finished_at {
+            Some(f) => format!(
+                " · не запускалось, ждало {}",
+                fmt_wait((f - created_at).num_seconds())
+            ),
+            None => String::new(),
+        };
+    };
+    let waited = fmt_wait((st - created_at).num_seconds());
+    match finished_at {
+        Some(f) => format!(
+            " · ждало {waited}, шло {}",
+            fmt_wait((f - st).num_seconds())
+        ),
+        None => format!(" · ждало {waited}"),
+    }
+}
+
 fn task_model_key(model: Option<&str>, key_name: Option<&str>) -> Option<String> {
     match (model, key_name) {
         (Some(m), Some(k)) => Some(format!("{m} @ {k}")),
@@ -1923,6 +1962,7 @@ fn filter_diff(diff: &str, prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2002,6 +2042,28 @@ mod tests {
             Some("Модель: m")
         );
         assert_eq!(model_key_effort_line(None, None, None), None);
+    }
+
+    #[test]
+    fn review_timing_shows_wait_and_run() {
+        let t = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        assert_eq!(
+            review_timing(t(0), Some(t(4)), Some(t(7))),
+            " · ждало 4 мин, шло 3 мин"
+        );
+        assert_eq!(
+            review_timing(
+                t(0),
+                Some(chrono::DateTime::from_timestamp(45, 0).unwrap()),
+                Some(chrono::DateTime::from_timestamp(105, 0).unwrap())
+            ),
+            " · ждало 45 с, шло 1 мин"
+        );
+        assert_eq!(
+            review_timing(t(0), None, Some(t(30))),
+            " · не запускалось, ждало 30 мин"
+        );
+        assert_eq!(review_timing(t(0), None, None), "");
     }
 
     #[test]
