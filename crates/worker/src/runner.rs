@@ -16,7 +16,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use cluster_protocol::{
     AnswerResult, Assignment, FileStat, GitTokenRequest, GitTokenResponse, Outcome, Report,
-    ReviewAssignment, ReviewKind, ReviewReport, ReviewResult, Usage, VerifyResult, WorkerRole,
+    ReviewAssignment, ReviewEngine, ReviewKind, ReviewReport, ReviewResult, Usage, VerifyResult,
+    WorkerRole,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -27,7 +28,10 @@ use crate::RefusalTracker;
 use crate::agent_output::{self, ActivityTracker};
 use crate::config::{Config, Isolation, OutputFormat, Secrets, WebSearch};
 use crate::images::Images;
+use crate::llm::Client;
 use crate::memory::{MemoryTracker, container_oom_killed, oom_message};
+use crate::repo_tools::RepoTools;
+use crate::review_agent;
 
 const LOG_TAIL_BYTES: usize = 48 * 1024;
 const SUMMARY_MAX_BYTES: usize = 8 * 1024;
@@ -650,74 +654,96 @@ impl Runner<'_> {
             .workspace_dir
             .join(format!("review-{}-a{}", review.review_id, self.a.attempt));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.a.timeout_sec);
-        let prepared = tokio::select! {
-            _ = self.cancel.cancelled() => Err(anyhow!("review cancelled")),
-            _ = self.shutdown.cancelled() => Err(anyhow!("reviewer shutting down")),
-            res = tokio::time::timeout_at(deadline, self.prepare_review(review, &ws)) => res.unwrap_or_else(|_| Err(anyhow!("review setup timed out"))),
-        };
-        let result = match prepared {
-            Ok((image, argv)) => {
-                let name = format!("r{}-a{}-agent", review.review_id, self.a.attempt);
-                if let Some(m) = &self.memory {
-                    m.set_container(Some(format!("ai-cluster-{}-{name}", self.cfg.name)));
-                }
-                self.activity.lock().unwrap().set_phase("agent");
-                let repo = ws.join("repo");
-                let run = self
-                    .exec(
-                        &repo,
-                        &name,
-                        &argv,
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                        true,
-                        &image,
-                    )
-                    .await;
-                if let Some(m) = &self.memory {
-                    m.set_container(None);
-                }
-                match run {
-                    Ok(r) if r.exit_code == Some(0) && !r.timed_out => {
-                        let scratch = repo.join(".cluster");
-                        if tokio::fs::symlink_metadata(&scratch)
-                            .await
-                            .is_ok_and(|m| m.is_dir())
-                        {
-                            match review.kind {
-                                ReviewKind::Answer => {
-                                    let text = read_review_file(&scratch.join("answer.json")).await;
-                                    parse_answer(text.as_deref()).map(ReviewOutput::Answer)
-                                }
-                                ReviewKind::Review => {
-                                    let text = read_review_file(&scratch.join("review.json")).await;
-                                    parse_review(text.as_deref()).map(ReviewOutput::Review)
+        let result = match review.engine {
+            ReviewEngine::Builtin => {
+                let res = tokio::select! {
+                    _ = self.cancel.cancelled() => Err(anyhow!("review cancelled")),
+                    _ = self.shutdown.cancelled() => Err(anyhow!("reviewer shutting down")),
+                    res = tokio::time::timeout_at(deadline, self.run_builtin_review(review, &ws)) => match res {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow!(
+                            "ревьюер не уложился в таймаут {} мин",
+                            self.a.timeout_sec / 60
+                        )),
+                    },
+                };
+                res
+            }
+            ReviewEngine::Opencode => {
+                let prepared = tokio::select! {
+                    _ = self.cancel.cancelled() => Err(anyhow!("review cancelled")),
+                    _ = self.shutdown.cancelled() => Err(anyhow!("reviewer shutting down")),
+                    res = tokio::time::timeout_at(deadline, self.prepare_review(review, &ws)) => res.unwrap_or_else(|_| Err(anyhow!("review setup timed out"))),
+                };
+                match prepared {
+                    Ok((image, argv)) => {
+                        let name = format!("r{}-a{}-agent", review.review_id, self.a.attempt);
+                        if let Some(m) = &self.memory {
+                            m.set_container(Some(format!("ai-cluster-{}-{name}", self.cfg.name)));
+                        }
+                        self.activity.lock().unwrap().set_phase("agent");
+                        let repo = ws.join("repo");
+                        let run = self
+                            .exec(
+                                &repo,
+                                &name,
+                                &argv,
+                                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                true,
+                                &image,
+                            )
+                            .await;
+                        if let Some(m) = &self.memory {
+                            m.set_container(None);
+                        }
+                        match run {
+                            Ok(r) if r.exit_code == Some(0) && !r.timed_out => {
+                                let scratch = repo.join(".cluster");
+                                if tokio::fs::symlink_metadata(&scratch)
+                                    .await
+                                    .is_ok_and(|m| m.is_dir())
+                                {
+                                    match review.kind {
+                                        ReviewKind::Answer => {
+                                            let text =
+                                                read_review_file(&scratch.join("answer.json"))
+                                                    .await;
+                                            parse_answer(text.as_deref()).map(ReviewOutput::Answer)
+                                        }
+                                        ReviewKind::Review => {
+                                            let text =
+                                                read_review_file(&scratch.join("review.json"))
+                                                    .await;
+                                            parse_review(text.as_deref()).map(ReviewOutput::Review)
+                                        }
+                                    }
+                                } else if review.kind == ReviewKind::Answer {
+                                    Err(anyhow!("missing answer.json"))
+                                } else {
+                                    Err(anyhow!("missing review.json"))
                                 }
                             }
-                        } else if review.kind == ReviewKind::Answer {
-                            Err(anyhow!("missing answer.json"))
-                        } else {
-                            Err(anyhow!("missing review.json"))
+                            // Say why, so the orchestrator can tell a memory limit from a timeout.
+                            Ok(r) if r.oom_killed => Err(anyhow!(
+                                "ревьюер: {}",
+                                oom_message(self.effective_memory_mb())
+                            )),
+                            Ok(r) if r.timed_out => Err(anyhow!(
+                                "ревьюер не уложился в таймаут {} мин",
+                                self.a.timeout_sec / 60
+                            )),
+                            Ok(r) => Err(anyhow!(
+                                "ревьюер завершился с кодом {}",
+                                r.exit_code
+                                    .map_or_else(|| "?".to_string(), |c| c.to_string())
+                            )),
+                            Err(_) => Err(anyhow!("review agent did not finish successfully")),
                         }
                     }
-                    // Say why, so the orchestrator can tell a memory limit from a timeout.
-                    Ok(r) if r.oom_killed => Err(anyhow!(
-                        "ревьюер: {}",
-                        oom_message(self.effective_memory_mb())
-                    )),
-                    Ok(r) if r.timed_out => Err(anyhow!(
-                        "ревьюер не уложился в таймаут {} мин",
-                        self.a.timeout_sec / 60
-                    )),
-                    Ok(r) => Err(anyhow!(
-                        "ревьюер завершился с кодом {}",
-                        r.exit_code
-                            .map_or_else(|| "?".to_string(), |c| c.to_string())
-                    )),
-                    Err(_) => Err(anyhow!("review agent did not finish successfully")),
+                    // Do not send Git or agent command output as an error: it may contain credentials.
+                    Err(_) => Err(anyhow!("review setup failed")),
                 }
             }
-            // Do not send Git or agent command output as an error: it may contain credentials.
-            Err(_) => Err(anyhow!("review setup failed")),
         };
         if let Err(e) = remove_dir(&ws).await {
             tracing::warn!(review = review.review_id, "review workspace cleanup: {e}");
@@ -774,20 +800,97 @@ impl Runner<'_> {
         })
     }
 
-    async fn prepare_review(
+    async fn run_builtin_review(
         &self,
         review: &ReviewAssignment,
         ws: &Path,
-    ) -> Result<(String, Vec<String>)> {
-        anyhow::ensure!(
-            self.cfg.agent.isolation == Isolation::Docker,
-            "reviewers require Docker isolation"
-        );
-        let checkout = checkout_ref(review.kind, &review.head_sha, &review.run.base_branch)?;
-        let image = match &self.a.sandbox {
-            Some(s) => self.images.ensure(s).await?.tag,
-            None => self.cfg.agent.image.clone(),
+    ) -> Result<ReviewOutput> {
+        let setup = async {
+            let checkout = checkout_ref(review.kind, &review.head_sha, &review.run.base_branch)?;
+            let llm = self.a.llm.as_ref().context("review model missing")?.clone();
+            let _git = self.clone_review_repo(review, ws).await?;
+            self.activity.lock().unwrap().set_phase("agent");
+            let repo = ws.join("repo");
+            let base = format!("origin/{}", review.run.base_branch);
+            let head = match checkout {
+                CheckoutRef::Detach(sha) => sha.to_string(),
+                CheckoutRef::Base(branch) => format!("origin/{branch}"),
+            };
+            let tools = RepoTools::open(&repo, &base, &head).await?;
+            let client = Client::new(llm.clone())?;
+            Ok::<_, anyhow::Error>((llm, client, tools))
+        }
+        .await;
+        let (llm, client, tools) = match setup {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    review = review.review_id,
+                    "built-in review setup failed: {e:#}"
+                );
+                return Err(anyhow!("review setup failed"));
+            }
         };
+        let max_steps = review.max_steps.unwrap_or(40);
+        let max_context = llm
+            .context_limit
+            .map(|c| u64::from(c) * 70 / 100)
+            .unwrap_or(180_000);
+        let max_diff_chars = (max_context.saturating_mul(4) / 3).min(160_000) as usize;
+        let limits = review_agent::Limits {
+            max_steps,
+            max_context,
+            max_diff_chars,
+        };
+        let buf = Arc::new(Mutex::new(Tail::new(LOG_TAIL_BYTES)));
+        let guard = Arc::new(Mutex::new(RunGuard::new(None)));
+        let guard_notify = Arc::new(Notify::new());
+        let usage = self.usage.clone();
+        let activity = self.activity.clone();
+        let token_stats = self.token_stats.clone();
+        let mut on_event = move |ev: serde_json::Value| {
+            let line = ev.to_string();
+            handle_event_line(
+                &line,
+                &buf,
+                &usage,
+                &activity,
+                &token_stats,
+                &guard,
+                &guard_notify,
+            );
+        };
+        let outcome = match review_agent::run(
+            &client,
+            &tools,
+            review.kind,
+            &self.a.prompt,
+            &limits,
+            &mut on_event,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let mut msg = e.to_string();
+                if let Some(llm) = self.a.llm.as_ref().filter(|llm| !llm.api_key.is_empty()) {
+                    msg = msg.replace(&llm.api_key, "[redacted]");
+                }
+                let full = if msg.starts_with("ревьюер") {
+                    msg
+                } else {
+                    format!("ревьюер: {msg}")
+                };
+                return Err(anyhow!("{}", agent_output::cut_chars(&full, 400)));
+            }
+        };
+        Ok(match outcome {
+            review_agent::Outcome::Review(v) => ReviewOutput::Review(v),
+            review_agent::Outcome::Answer(a) => ReviewOutput::Answer(a),
+        })
+    }
+
+    async fn clone_review_repo(&self, review: &ReviewAssignment, ws: &Path) -> Result<Git<'_>> {
         remove_dir(ws).await?;
         tokio::fs::create_dir_all(ws).await?;
         self.activity.lock().unwrap().set_phase("cloning");
@@ -820,6 +923,30 @@ impl Runner<'_> {
             }
         };
         let repo = ws.join("repo");
+        git.run(
+            &repo,
+            &["remote", "set-url", "origin", "no-remote://review"],
+        )
+        .await?;
+        Ok(git)
+    }
+
+    async fn prepare_review(
+        &self,
+        review: &ReviewAssignment,
+        ws: &Path,
+    ) -> Result<(String, Vec<String>)> {
+        anyhow::ensure!(
+            self.cfg.agent.isolation == Isolation::Docker,
+            "reviewers require Docker isolation"
+        );
+        let checkout = checkout_ref(review.kind, &review.head_sha, &review.run.base_branch)?;
+        let image = match &self.a.sandbox {
+            Some(s) => self.images.ensure(s).await?.tag,
+            None => self.cfg.agent.image.clone(),
+        };
+        let git = self.clone_review_repo(review, ws).await?;
+        let repo = ws.join("repo");
         match checkout {
             CheckoutRef::Detach(sha) => {
                 git.run(&repo, &["checkout", "--detach", sha]).await?;
@@ -832,11 +959,6 @@ impl Runner<'_> {
                 .await?;
             }
         }
-        git.run(
-            &repo,
-            &["remote", "set-url", "origin", "no-remote://review"],
-        )
-        .await?;
         let scratch = repo.join(".cluster");
         // Never follow scratch paths checked in by the reviewed branch.
         if let Ok(m) = tokio::fs::symlink_metadata(&scratch).await {
@@ -1428,6 +1550,40 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Handles one JSON event line: usage goes to `usage`, a readable rendering
+/// to the log and the live activity record.
+#[allow(clippy::too_many_arguments)]
+fn handle_event_line(
+    line: &str,
+    buf: &Arc<Mutex<Tail>>,
+    usage: &Arc<Mutex<Usage>>,
+    activity: &Arc<Mutex<ActivityTracker>>,
+    token_stats: &Arc<Mutex<agent_output::TokenStatsAccumulator>>,
+    guard: &Arc<Mutex<RunGuard>>,
+    guard_notify: &Arc<Notify>,
+) {
+    let (rendered, u) = {
+        let mut u = usage.lock().unwrap();
+        let r = agent_output::opencode_line(line, &mut u);
+        token_stats.lock().unwrap().feed(line);
+        if let Ok(ev) = serde_json::from_str::<serde_json::Value>(line)
+            && guard.lock().unwrap().feed(&ev, &u).is_some()
+        {
+            guard_notify.notify_one();
+        }
+        (r, u.clone())
+    };
+    activity.lock().unwrap().record_event(line, &u);
+    if let Some(text) = rendered {
+        {
+            let mut b = buf.lock().unwrap();
+            b.push(text.as_bytes());
+            b.push(b"\n");
+        }
+        activity.lock().unwrap().record(&text, &u, unix_now());
+    }
+}
+
 /// Reads the agent's JSON event stream line by line: usage goes to `usage`,
 /// a readable rendering to the log and the live activity record.
 #[allow(clippy::too_many_arguments)]
@@ -1443,26 +1599,15 @@ async fn pump_events(
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let (rendered, u) = {
-            let mut u = usage.lock().unwrap();
-            let r = agent_output::opencode_line(&line, &mut u);
-            token_stats.lock().unwrap().feed(&line);
-            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&line)
-                && guard.lock().unwrap().feed(&ev, &u).is_some()
-            {
-                guard_notify.notify_one();
-            }
-            (r, u.clone())
-        };
-        activity.lock().unwrap().record_event(&line, &u);
-        if let Some(text) = rendered {
-            {
-                let mut b = buf.lock().unwrap();
-                b.push(text.as_bytes());
-                b.push(b"\n");
-            }
-            activity.lock().unwrap().record(&text, &u, unix_now());
-        }
+        handle_event_line(
+            &line,
+            &buf,
+            &usage,
+            &activity,
+            &token_stats,
+            &guard,
+            &guard_notify,
+        );
     }
 }
 
@@ -1925,6 +2070,152 @@ mod tests {
         );
         assert_eq!(question_stop(false, Some("  \n")), QuestionStop::Continue);
         assert_eq!(question_stop(false, None), QuestionStop::Continue);
+    }
+
+    #[test]
+    fn event_line_updates_usage_activity_and_token_stats() {
+        let buf = Arc::new(Mutex::new(Tail::new(4096)));
+        let usage = Arc::new(Mutex::new(Usage::default()));
+        let activity = Arc::new(Mutex::new(ActivityTracker::new()));
+        let stats = Arc::new(Mutex::new(agent_output::TokenStatsAccumulator::default()));
+        let guard = Arc::new(Mutex::new(RunGuard::new(None)));
+        let notify = Arc::new(Notify::new());
+        let lines = [
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed","title":"a.rs","input":{"filePath":"a.rs"},"output":"hello"}}}"#,
+            r#"{"type":"step_finish","part":{"cost":0.0012,"tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":800,"write":0}}}}"#,
+        ];
+        for line in lines {
+            handle_event_line(line, &buf, &usage, &activity, &stats, &guard, &notify);
+        }
+        let u = usage.lock().unwrap().clone();
+        assert_eq!(u.steps, 1);
+        assert_eq!(u.input_tokens, 1000);
+        assert_eq!(u.output_tokens, 200);
+        assert_eq!(u.reasoning_tokens, 50);
+        assert_eq!(u.cache_read_tokens, 800);
+        assert!((u.cost_usd - 0.0012).abs() < 1e-12);
+        let a = activity.lock().unwrap().snapshot();
+        assert_eq!(a.usage.unwrap().steps, 1);
+        assert!(
+            a.tail.iter().any(|l| l.contains("▸ read a.rs")),
+            "{:?}",
+            a.tail
+        );
+        assert!(buf.lock().unwrap().to_string().contains("▸ read a.rs"));
+        let stats = stats.lock().unwrap().clone().finish().unwrap();
+        assert_eq!(stats.steps, 1);
+        assert_eq!(stats.by_tool.len(), 1);
+        assert_eq!(stats.by_tool[0].tool, "read");
+    }
+
+    #[tokio::test]
+    async fn builtin_review_runs_without_docker_or_checkout() {
+        use crate::llm::tests::{Reply, spawn_server, sse};
+        use cluster_protocol::{ApiFormat, LlmEndpoint};
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!(
+            "cluster-builtin-review-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let remote = remote_with_branch(&root);
+        let cfg = test_cfg(&root, &remote).await;
+        let head = git(&root.join("work"), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        let mut body = sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "c1",
+                "function": {
+                    "name": "submit_review",
+                    "arguments": "{\"verdict\":\"approve\",\"summary\":\"ok\",\"findings\":[]}"
+                }
+            }]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}}),
+        ]);
+        body.push_str("data: [DONE]\n\n");
+        let (base_url, recorded, _server) = spawn_server(vec![Reply::sse(body)]).await;
+        let llm = LlmEndpoint {
+            key_name: "test".into(),
+            api_format: ApiFormat::OpenaiChat,
+            base_url,
+            api_key: "secret-key".into(),
+            model: "m1".into(),
+            context_limit: None,
+            output_limit: None,
+            effort: None,
+            price_input: 2.0,
+            price_output: 8.0,
+        };
+        let assignment = Assignment {
+            task_id: 1,
+            attempt: 1,
+            iteration: 1,
+            title: "t".into(),
+            repo: "r".into(),
+            base_branch: "main".into(),
+            branch: "task".into(),
+            branch_exists: true,
+            prompt: "Review it.".into(),
+            verify_cmd: None,
+            model: Some("m1".into()),
+            timeout_sec: 30,
+            sandbox: None,
+            llm: Some(llm),
+            resources: None,
+            token_budget: None,
+        };
+        let review = ReviewAssignment {
+            review_id: 7,
+            head_sha: head,
+            spec: String::new(),
+            acceptance: Vec::new(),
+            coder_summary: None,
+            files: Vec::new(),
+            run: assignment,
+            kind: ReviewKind::Review,
+            engine: ReviewEngine::Builtin,
+            max_steps: Some(5),
+        };
+        let secrets = Secrets {
+            worker_token: "x".into(),
+        };
+        let refusal = RefusalTracker::default();
+        let images = Images::new("docker", Duration::from_secs(1), &cfg.workspace_dir);
+        let http = reqwest::Client::new();
+        let runner = Runner {
+            cfg: &cfg,
+            secrets: &secrets,
+            http: &http,
+            instance: "i",
+            refusal: &refusal,
+            a: &review.run,
+            cancel: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+            usage: Default::default(),
+            activity: Arc::new(Mutex::new(ActivityTracker::new())),
+            token_stats: Default::default(),
+            memory: None,
+            images: &images,
+            slot: None,
+        };
+        let report = runner.run_review(&review).await.unwrap();
+        let result = report.result.expect("review result");
+        assert_eq!(result.summary, "ok");
+        let usage = report.usage.expect("usage");
+        assert_eq!(usage.steps, 1);
+        assert!(usage.cost_usd > 0.0);
+        assert!(report.token_stats.is_some());
+        let reqs = recorded.lock().unwrap();
+        let user = reqs[0].body["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("b.txt"), "{user}");
+        assert!(user.contains("task"), "{user}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
