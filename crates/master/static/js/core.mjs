@@ -202,6 +202,10 @@ export function errorText(status, statusText, body) {
   }
   return status + " " + statusText;
 }
+export async function refreshNow() {
+  state.lastOverview = null;
+  if (refreshHandler) await refreshHandler();
+}
 export async function send(method, url, body, errEl, okMsg) {
   if (errEl) errEl.textContent = "";
   const r = await fetch(url, {
@@ -209,9 +213,8 @@ export async function send(method, url, body, errEl, okMsg) {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (r.ok) {
-    state.lastOverview = null;
     if (okMsg) toast(okMsg, "ok");
-    if (refreshHandler) await refreshHandler();
+    await refreshNow();
     return true;
   }
   const raw = await r.text().catch(() => "");

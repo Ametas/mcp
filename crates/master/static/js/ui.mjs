@@ -79,6 +79,37 @@ export function initMenus() {
   }, true);
 }
 
+/* Closes a modal on Esc, a backdrop click or a late native close event.
+   Returns a detach function; the callback is not called twice. */
+export function bindDialogDismiss(dialog, dismiss) {
+  let down = false;
+  let active = true;
+  const call = () => {
+    if (!active) return;
+    active = false;
+    dismiss();
+  };
+  const onDown = e => { down = e.target === dialog; };
+  const onClick = e => {
+    const backdrop = down && e.target === dialog;
+    down = false;
+    if (backdrop) call();
+  };
+  const onCancel = e => { e.preventDefault(); call(); };
+  const onClose = () => { if (!dialog.open) call(); };
+  dialog.addEventListener("pointerdown", onDown);
+  dialog.addEventListener("click", onClick);
+  dialog.addEventListener("cancel", onCancel);
+  dialog.addEventListener("close", onClose);
+  return () => {
+    active = false;
+    dialog.removeEventListener("pointerdown", onDown);
+    dialog.removeEventListener("click", onClick);
+    dialog.removeEventListener("cancel", onCancel);
+    dialog.removeEventListener("close", onClose);
+  };
+}
+
 export function confirmDialog({ title, text, action, danger = false } = {}) {
   return new Promise(resolve => {
     const dialog = ensureConfirmDialog();
@@ -88,34 +119,26 @@ export function confirmDialog({ title, text, action, danger = false } = {}) {
     p.text.textContent = text ?? "";
     p.action.textContent = action ?? "OK";
     p.action.className = danger ? "btn-danger" : "btn";
-    let down = false;
     let done = false;
+    let detach = () => {};
     const finish = result => {
       if (done) return;
       done = true;
-      dialog.removeEventListener("close", onClose);
-      dialog.removeEventListener("cancel", onCancel);
-      dialog.removeEventListener("click", onClick);
-      dialog.removeEventListener("pointerdown", onDown);
+      detach();
       if (dialog._finish === finish) dialog._finish = null;
       if (dialog.open) dialog.close();
       resolve(result);
     };
     // The close event comes late: one from the previous question must not answer this one.
-    const onClose = () => { if (!dialog.open) finish(false); };
-    const onCancel = e => { e.preventDefault(); finish(false); };
-    const onDown = e => { down = e.target === dialog; };
+    detach = bindDialogDismiss(dialog, () => finish(false));
     const onClick = e => {
-      const backdrop = down && e.target === dialog;
-      down = false;
       if (e.target === p.action) finish(true);
-      else if (backdrop || e.target === p.cancel) finish(false);
+      else if (e.target === p.cancel) finish(false);
     };
     dialog._finish = finish;
-    dialog.addEventListener("close", onClose);
-    dialog.addEventListener("cancel", onCancel);
     dialog.addEventListener("click", onClick);
-    dialog.addEventListener("pointerdown", onDown);
+    const dismiss = detach;
+    detach = () => { dismiss(); dialog.removeEventListener("click", onClick); };
 
     dialog.showModal();
     p.cancel.focus();

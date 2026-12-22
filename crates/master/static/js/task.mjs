@@ -1,7 +1,8 @@
-import { confirmDialog } from "./ui.mjs";
+import { bindDialogDismiss, confirmDialog } from "./ui.mjs";
 import {
   $, esc, tok, money, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
   statusLabel, statusClass, resolutionText, ICON, state, toast, send, scanTimes, copyText,
+  errorText, refreshNow,
 } from "./core.mjs";
 import { md } from "./md.mjs";
 import { formatHash, parseHash } from "./route.mjs";
@@ -588,13 +589,154 @@ function eventsHtml(t) {
   </section>`;
 }
 
-function menuHtml(t) {
+export function menuHtml(t) {
   const cancellable = ["queued", "running", "pre_review", "review", "failed", "needs_input"].includes(t.status);
+  const resolvable = ["review", "failed", "needs_input", "cancelled"].includes(t.status);
   return `<div class="menu" id="task-menu" popover data-key="task-menu">
     <button type="button" data-menu-action="copy-id">Копировать номер</button>
     ${t.branch ? `<button type="button" data-menu-action="copy-branch">Копировать ветку</button>` : ""}
-    ${cancellable ? `<hr><button type="button" class="danger" data-menu-action="cancel">Отменить задачу</button>` : ""}
+    ${resolvable || cancellable ? `<hr>` : ""}
+    ${resolvable ? `<button type="button" data-menu-action="resolve">Закрыть с итогом…</button>` : ""}
+    ${cancellable ? `<button type="button" class="danger" data-menu-action="cancel">Отменить задачу</button>` : ""}
   </div>`;
+}
+
+export function resolvePayload({ resolution, commit = null, note = null } = {}) {
+  const c = resolution === "integrated" && commit != null ? String(commit).trim() : "";
+  const n = note != null ? String(note).trim() : "";
+  return { resolution, commit: c || null, note: n || null };
+}
+
+function ensureResolveDialog() {
+  let dialog = document.getElementById("resolveDialog");
+  if (dialog) return dialog;
+  dialog = document.createElement("dialog");
+  dialog.id = "resolveDialog";
+  dialog.className = "resolve";
+  dialog.innerHTML = `<div class="dlg-head"><h3 id="resolveTitle"></h3></div>
+    <form>
+      <div class="field wide" role="radiogroup" aria-labelledby="resolveOutcomeLabel">
+        <div class="label" id="resolveOutcomeLabel">Итог</div>
+        <label class="check"><input type="radio" name="resolution" value="integrated">Использовано — результат взят в свой коммит</label>
+        <label class="check"><input type="radio" name="resolution" value="superseded">Заменено другим решением</label>
+        <label class="check"><input type="radio" name="resolution" value="rejected">Отклонено — результат не годится</label>
+      </div>
+      <label class="field wide" data-resolve-commit>Коммит
+        <input type="text" name="commit" pattern="[0-9a-fA-F]{7,40}" autocomplete="off" spellcheck="false">
+        <span class="hint">7–40 символов, необязательно</span>
+      </label>
+      <label class="field wide">Комментарий
+        <input type="text" name="note" maxlength="1000" autocomplete="off">
+      </label>
+      <p class="hint wide" data-resolve-pr hidden>Открытый PR будет закрыт с комментарием.</p>
+      <div class="buttons">
+        <span class="err" data-resolve-error role="alert"></span>
+        <button type="button" class="btn-ghost" data-resolve-cancel>Отмена</button>
+        <button type="submit" class="btn" data-resolve-submit>Закрыть задачу</button>
+      </div>
+    </form>`;
+  document.body.appendChild(dialog);
+  return dialog;
+}
+
+async function resolveTask(t) {
+  const dialog = ensureResolveDialog();
+  if (dialog._finish) dialog._finish(null);
+  const form = dialog.querySelector("form");
+  const title = dialog.querySelector("#resolveTitle");
+  const radios = Array.from(form.querySelectorAll('input[name="resolution"]'));
+  const commitField = form.querySelector("[data-resolve-commit]");
+  const commitInput = form.elements.commit;
+  const noteInput = form.elements.note;
+  const prLine = form.querySelector("[data-resolve-pr]");
+  const error = form.querySelector("[data-resolve-error]");
+  const cancelBtn = form.querySelector("[data-resolve-cancel]");
+  const submitBtn = form.querySelector("[data-resolve-submit]");
+
+  const initial = t.status === "failed" || t.status === "cancelled" ? "superseded" : "integrated";
+  const syncCommit = () => {
+    const integrated = radios.some(r => r.checked && r.value === "integrated");
+    commitField.hidden = !integrated;
+    commitInput.disabled = !integrated;
+  };
+
+  title.textContent = `Закрыть задачу #${t.id}`;
+  for (const r of radios) r.checked = r.value === initial;
+  commitInput.value = "";
+  noteInput.value = "";
+  error.textContent = "";
+  submitBtn.disabled = false;
+  const hasPr = t.pr_number != null || !!t.pr_url;
+  prLine.hidden = !(hasPr && t.status !== "cancelled");
+  syncCommit();
+
+  await new Promise(resolve => {
+    let done = false;
+    let busy = false;
+    let detach = () => {};
+    const finish = result => {
+      if (done) return;
+      done = true;
+      detach();
+      if (dialog._finish === finish) dialog._finish = null;
+      if (dialog.open) dialog.close();
+      resolve(result);
+    };
+    detach = bindDialogDismiss(dialog, () => finish(null));
+    const onSubmit = async e => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      error.textContent = "";
+      submitBtn.disabled = true;
+      const payload = resolvePayload({
+        resolution: radios.find(r => r.checked)?.value || "integrated",
+        commit: commitInput.value,
+        note: noteInput.value,
+      });
+      try {
+        const r = await fetch(`api/tasks/${t.id}/resolve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!r.ok) {
+          const raw = await r.text().catch(() => "");
+          error.textContent = errorText(r.status, r.statusText, raw);
+          return;
+        }
+        const data = await r.json().catch(() => null);
+        const warning = data && typeof data.warning === "string" && data.warning ? data.warning : null;
+        finish({ warning });
+      } catch (err) {
+        error.textContent = err && err.message ? err.message : String(err);
+      } finally {
+        busy = false;
+        if (!done) submitBtn.disabled = false;
+      }
+    };
+    const onCancel = () => finish(null);
+    const onChange = e => { if (e.target && e.target.name === "resolution") syncCommit(); };
+    form.addEventListener("submit", onSubmit);
+    cancelBtn.addEventListener("click", onCancel);
+    form.addEventListener("change", onChange);
+    const dismiss = detach;
+    detach = () => {
+      dismiss();
+      form.removeEventListener("submit", onSubmit);
+      cancelBtn.removeEventListener("click", onCancel);
+      form.removeEventListener("change", onChange);
+    };
+    dialog._finish = finish;
+    dialog.showModal();
+    const checked = radios.find(r => r.checked);
+    if (checked) checked.focus();
+  }).then(async result => {
+    if (!result) return;
+    toast(result.warning || `Задача #${t.id} закрыта`, result.warning ? "bad" : "ok");
+    await refreshNow();
+    if (state.selectedTaskId === t.id) loadDrawer(t.id, true);
+  });
 }
 
 /* ---------- scroll, log pinning and tab underline ---------- */
@@ -773,6 +915,7 @@ export function mount() {
       const act = menuAct.dataset.menuAction;
       if (act === "copy-id") copyText("#" + t.id);
       else if (act === "copy-branch") { if (t.branch) copyText(t.branch); }
+      else if (act === "resolve") resolveTask(t);
       else if (act === "cancel") cancelTask(t);
       return;
     }

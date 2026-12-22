@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { taskSteps, taskTabs } from "../js/taskview.mjs";
+import { menuHtml, resolvePayload } from "../js/task.mjs";
 
 const ids = steps => steps.map(s => s.id);
 const states = steps => Object.fromEntries(steps.map(s => [s.id, s.state]));
@@ -195,4 +196,50 @@ test("task parameters show the task group escaped when set", async () => {
   assert.deepEqual(rows.find(r => r[0] === "Группа"), ["Группа", "g&lt;&quot;x&quot;&gt;&amp;1"]);
   assert.equal(taskDetailRows({ ...base, batch_id: null }, "m").some(r => r[0] === "Группа"), false);
   assert.equal(taskDetailRows({ ...base, batch_id: "" }, "m").some(r => r[0] === "Группа"), false);
+});
+
+
+test("resolvePayload: commit is only kept for integrated and empty values become null", () => {
+  assert.deepEqual(
+    resolvePayload({ resolution: "integrated", commit: " 27fe1a9 ", note: "  взял кусок " }),
+    { resolution: "integrated", commit: "27fe1a9", note: "взял кусок" },
+  );
+  assert.deepEqual(
+    resolvePayload({ resolution: "integrated", commit: "", note: "" }),
+    { resolution: "integrated", commit: null, note: null },
+  );
+  assert.deepEqual(
+    resolvePayload({ resolution: "integrated", commit: "   ", note: "  " }),
+    { resolution: "integrated", commit: null, note: null },
+  );
+  assert.deepEqual(
+    resolvePayload({ resolution: "superseded", commit: "27fe1a9", note: "заменил" }),
+    { resolution: "superseded", commit: null, note: "заменил" },
+  );
+  assert.deepEqual(
+    resolvePayload({ resolution: "rejected", commit: "27fe1a9", note: "" }),
+    { resolution: "rejected", commit: null, note: null },
+  );
+  assert.deepEqual(
+    resolvePayload({ resolution: "rejected" }),
+    { resolution: "rejected", commit: null, note: null },
+  );
+});
+
+test("menuHtml shows resolve for review, failed, needs_input and cancelled only", () => {
+  const resolvable = new Set(["review", "failed", "needs_input", "cancelled"]);
+  for (const status of ["queued", "running", "pre_review", "review", "merged", "failed", "needs_input", "cancelled", "resolved"]) {
+    const html = menuHtml({ status, branch: "b" });
+    assert.equal(
+      html.includes('data-menu-action="resolve"'),
+      resolvable.has(status),
+      `resolve menu item for ${status}`,
+    );
+    if (resolvable.has(status)) {
+      assert.ok(html.includes("Закрыть с итогом…"), `label for ${status}`);
+      if (status !== "cancelled") {
+        assert.ok(html.indexOf('data-menu-action="resolve"') < html.indexOf('data-menu-action="cancel"'));
+      }
+    }
+  }
 });
