@@ -23,7 +23,7 @@ fn one_line(s: &str, max: usize) -> String {
     line.chars().take(max).collect()
 }
 
-fn since(task: &TaskRow) -> DateTime<Utc> {
+pub(crate) fn since(task: &TaskRow) -> DateTime<Utc> {
     task.finished_at.unwrap_or(task.updated_at)
 }
 
