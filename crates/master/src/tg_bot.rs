@@ -1956,7 +1956,8 @@ fn reminder_repeat_due(row: &ReminderRow, now: DateTime<Utc>) -> bool {
         1 => row.first_at + chrono::Duration::hours(8),
         _ => row.sent_at + chrono::Duration::hours(24),
     };
-    now >= due
+    // After a long stop of the master several repeats can be overdue: send one.
+    now >= due && now - row.sent_at >= chrono::Duration::hours(1)
 }
 
 const REMINDER_TITLE_CAP: usize = 60;
@@ -2005,7 +2006,7 @@ pub fn render_reminder(tasks: &[db::TaskRow], now: DateTime<Utc>) -> String {
             }
         }
         for (repo, items) in groups {
-            lines.push(escape_html(repo));
+            lines.push(format!("<b>{}</b>", escape_html(repo)));
             for task in items {
                 lines.push(task_line(task));
             }
@@ -2018,7 +2019,12 @@ pub fn render_reminder(tasks: &[db::TaskRow], now: DateTime<Utc>) -> String {
     if total > shown.len() {
         lines.push(format!("и ещё {}", total - shown.len()));
     }
-    lines.join("\n")
+    // Line breaks alone are not kept in a rich message.
+    let mut html = format!("<h4>{}</h4>", lines[0]);
+    for line in &lines[1..] {
+        html.push_str(&format!("\n<p>{line}</p>"));
+    }
+    html
 }
 
 fn valid_http_url(url: &str) -> bool {
@@ -2375,6 +2381,7 @@ mod tests {
             resolution: None,
             resolution_note: None,
             resolution_commit: None,
+            batch_id: None,
         }
     }
 
@@ -2516,9 +2523,9 @@ mod tests {
         let text = render_reminder(&one, now);
         assert_eq!(
             text,
-            "⏰ Ждут решения: 3\n#29 на ревью, 10 ч — feat(admin): add editorial controls\n\
-             #27 ошибка, 11 ч — feat(cover): &lt;fix&gt; &amp; more\n\
-             #31 вопрос, 40 мин — question"
+            "<h4>⏰ Ждут решения: 3</h4>\n<p>#29 на ревью, 10 ч — feat(admin): add editorial controls</p>\n\
+             <p>#27 ошибка, 11 ч — feat(cover): &lt;fix&gt; &amp; more</p>\n\
+             <p>#31 вопрос, 40 мин — question</p>"
         );
 
         let two = vec![
@@ -2528,16 +2535,17 @@ mod tests {
         let text = render_reminder(&two, now);
         assert_eq!(
             text,
-            "⏰ Ждут решения: 2\na/b\n#1 на ревью, 1 ч — first\nc/d\n#2 на ревью, 30 мин — second"
+            "<h4>⏰ Ждут решения: 2</h4>\n<p><b>a/b</b></p>\n<p>#1 на ревью, 1 ч — first</p>\n\
+             <p><b>c/d</b></p>\n<p>#2 на ревью, 30 мин — second</p>"
         );
 
         let many: Vec<_> = (0..12)
             .map(|i| reminder_task(i + 1, "a/b", &format!("task {i}"), "review", 60, now))
             .collect();
         let text = render_reminder(&many, now);
-        assert!(text.starts_with("⏰ Ждут решения: 12\n"));
-        assert_eq!(text.matches("\n#").count(), 10);
-        assert!(text.ends_with("\nи ещё 2"));
+        assert!(text.starts_with("<h4>⏰ Ждут решения: 12</h4>\n"));
+        assert_eq!(text.matches("\n<p>#").count(), 10);
+        assert!(text.ends_with("\n<p>и ещё 2</p>"));
 
         let long = "x".repeat(70);
         let text = render_reminder(&[reminder_task(1, "a/b", &long, "review", 60, now)], now);
