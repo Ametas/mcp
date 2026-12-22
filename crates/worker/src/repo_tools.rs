@@ -92,7 +92,7 @@ impl Drop for AttrTree {
 }
 
 impl AttrTree {
-    async fn create(repo: &Path, git_dir: &Path, head: &str) -> Result<Self> {
+    fn create(git_dir: &Path) -> Result<Self> {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -119,7 +119,9 @@ impl AttrTree {
         .context("writing git alternates")?;
         std::fs::write(attr.git_dir().join("HEAD"), "ref: refs/heads/main\n")
             .context("writing temporary git HEAD")?;
-        populate_attributes(repo, head, &attr.work_tree()).await?;
+        // The temporary repository has no attributes of its own: it only serves
+        // the commit objects through `alternates`, so the work tree never decides
+        // how a change is shown.
         Ok(attr)
     }
 }
@@ -141,20 +143,20 @@ impl RepoTools {
             bail!("git merge-base returned no commit");
         }
         let git_dir = absolute_git_dir(repo).await?;
-        let attr = AttrTree::create(repo, &git_dir, &head).await?;
+        let attr = AttrTree::create(&git_dir)?;
         Ok(Self { attr, base, head })
     }
 
     async fn git(&self, args: &[&str]) -> Result<CmdOutput> {
         let work_tree = self.attr.work_tree();
-        let git_dir = self.attr.git_dir();
-        run_git_in(&work_tree, Some(&git_dir), Some(&work_tree), args).await
+        run_git_in(&work_tree, Some(&self.attr), args).await
     }
 
     /// The whole change: `git diff base head`; files over the limit are listed, not shown.
     pub async fn diff(&self, max_chars: usize) -> Result<Diff> {
         let names = self.changed_files(&self.base, &self.head).await?;
         let mut text = String::new();
+        let mut text_chars = 0u64;
         let mut omitted = Vec::new();
         for name in names {
             if is_lock_file(&name) {
@@ -165,17 +167,19 @@ impl RepoTools {
                 omitted.push(name);
                 continue;
             };
-            let mut part = patch.text;
+            // A patch cut by the stdout cap is incomplete: list the file for
+            // `file_diff` instead of showing a partial diff as if it were whole.
             if patch.cut {
-                part.push_str(&format!(
-                    "… diff for {name} truncated at {MAX_STDOUT_BYTES} bytes\n"
-                ));
-            }
-            if text.chars().count() as u64 + part.chars().count() as u64 > max_chars as u64 {
                 omitted.push(name);
                 continue;
             }
-            text.push_str(&part);
+            let part_chars = patch.text.chars().count() as u64;
+            if text_chars + part_chars > max_chars as u64 {
+                omitted.push(name);
+                continue;
+            }
+            text_chars += part_chars;
+            text.push_str(&patch.text);
         }
         Ok(Diff { text, omitted })
     }
@@ -430,7 +434,9 @@ impl RepoTools {
             ));
         }
         let end_requested = end_line.map(|e| e.min(total)).unwrap_or(total);
-        let mut formatted: Vec<(usize, String)> = Vec::new();
+        // Format the requested lines, keeping the worst-case cut notice inside
+        // the character budget.
+        let mut kept: Vec<String> = Vec::new();
         let mut used = 0usize;
         let mut next_line = start_line;
         for (line_no, raw) in lines {
@@ -439,39 +445,31 @@ impl RepoTools {
             }
             let line = cut_chars(&raw, READ_MAX_LINE_CHARS);
             let formatted_line = format!("{:>5}\t{}\n", line_no, line);
+            let reserve = if line_no < end_requested {
+                format!(
+                    "… lines {}-{} not shown, call read_file with start_line\n",
+                    line_no + 1,
+                    end_requested
+                )
+                .chars()
+                .count()
+            } else {
+                0
+            };
             let len = formatted_line.chars().count();
-            if used + len > READ_MAX_CHARS {
-                next_line = line_no;
+            if used + len + reserve > READ_MAX_CHARS {
                 break;
             }
             used += len;
-            formatted.push((line_no, formatted_line));
+            kept.push(formatted_line);
             next_line = line_no + 1;
         }
-        let truncated = next_line <= end_requested;
-        let mut out_text = String::new();
-        if truncated {
-            loop {
-                let notice = format!(
-                    "… lines {}-{} not shown, call read_file with start_line\n",
-                    next_line, end_requested
-                );
-                if used + notice.chars().count() <= READ_MAX_CHARS || formatted.is_empty() {
-                    for (_, line) in &formatted {
-                        out_text.push_str(line);
-                    }
-                    out_text.push_str(&notice);
-                    break;
-                }
-                if let Some((line_no, line)) = formatted.pop() {
-                    used -= line.chars().count();
-                    next_line = line_no;
-                }
-            }
-        } else {
-            for (_, line) in &formatted {
-                out_text.push_str(line);
-            }
+        let mut out_text: String = kept.concat();
+        if next_line <= end_requested {
+            out_text.push_str(&format!(
+                "… lines {}-{} not shown, call read_file with start_line\n",
+                next_line, end_requested
+            ));
         }
         Ok(out_text)
     }
@@ -552,13 +550,7 @@ impl RepoTools {
         end_line: Option<usize>,
     ) -> Result<BlobOutcome> {
         let work_tree = self.attr.work_tree();
-        let git_dir = self.attr.git_dir();
-        let mut command = git_command_in(
-            &work_tree,
-            Some(&git_dir),
-            Some(&work_tree),
-            &["cat-file", "blob", spec],
-        );
+        let mut command = git_command_in(&work_tree, Some(&self.attr), &["cat-file", "blob", spec]);
         let mut child = command.spawn().context("running git")?;
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -671,8 +663,15 @@ impl RepoTools {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let prefix = format!("{sha}:");
         let mut raw_lines: Vec<&str> = text.lines().collect();
+        // A cut prefix ends mid-record: it is only complete if it already has a
+        // path, a line number and at least one character of text.
         if out.cut && !out.stdout.ends_with(b"\n") {
-            raw_lines.pop();
+            let completes = raw_lines
+                .last()
+                .is_some_and(|line| grep_record_text(line.strip_prefix(&prefix).unwrap_or(line)));
+            if !completes {
+                raw_lines.pop();
+            }
         }
         let mut selected: Vec<String> = Vec::new();
         let mut used = 0usize;
@@ -692,32 +691,7 @@ impl RepoTools {
             used += len;
             selected.push(line);
         }
-        let mut result = String::new();
-        if cut {
-            loop {
-                let notice = format!(
-                    "… results cut after {} lines; narrow the search with a stricter pattern or path_glob\n",
-                    selected.len()
-                );
-                if used + notice.chars().count() <= SEARCH_MAX_CHARS || selected.is_empty() {
-                    for line in &selected {
-                        result.push_str(line);
-                        result.push('\n');
-                    }
-                    result.push_str(&notice);
-                    break;
-                }
-                if let Some(line) = selected.pop() {
-                    used -= line.chars().count() + 1;
-                }
-            }
-        } else {
-            for line in &selected {
-                result.push_str(line);
-                result.push('\n');
-            }
-        }
-        Ok(result)
+        Ok(format_search_result(&selected, cut))
     }
 
     async fn tool_list_files(
@@ -792,9 +766,13 @@ impl RepoTools {
         let count = text.chars().count();
         if patch.cut || count > FILE_DIFF_MAX_CHARS {
             let notice = if patch.cut {
-                format!("… diff cut at {FILE_DIFF_MAX_CHARS} characters (git output truncated)\n")
+                format!(
+                    "… diff cut at {FILE_DIFF_MAX_CHARS} characters (git output truncated); inspect the rest with read_file on the base and head versions, using start_line and end_line\n"
+                )
             } else {
-                format!("… diff cut at {FILE_DIFF_MAX_CHARS} characters\n")
+                format!(
+                    "… diff cut at {FILE_DIFF_MAX_CHARS} characters; inspect the rest with read_file on the base and head versions, using start_line and end_line\n"
+                )
             };
             let budget = FILE_DIFF_MAX_CHARS.saturating_sub(notice.chars().count() + 1);
             let body = cut_chars(&text, budget);
@@ -849,7 +827,9 @@ impl RepoTools {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str("… history output truncated\n");
+            text.push_str(&format!(
+                "… history output truncated at {MAX_STDOUT_BYTES} bytes; use a smaller count\n"
+            ));
         }
         Ok(text)
     }
@@ -893,70 +873,21 @@ async fn absolute_git_dir(repo: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(dir))
 }
 
-async fn populate_attributes(repo: &Path, head: &str, work_tree: &Path) -> Result<()> {
-    let out = run_git(repo, &["ls-tree", "-r", "-z", "--full-tree", head]).await?;
-    if !out.status.success() {
-        bail!(
-            "git ls-tree failed while reading attributes: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let data = &out.stdout;
-    let mut entries: Vec<&[u8]> = data.split(|&b| b == 0).filter(|e| !e.is_empty()).collect();
-    if out.cut && !data.ends_with(&[0]) {
-        entries.pop();
-    }
-    for entry in entries {
-        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-            continue;
-        };
-        let meta = String::from_utf8_lossy(&entry[..tab]);
-        let mode = meta.split(' ').next().unwrap_or("");
-        if !mode.starts_with("100") {
-            continue;
-        }
-        let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) else {
-            continue;
-        };
-        if path.rsplit('/').next() != Some(".gitattributes") || !safe_attr_path(path) {
-            continue;
-        }
-        let spec = format!("{head}:{path}");
-        let blob = run_git(repo, &["cat-file", "blob", &spec]).await?;
-        if !blob.status.success() || blob.cut {
-            continue;
-        }
-        let target = work_tree.join(path);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).context("creating attribute directory")?;
-        }
-        std::fs::write(&target, &blob.stdout).context("writing attributes")?;
-    }
-    Ok(())
-}
-
-fn safe_attr_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.chars().any(|c| c.is_control())
-        && path
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != ".." && c != ".git")
-}
-
-fn git_command_in(
-    dir: &Path,
-    git_dir: Option<&Path>,
-    work_tree: Option<&Path>,
-    args: &[&str],
-) -> Command {
+fn git_command_in(dir: &Path, attr: Option<&AttrTree>, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
-        .args(["--no-pager", "-c", "core.quotePath=false"])
+        .args([
+            "--no-pager",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+        ])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -968,26 +899,19 @@ fn git_command_in(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(git_dir) = git_dir {
-        command.env("GIT_DIR", git_dir);
-    }
-    if let Some(work_tree) = work_tree {
-        command.env("GIT_WORK_TREE", work_tree);
+    if let Some(attr) = attr {
+        command.env("GIT_DIR", attr.git_dir());
+        command.env("GIT_WORK_TREE", attr.work_tree());
     }
     command
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<CmdOutput> {
-    run_git_in(dir, None, None, args).await
+    run_git_in(dir, None, args).await
 }
 
-async fn run_git_in(
-    dir: &Path,
-    git_dir: Option<&Path>,
-    work_tree: Option<&Path>,
-    args: &[&str],
-) -> Result<CmdOutput> {
-    let mut command = git_command_in(dir, git_dir, work_tree, args);
+async fn run_git_in(dir: &Path, attr: Option<&AttrTree>, args: &[&str]) -> Result<CmdOutput> {
+    let mut command = git_command_in(dir, attr, args);
     let mut child = command.spawn().context("running git")?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -1024,6 +948,8 @@ async fn run_git_in(
     }
 }
 
+/// Reads stdout up to `MAX_STDOUT_BYTES`; kills and reaps git as soon as the cap
+/// is reached so it cannot block on a full pipe, and keeps the captured prefix.
 async fn read_limited_stdout(
     child: &mut Child,
     stdout: &mut ChildStdout,
@@ -1039,6 +965,7 @@ async fn read_limited_stdout(
             let take = MAX_STDOUT_BYTES - buf.len();
             buf.extend_from_slice(&chunk[..take]);
             let _ = child.start_kill();
+            let _ = child.wait().await;
             return Ok((buf, true));
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -1282,6 +1209,46 @@ fn is_binary_diff(text: &str) -> bool {
     text.lines().any(|l| l.starts_with("Binary files "))
 }
 
+/// Whether a `git grep -n` record (after stripping `<sha>:`) has text after
+/// its `<path>:<line>:` prefix.
+fn grep_record_text(record: &str) -> bool {
+    let mut parts = record.splitn(3, ':');
+    let (Some(path), Some(line), Some(text)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !path.is_empty()
+        && !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+        && !text.is_empty()
+}
+
+/// Builds a search result within the character budget: the notice is counted
+/// against the limit, and lines are dropped from the end until it fits.
+fn format_search_result(selected: &[String], cut: bool) -> String {
+    let mut kept: Vec<&str> = selected.iter().map(String::as_str).collect();
+    loop {
+        let notice = if cut {
+            format!(
+                "… results cut after {} lines; narrow the search with a stricter pattern or path_glob\n",
+                kept.len()
+            )
+        } else {
+            String::new()
+        };
+        let body_len: usize = kept.iter().map(|l| l.chars().count() + 1).sum();
+        if body_len + notice.chars().count() <= SEARCH_MAX_CHARS || kept.is_empty() {
+            let mut result = String::new();
+            for line in &kept {
+                result.push_str(line);
+                result.push('\n');
+            }
+            result.push_str(&notice);
+            return result;
+        }
+        kept.pop();
+    }
+}
+
 fn cut_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -1399,7 +1366,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> Fixture {
+    fn fixture_dir() -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "repo-tools-test-{}-{}-{}",
@@ -1411,6 +1378,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixture() -> Fixture {
+        let dir = fixture_dir();
         git(&dir, &["init", "-q"]);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("notes")).unwrap();
@@ -1961,6 +1933,196 @@ mod tests {
             .unwrap();
         assert!(fd.contains("hello head"), "{fd}");
         assert!(!fd.contains("Binary files"), "{fd}");
+    }
+
+    #[tokio::test]
+    async fn diff_ignores_global_attributes() {
+        let f = fixture();
+        // Point the host's global and per-user attribute files at `* -diff`
+        // through the environment (git still reads HOME and the XDG config).
+        let home = std::env::temp_dir().join(format!(
+            "repo-tools-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let xdg_attrs = home.join("git/attributes");
+        std::fs::create_dir_all(xdg_attrs.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_attrs, "* -diff\n").unwrap();
+        let old_home = std::env::var_os("HOME");
+        let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        // SAFETY: this test is the only one that reads these variables.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", &home);
+        }
+        let t = tools(&f).await;
+        let d = t.diff(60_000).await.unwrap();
+        let fd = t
+            .call("file_diff", &serde_json::json!({"path": "src.txt"}))
+            .await
+            .unwrap();
+        unsafe {
+            match old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match old_xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(d.text.contains("hello head"), "{}", d.text);
+        assert!(!d.text.contains("Binary files a/src.txt"), "{}", d.text);
+        assert!(fd.contains("hello head"), "{fd}");
+        assert!(!fd.contains("Binary files"), "{fd}");
+    }
+
+    #[tokio::test]
+    async fn file_history_truncation_notice() {
+        let dir = fixture_dir();
+        git(&dir, &["init", "-q"]);
+        // 25 commits, each touching src.txt and carrying a ~1 MiB subject, so
+        // 20 history lines exceed the stdout cap.
+        let long_subject = "subject ".repeat(140_000);
+        for i in 0..25 {
+            std::fs::write(dir.join("src.txt"), format!("line {i}\n")).unwrap();
+            git(&dir, &["add", "-f", "src.txt"]);
+            std::fs::write(dir.join("message.txt"), format!("{i} {long_subject}\n")).unwrap();
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qF",
+                    "message.txt",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let head = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let t = RepoTools::open(&dir, &head, &head).await.unwrap();
+        let hist = t
+            .call(
+                "file_history",
+                &serde_json::json!({"path": "src.txt", "count": 20}),
+            )
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            hist.contains("… history output truncated"),
+            "len={} tail={:?}",
+            hist.len(),
+            &hist[hist.len().saturating_sub(120)..]
+        );
+        assert!(
+            hist.contains("smaller count"),
+            "{}",
+            &hist[hist.len().saturating_sub(200)..]
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_omits_patch_cut_by_stdout_cap() {
+        let f = fixture();
+        let mut huge = String::from("// huge diff\n");
+        for i in 0..120_000 {
+            huge.push_str(&format!(
+                "line {i} with some padding to exceed the four megabyte stdout capture limit\n"
+            ));
+        }
+        assert!(huge.len() > MAX_STDOUT_BYTES);
+        std::fs::write(f.dir.join("huge_edit.txt"), huge).unwrap();
+        std::fs::write(f.dir.join("zz_small_after.txt"), "small after huge\n").unwrap();
+        git(&f.dir, &["add", "."]);
+        git(&f.dir, &["commit", "-qm", "huge edit"]);
+        let head = git(&f.dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let t = RepoTools::open(&f.dir, &f.base, &head).await.unwrap();
+        let d = t.diff(5_000_000).await.unwrap();
+        assert!(
+            d.omitted.contains(&"huge_edit.txt".to_string()),
+            "{:?}",
+            d.omitted
+        );
+        assert!(!d.text.contains("huge_edit.txt"), "{}", d.text.len());
+        assert!(d.text.contains("small after huge"), "{}", d.text.len());
+    }
+
+    #[tokio::test]
+    async fn file_diff_patch_points_to_ranged_reads() {
+        let f = fixture();
+        let t = tools(&f).await;
+        let big = t
+            .call("file_diff", &serde_json::json!({"path": "big.txt"}))
+            .await
+            .unwrap();
+        assert!(big.contains("read_file"), "{big}");
+        assert!(big.contains("base"), "{big}");
+        assert!(big.contains("head"), "{big}");
+        assert!(big.chars().count() <= FILE_DIFF_MAX_CHARS);
+    }
+
+    #[tokio::test]
+    async fn search_keeps_long_cut_line() {
+        let f = fixture();
+        let long = format!("needle {}\n", "x".repeat(5 * 1024 * 1024));
+        std::fs::write(f.dir.join("oneline.txt"), long).unwrap();
+        git(&f.dir, &["add", "oneline.txt"]);
+        git(&f.dir, &["commit", "-qm", "one long line"]);
+        let head = git(&f.dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let t = RepoTools::open(&f.dir, &f.base, &head).await.unwrap();
+        let out = t
+            .call(
+                "search",
+                &serde_json::json!({"pattern": "needle", "path_glob": "oneline.txt"}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.contains("oneline.txt:1:needle"),
+            "{}",
+            &out[..out.len().min(200)]
+        );
+        assert!(out.contains("narrow"), "{out}");
+        assert!(out.chars().count() <= SEARCH_MAX_CHARS);
+    }
+
+    #[tokio::test]
+    async fn search_worst_case_line_budget() {
+        let f = fixture();
+        let mut long = String::new();
+        for i in 0..SEARCH_MAX_LINES + 5 {
+            long.push_str(&format!(
+                "{i} needle {}\n",
+                "x".repeat(SEARCH_MAX_LINE_CHARS * 4)
+            ));
+        }
+        std::fs::write(f.dir.join("cap.txt"), long).unwrap();
+        git(&f.dir, &["add", "cap.txt"]);
+        git(&f.dir, &["commit", "-qm", "cap"]);
+        let head = git(&f.dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let t = RepoTools::open(&f.dir, &f.base, &head).await.unwrap();
+        let out = t
+            .call(
+                "search",
+                &serde_json::json!({"pattern": "needle", "path_glob": "cap.txt"}),
+            )
+            .await
+            .unwrap();
+        assert!(out.chars().count() <= SEARCH_MAX_CHARS);
+        assert!(out.contains("narrow"), "{out}");
     }
 
     #[tokio::test]
