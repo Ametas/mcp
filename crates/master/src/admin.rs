@@ -242,6 +242,7 @@ pub fn router(st: AppState) -> Router<AppState> {
                 .route("/api/review-settings", put(update_review_settings))
                 .route("/api/spec-check", post(update_spec_check_settings))
                 .route("/api/currency", post(update_currency))
+                .route("/api/notice-ttl", post(update_notice_ttl))
                 .route("/api/keys/{id}", put(update_key).delete(delete_key))
                 .route("/api/keys/{id}/check", post(check_key))
                 .route("/api/sandboxes", post(create_sandbox))
@@ -288,6 +289,21 @@ struct CurrencyInput {
 
 async fn update_currency(State(st): State<AppState>, Json(input): Json<CurrencyInput>) -> Response {
     match ui::save_currency(&st.db, &input.currency).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NoticeTtlInput {
+    minutes: i64,
+}
+
+async fn update_notice_ttl(
+    State(st): State<AppState>,
+    Json(input): Json<NoticeTtlInput>,
+) -> Response {
+    match ui::save_notice_ttl(&st.db, input.minutes).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -452,6 +468,8 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
                "telegram_login": auth::telegram_enabled(st), "usage": usage,
                "currency": ui::currency(&st.db, &st.cfg.currency).await?,
+               "tg_notice_ttl_min": ui::notice_ttl_min(&st.db).await?,
+               "tg_bot": st.cfg.telegram.as_ref().is_some_and(|tg| tg.bot),
                "review": review::settings(&st.db, &st.cfg.review).await?,
                "spec_check": spec_check::settings(&st.db).await?,
                "keys": catalog::key_views(&st.db).await?,

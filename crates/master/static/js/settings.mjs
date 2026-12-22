@@ -216,12 +216,28 @@ async function saveCheck(kind) {
 }
 
 /* ---------- display ---------- */
+export function noticeTtlPayload(raw) {
+  return { minutes: Number(raw) };
+}
+
 function renderCurrency(d) {
   const cur = d.currency;
   const curInput = $("currency-input");
   // Keep an unsaved edit: refresh the field only while it holds the saved value.
   if (curInput && document.activeElement !== curInput && curInput.value === curInput.defaultValue) curInput.value = cur;
   if (curInput) curInput.defaultValue = cur;
+}
+
+function renderNoticeTtl(d) {
+  const form = $("noticeTtlForm");
+  if (form) form.hidden = !d.tg_bot;
+  const ttl = d.tg_notice_ttl_min;
+  const input = $("notice-ttl-input");
+  if (!input || ttl == null) return;
+  const value = String(ttl);
+  // Keep an unsaved edit: refresh the field only while it holds the saved value.
+  if (document.activeElement !== input && input.value === input.defaultValue) input.value = value;
+  input.defaultValue = value;
 }
 
 function syncMotionControl() {
@@ -233,6 +249,7 @@ function syncMotionControl() {
 
 function renderDisplay(d) {
   renderCurrency(d);
+  renderNoticeTtl(d);
   syncMotionControl();
 }
 
@@ -247,7 +264,7 @@ export function render(d) {
     rendered.checks = checksKey;
     renderChecks(d);
   }
-  const displayKey = JSON.stringify([d.currency, motionMode()]);
+  const displayKey = JSON.stringify([d.currency, d.tg_notice_ttl_min, d.tg_bot, motionMode()]);
   if (rendered.display !== displayKey) {
     rendered.display = displayKey;
     renderDisplay(d);
@@ -287,6 +304,13 @@ export function mount(root) {
             <button class="btn-ghost sm" type="submit">Сохранить</button>
             <span class="err" id="currencyErr"></span>
           </form>
+          <form id="noticeTtlForm" class="display-row" hidden>
+            <label class="field"><span class="label">Удалять уведомления Telegram через, мин</span>
+              <input id="notice-ttl-input" name="minutes" type="number" min="0" max="2820" step="1" required>
+              <span class="hint">0 — не удалять</span></label>
+            <button class="btn-ghost sm" type="submit">Сохранить</button>
+            <span class="err" id="noticeTtlErr"></span>
+          </form>
           <div class="display-row">
             <div class="field"><span class="label" id="motion-label">Анимации</span>
               <span class="hint">Применяется сразу</span></div>
@@ -305,6 +329,12 @@ export function mount(root) {
     const value = f.currency.value;
     // Saved: let the next refresh show the server's (trimmed) value.
     if (await send("POST", "api/currency", { currency: value }, $("currencyErr"), "Валюта сохранена")) f.currency.defaultValue = value;
+  });
+  $("noticeTtlForm").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const value = Number(f.minutes.value);
+    if (await send("POST", "api/notice-ttl", noticeTtlPayload(f.minutes.value), $("noticeTtlErr"), "Настройки сохранены")) f.minutes.defaultValue = String(value);
   });
   $("motion-seg").addEventListener("change", e => {
     const input = e.target && typeof e.target.closest === "function" ? e.target.closest("input[name=motion]") : null;
