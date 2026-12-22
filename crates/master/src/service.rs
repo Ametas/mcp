@@ -527,19 +527,13 @@ pub fn validate_resolution(
     if !matches!(resolution, "integrated" | "superseded" | "rejected") {
         bail!("resolution должен быть integrated, superseded или rejected, а не {resolution}");
     }
-    match commit {
-        Some(c) => {
-            if resolution != "integrated" {
-                bail!("commit передаётся только с resolution: integrated");
-            }
-            if !(7..=40).contains(&c.len()) || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("commit должен быть от 7 до 40 шестнадцатеричных символов, а не {c}");
-            }
+    if let Some(c) = commit {
+        if resolution != "integrated" {
+            bail!("commit передаётся только с resolution: integrated");
         }
-        None if resolution == "integrated" => {
-            bail!("для resolution: integrated нужен commit (7–40 шестнадцатеричных символов)");
+        if !(7..=40).contains(&c.len()) || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("commit должен быть от 7 до 40 шестнадцатеричных символов, а не {c}");
         }
-        None => {}
     }
     if let Some(n) = note
         && n.chars().count() > 1000
@@ -1117,7 +1111,11 @@ mod tests {
         assert!(validate_resolution("done", None, None).is_err());
         assert!(validate_resolution("rejected", Some("27fe1a9"), None).is_err());
         assert!(validate_resolution("superseded", Some("27fe1a9"), None).is_err());
-        assert!(validate_resolution("integrated", None, None).is_err());
+        assert!(validate_resolution("integrated", None, None).is_ok());
+        assert_eq!(
+            db::resolution_text("integrated", Some("частями"), None),
+            "использовано — частями"
+        );
         assert!(validate_resolution("integrated", Some("27fe1a"), None).is_err());
         assert!(validate_resolution("integrated", Some("zzzzzzz"), None).is_err());
         assert!(validate_resolution("integrated", Some("27fe1a9xyz"), None).is_err());

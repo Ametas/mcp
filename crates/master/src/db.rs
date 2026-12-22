@@ -1094,7 +1094,10 @@ pub async fn resolve(
 /// The event text and the PR comment of a resolution.
 pub fn resolution_text(resolution: &str, note: Option<&str>, commit: Option<&str>) -> String {
     let mut s = match resolution {
-        "integrated" => format!("использовано в {}", commit.unwrap_or("")),
+        "integrated" => match commit {
+            Some(c) => format!("использовано в {c}"),
+            None => "использовано".to_string(),
+        },
         "superseded" => "заменено".to_string(),
         _ => "отклонено".to_string(),
     };

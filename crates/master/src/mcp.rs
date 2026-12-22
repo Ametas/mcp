@@ -274,7 +274,7 @@ pub struct ResolveTask {
     pub id: i64,
     /// integrated (used in your own commit), superseded or rejected.
     pub resolution: String,
-    /// The commit that used the result, 7–40 hex chars; required with integrated, not allowed otherwise.
+    /// The commit that used the result, 7–40 hex chars; only with integrated.
     pub commit: Option<String>,
     /// Why, up to 1000 characters.
     pub note: Option<String>,
