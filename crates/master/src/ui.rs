@@ -2,11 +2,20 @@
 use crate::db::Db;
 
 pub const DEFAULT_NOTICE_TTL_MIN: i64 = 60;
+pub const DEFAULT_REMINDER_MIN: i64 = 30;
 
 pub fn validate_notice_ttl(min: i64) -> anyhow::Result<i64> {
     anyhow::ensure!(
         (0..=2820).contains(&min),
         "время удаления — от 0 до 2820 минут"
+    );
+    Ok(min)
+}
+
+pub fn validate_reminder_min(min: i64) -> anyhow::Result<i64> {
+    anyhow::ensure!(
+        (0..=1440).contains(&min),
+        "время напоминания — от 0 до 1440 минут"
     );
     Ok(min)
 }
@@ -26,6 +35,29 @@ pub async fn save_notice_ttl(db: &Db, min: i64) -> anyhow::Result<()> {
     let value = validate_notice_ttl(min)?;
     sqlx::query(
         "INSERT INTO ui_settings (key, value) VALUES ('tg_notice_ttl_min', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(value.to_string())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn reminder_min(db: &Db) -> sqlx::Result<i64> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM ui_settings WHERE key = 'tg_reminder_min'")
+            .fetch_optional(db)
+            .await?;
+    Ok(value
+        .and_then(|v| v.parse::<i64>().ok())
+        .and_then(|v| validate_reminder_min(v).ok())
+        .unwrap_or(DEFAULT_REMINDER_MIN))
+}
+
+pub async fn save_reminder_min(db: &Db, min: i64) -> anyhow::Result<()> {
+    let value = validate_reminder_min(min)?;
+    sqlx::query(
+        "INSERT INTO ui_settings (key, value) VALUES ('tg_reminder_min', $1) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
     )
     .bind(value.to_string())
@@ -66,7 +98,7 @@ pub async fn save_currency(db: &Db, raw: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_currency, validate_notice_ttl};
+    use super::{validate_currency, validate_notice_ttl, validate_reminder_min};
 
     #[test]
     fn currency_is_trimmed_and_bounded() {
@@ -86,5 +118,14 @@ mod tests {
         }
         assert!(validate_notice_ttl(-1).is_err());
         assert!(validate_notice_ttl(2821).is_err());
+    }
+
+    #[test]
+    fn reminder_min_is_bounded() {
+        for ok in [0, 30, 1440] {
+            assert_eq!(validate_reminder_min(ok).unwrap(), ok);
+        }
+        assert!(validate_reminder_min(-1).is_err());
+        assert!(validate_reminder_min(1441).is_err());
     }
 }

@@ -239,6 +239,10 @@ export function noticeTtlPayload(raw) {
   return { minutes: Number(raw) };
 }
 
+export function reminderDelayPayload(raw) {
+  return { minutes: Number(raw) };
+}
+
 function renderCurrency(d) {
   const cur = d.currency;
   const curInput = $("currency-input");
@@ -259,6 +263,18 @@ function renderNoticeTtl(d) {
   input.defaultValue = value;
 }
 
+function renderReminderDelay(d) {
+  const form = $("reminderDelayForm");
+  if (form) form.hidden = !d.tg_bot;
+  const delay = d.tg_reminder_min;
+  const input = $("reminder-delay-input");
+  if (!input || delay == null) return;
+  const value = String(delay);
+  // Keep an unsaved edit: refresh the field only while it holds the saved value.
+  if (document.activeElement !== input && input.value === input.defaultValue) input.value = value;
+  input.defaultValue = value;
+}
+
 function syncMotionControl() {
   const mode = motionMode();
   document.querySelectorAll("#motion-seg input[name=motion]").forEach(input => {
@@ -269,6 +285,7 @@ function syncMotionControl() {
 function renderDisplay(d) {
   renderCurrency(d);
   renderNoticeTtl(d);
+  renderReminderDelay(d);
   syncMotionControl();
 }
 
@@ -283,7 +300,7 @@ export function render(d) {
     rendered.checks = checksKey;
     renderChecks(d);
   }
-  const displayKey = JSON.stringify([d.currency, d.tg_notice_ttl_min, d.tg_bot, motionMode()]);
+  const displayKey = JSON.stringify([d.currency, d.tg_notice_ttl_min, d.tg_reminder_min, d.tg_bot, motionMode()]);
   if (rendered.display !== displayKey) {
     rendered.display = displayKey;
     renderDisplay(d);
@@ -330,6 +347,13 @@ export function mount(root) {
             <button class="btn-ghost sm" type="submit">Сохранить</button>
             <span class="err" id="noticeTtlErr"></span>
           </form>
+          <form id="reminderDelayForm" class="display-row" hidden>
+            <label class="field"><span class="label">Напоминать о задачах без решения через, мин</span>
+              <input id="reminder-delay-input" name="minutes" type="number" min="0" max="1440" step="1" required>
+              <span class="hint">0 — не напоминать</span></label>
+            <button class="btn-ghost sm" type="submit">Сохранить</button>
+            <span class="err" id="reminderDelayErr"></span>
+          </form>
           <div class="display-row">
             <div class="field"><span class="label" id="motion-label">Анимации</span>
               <span class="hint">Применяется сразу</span></div>
@@ -354,6 +378,12 @@ export function mount(root) {
     const f = e.target.elements;
     const value = Number(f.minutes.value);
     if (await send("POST", "api/notice-ttl", noticeTtlPayload(f.minutes.value), $("noticeTtlErr"), "Настройки сохранены")) f.minutes.defaultValue = String(value);
+  });
+  $("reminderDelayForm").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const value = Number(f.minutes.value);
+    if (await send("POST", "api/reminder-delay", reminderDelayPayload(f.minutes.value), $("reminderDelayErr"), "Настройки сохранены")) f.minutes.defaultValue = String(value);
   });
   $("motion-seg").addEventListener("change", e => {
     const input = e.target && typeof e.target.closest === "function" ? e.target.closest("input[name=motion]") : null;

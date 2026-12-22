@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::AdminAuth,
     db::{self, Db},
+    pending,
     service::{AppState, fmt_cost, fmt_tokens},
 };
 
@@ -52,6 +53,8 @@ pub fn spawn(st: AppState, shutdown: CancellationToken) {
         locks: StdMutex::new(HashMap::new()),
         rate_until: StdMutex::new(HashMap::new()),
         last_edit_attempt: StdMutex::new(HashMap::new()),
+        reminder_edit_attempt: StdMutex::new(HashMap::new()),
+        public_url: st.cfg.public_url.clone(),
     });
     tracing::info!("telegram bot: polling started");
     tokio::spawn(updates_loop(bot.clone(), shutdown.clone()));
@@ -233,12 +236,16 @@ impl TelegramApi {
         chat_id: i64,
         message_id: i64,
         html: &str,
+        reply_markup: Option<Value>,
     ) -> Result<Value, CallError> {
-        let body = json!({
+        let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
             "rich_message": {"html": html},
         });
+        if let Some(markup) = reply_markup {
+            body["reply_markup"] = markup;
+        }
         self.call(
             "editMessageText",
             body,
@@ -344,6 +351,44 @@ struct PendingNotice {
     html: String,
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct ReminderRow {
+    #[allow(dead_code)]
+    pub chat_id: i64,
+    pub message_id: Option<i64>,
+    pub stale_message_id: Option<i64>,
+    pub render: String,
+    pub first_at: DateTime<Utc>,
+    pub sent_at: DateTime<Utc>,
+    pub repeats: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderPlan {
+    Nothing,
+    Send,
+    Repeat,
+    Edit,
+    Remove,
+}
+
+struct ReminderContent {
+    text: String,
+    keyboard: Value,
+    render: String,
+}
+
+impl ReminderContent {
+    fn new(text: String, keyboard: Value) -> Self {
+        let render = format!("{text}\n{keyboard}");
+        Self {
+            text,
+            keyboard,
+            render,
+        }
+    }
+}
+
 struct Bot {
     db: Db,
     api: TelegramApi,
@@ -353,6 +398,8 @@ struct Bot {
     locks: StdMutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
     rate_until: StdMutex<HashMap<i64, Instant>>,
     last_edit_attempt: StdMutex<HashMap<i64, Instant>>,
+    reminder_edit_attempt: StdMutex<HashMap<i64, Instant>>,
+    public_url: Option<String>,
 }
 
 impl Bot {
@@ -455,9 +502,18 @@ impl Bot {
         }
     }
 
-    async fn edit_text(&self, chat_id: i64, message_id: i64, html: &str) -> Result<(), CallError> {
+    async fn edit_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html: &str,
+        reply_markup: Option<Value>,
+    ) -> Result<(), CallError> {
         self.check_rate(chat_id)?;
-        let res = self.api.edit_message_text(chat_id, message_id, html).await;
+        let res = self
+            .api
+            .edit_message_text(chat_id, message_id, html, reply_markup)
+            .await;
         self.note_rate_limit(Some(chat_id), &res);
         match res {
             Ok(_) => Ok(()),
@@ -602,33 +658,78 @@ impl Bot {
         };
         let chat_id = message.chat.id;
         let message_id = message.message_id;
-        if cb.data.as_deref() != Some("hide") {
-            self.answer_cb(&cb.id, None, Some(chat_id)).await;
-            return;
-        }
-        let res = {
-            let lock = self.chat_lock(chat_id);
-            let _guard = lock.lock().await;
-            self.delete_msg_retry(chat_id, message_id).await
-        };
-        match res {
-            Ok(()) => {
-                if let Err(e) = self.forget_notice(chat_id, message_id).await {
-                    tracing::warn!("telegram bot: forgetting notice in chat {chat_id}: {e}");
+        match cb.data.as_deref() {
+            Some("hide") => {
+                let res = {
+                    let lock = self.chat_lock(chat_id);
+                    let _guard = lock.lock().await;
+                    self.delete_msg_retry(chat_id, message_id).await
+                };
+                match res {
+                    Ok(()) => {
+                        if let Err(e) = self.forget_notice(chat_id, message_id).await {
+                            tracing::warn!(
+                                "telegram bot: forgetting notice in chat {chat_id}: {e}"
+                            );
+                        }
+                        self.answer_cb(&cb.id, None, Some(chat_id)).await
+                    }
+                    Err(e) => {
+                        if is_permanent_api_error(&e)
+                            && let Err(e) = self.forget_notice(chat_id, message_id).await
+                        {
+                            tracing::warn!(
+                                "telegram bot: forgetting notice in chat {chat_id}: {e}"
+                            );
+                        }
+                        tracing::warn!("telegram bot: deleting notice in chat {chat_id}: {e}");
+                        self.answer_cb(&cb.id, Some(HIDE_OLD_TEXT), Some(chat_id))
+                            .await;
+                    }
                 }
-                self.answer_cb(&cb.id, None, Some(chat_id)).await
             }
-            Err(e) => {
-                if is_permanent_api_error(&e)
-                    && let Err(e) = self.forget_notice(chat_id, message_id).await
-                {
-                    tracing::warn!("telegram bot: forgetting notice in chat {chat_id}: {e}");
+            Some("snooze") => {
+                let res = {
+                    let lock = self.chat_lock(chat_id);
+                    let _guard = lock.lock().await;
+                    self.delete_msg_retry(chat_id, message_id).await
+                };
+                match res {
+                    Ok(()) => {
+                        if let Err(e) = self.snooze_reminder(chat_id, message_id).await {
+                            tracing::warn!(
+                                "telegram bot: snoozing reminder in chat {chat_id}: {e}"
+                            );
+                        }
+                        self.answer_cb(&cb.id, None, Some(chat_id)).await
+                    }
+                    Err(e) => {
+                        if is_permanent_api_error(&e)
+                            && let Err(e) = self.snooze_reminder(chat_id, message_id).await
+                        {
+                            tracing::warn!(
+                                "telegram bot: snoozing reminder in chat {chat_id}: {e}"
+                            );
+                        }
+                        tracing::warn!("telegram bot: deleting reminder in chat {chat_id}: {e}");
+                        self.answer_cb(&cb.id, Some(HIDE_OLD_TEXT), Some(chat_id))
+                            .await;
+                    }
                 }
-                tracing::warn!("telegram bot: deleting notice in chat {chat_id}: {e}");
-                self.answer_cb(&cb.id, Some(HIDE_OLD_TEXT), Some(chat_id))
-                    .await;
             }
+            _ => self.answer_cb(&cb.id, None, Some(chat_id)).await,
         }
+    }
+
+    async fn snooze_reminder(&self, chat_id: i64, message_id: i64) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE tg_reminders SET message_id = NULL WHERE chat_id = $1 AND message_id = $2",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 
     async fn forget_notice(&self, chat_id: i64, message_id: i64) -> sqlx::Result<()> {
@@ -675,6 +776,21 @@ impl Bot {
         }
     }
 
+    fn allow_reminder_edit(&self, chat_id: i64) -> bool {
+        let mut map = self
+            .reminder_edit_attempt
+            .lock()
+            .expect("reminder edit attempt map poisoned");
+        let now = Instant::now();
+        match map.get(&chat_id) {
+            Some(last) if now.duration_since(*last) < Duration::from_secs(5 * 60) => false,
+            _ => {
+                map.insert(chat_id, now);
+                true
+            }
+        }
+    }
+
     async fn tick(&self) {
         if let Err(e) = self.update_anchors().await {
             tracing::warn!("telegram bot: updating anchors: {e}");
@@ -687,6 +803,9 @@ impl Bot {
         }
         if let Err(e) = self.delete_expired_notices().await {
             tracing::warn!("telegram bot: deleting expired notices: {e}");
+        }
+        if let Err(e) = self.update_reminders().await {
+            tracing::warn!("telegram bot: updating reminders: {e}");
         }
     }
 
@@ -812,7 +931,7 @@ impl Bot {
             if !self.allow_edit(chat_id) {
                 continue;
             }
-            match self.edit_text(chat_id, message_id, &html).await {
+            match self.edit_text(chat_id, message_id, &html, None).await {
                 Ok(()) => save_render(&self.db, chat_id, &html).await?,
                 Err(CallError::RateLimited) => {}
                 Err(CallError::Api(e)) => {
@@ -1055,6 +1174,237 @@ impl Bot {
         Ok(())
     }
 
+    async fn update_reminders(&self) -> sqlx::Result<()> {
+        let delay = crate::ui::reminder_min(&self.db).await?;
+        let now = Utc::now();
+        let tasks = if delay <= 0 {
+            Vec::new()
+        } else {
+            let min_wait = chrono::Duration::minutes(delay);
+            let max_wait = chrono::Duration::days(7);
+            pending::waiting(&self.db, None)
+                .await?
+                .into_iter()
+                .filter(|task| {
+                    let waited = now - pending::since(task);
+                    waited >= min_wait && waited <= max_wait
+                })
+                .collect::<Vec<_>>()
+        };
+        let content = if tasks.is_empty() {
+            None
+        } else {
+            let text = render_reminder(&tasks, now);
+            let keyboard = reminder_keyboard(&tasks, self.public_url.as_deref());
+            Some(ReminderContent::new(text, keyboard))
+        };
+        let chats: Vec<i64> = sqlx::query_scalar("SELECT chat_id FROM tg_chats ORDER BY chat_id")
+            .fetch_all(&self.db)
+            .await?;
+        for chat_id in chats {
+            if !self.allowed.contains(&chat_id) {
+                continue;
+            }
+            if let Err(e) = self
+                .update_reminder_chat(chat_id, content.as_ref(), now)
+                .await
+            {
+                tracing::warn!("telegram bot: reminder in chat {chat_id}: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn update_reminder_chat(
+        &self,
+        chat_id: i64,
+        content: Option<&ReminderContent>,
+        now: DateTime<Utc>,
+    ) -> sqlx::Result<()> {
+        let lock = self.chat_lock(chat_id);
+        let _guard = lock.lock().await;
+        let mut row = load_reminder(&self.db, chat_id).await?;
+        if let Some(current) = row.as_ref()
+            && let Some(stale) = current.stale_message_id
+            && current.message_id != Some(stale)
+        {
+            match self.delete_msg(chat_id, stale).await {
+                Ok(()) => {
+                    finalize_stale_reminder(&self.db, chat_id, stale).await?;
+                    row = load_reminder(&self.db, chat_id).await?;
+                }
+                Err(e) if is_permanent_api_error(&e) => {
+                    finalize_stale_reminder(&self.db, chat_id, stale).await?;
+                    row = load_reminder(&self.db, chat_id).await?;
+                }
+                Err(e) => {
+                    tracing::warn!("telegram bot: deleting stale reminder in chat {chat_id}: {e}");
+                    return Ok(());
+                }
+            }
+        }
+        let plan = plan_reminder(row.as_ref(), content.map(|c| c.render.as_str()), now);
+        match plan {
+            ReminderPlan::Nothing => {}
+            ReminderPlan::Remove => {
+                let Some(row) = row.as_ref() else {
+                    return Ok(());
+                };
+                if let Some(message_id) = row.message_id {
+                    match self.delete_msg(chat_id, message_id).await {
+                        Ok(()) => delete_reminder(&self.db, chat_id).await?,
+                        Err(e) if is_permanent_api_error(&e) => {
+                            delete_reminder(&self.db, chat_id).await?;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "telegram bot: deleting reminder in chat {chat_id}: {e}"
+                            );
+                        }
+                    }
+                } else {
+                    delete_reminder(&self.db, chat_id).await?;
+                }
+            }
+            ReminderPlan::Send => {
+                let Some(content) = content else {
+                    return Ok(());
+                };
+                match self
+                    .send_rich_retry(
+                        chat_id,
+                        &content.text,
+                        false,
+                        Some(content.keyboard.clone()),
+                    )
+                    .await
+                {
+                    Ok(message_id) => {
+                        sqlx::query(
+                            "INSERT INTO tg_reminders \
+                             (chat_id, message_id, render, first_at, sent_at, repeats) \
+                             VALUES ($1, $2, $3, now(), now(), 0)",
+                        )
+                        .bind(chat_id)
+                        .bind(message_id)
+                        .bind(&content.render)
+                        .execute(&self.db)
+                        .await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!("telegram bot: sending reminder in chat {chat_id}: {e}");
+                    }
+                }
+            }
+            ReminderPlan::Repeat => {
+                let (Some(content), Some(row)) = (content, row.as_ref()) else {
+                    return Ok(());
+                };
+                match self
+                    .send_rich_retry(
+                        chat_id,
+                        &content.text,
+                        false,
+                        Some(content.keyboard.clone()),
+                    )
+                    .await
+                {
+                    Ok(message_id) => {
+                        if let Some(old_id) = row.message_id {
+                            sqlx::query(
+                                "UPDATE tg_reminders SET message_id = $2, \
+                                 stale_message_id = $3, render = $4, sent_at = now() \
+                                 WHERE chat_id = $1",
+                            )
+                            .bind(chat_id)
+                            .bind(message_id)
+                            .bind(old_id)
+                            .bind(&content.render)
+                            .execute(&self.db)
+                            .await?;
+                            if self.delete_stale_reminder(chat_id, old_id).await {
+                                finalize_stale_reminder(&self.db, chat_id, old_id).await?;
+                            }
+                        } else {
+                            sqlx::query(
+                                "UPDATE tg_reminders SET message_id = $2, \
+                                 stale_message_id = NULL, render = $3, sent_at = now(), \
+                                 repeats = repeats + 1 WHERE chat_id = $1",
+                            )
+                            .bind(chat_id)
+                            .bind(message_id)
+                            .bind(&content.render)
+                            .execute(&self.db)
+                            .await?;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("telegram bot: repeating reminder in chat {chat_id}: {e}");
+                    }
+                }
+            }
+            ReminderPlan::Edit => {
+                let (Some(content), Some(row)) = (content, row.as_ref()) else {
+                    return Ok(());
+                };
+                let Some(message_id) = row.message_id else {
+                    return Ok(());
+                };
+                if !self.allow_reminder_edit(chat_id) {
+                    return Ok(());
+                }
+                match self
+                    .edit_text(
+                        chat_id,
+                        message_id,
+                        &content.text,
+                        Some(content.keyboard.clone()),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        update_reminder_render(&self.db, chat_id, &content.render).await?;
+                    }
+                    Err(CallError::RateLimited) => {}
+                    Err(CallError::Api(e)) => {
+                        if e.is_not_modified() {
+                            update_reminder_render(&self.db, chat_id, &content.render).await?;
+                        } else if e.is_anchor_gone() {
+                            sqlx::query(
+                                "UPDATE tg_reminders SET message_id = NULL WHERE chat_id = $1",
+                            )
+                            .bind(chat_id)
+                            .execute(&self.db)
+                            .await?;
+                        } else {
+                            tracing::warn!(
+                                "telegram bot: editing reminder in chat {chat_id}: \
+                                 telegram API error in {}: {}",
+                                e.method,
+                                e.error_code
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("telegram bot: editing reminder in chat {chat_id}: {e}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_stale_reminder(&self, chat_id: i64, message_id: i64) -> bool {
+        match self.delete_msg(chat_id, message_id).await {
+            Ok(()) => true,
+            Err(e) if is_permanent_api_error(&e) => true,
+            Err(e) => {
+                tracing::warn!("telegram bot: deleting old reminder in chat {chat_id}: {e}");
+                false
+            }
+        }
+    }
+
     async fn build_notice_html(&self, task: &TransitionTask) -> String {
         let usage = match db::task_usage(&self.db, task.id).await {
             Ok(usage) => usage,
@@ -1158,6 +1508,45 @@ async fn clear_anchor(db: &Db, chat_id: i64) -> sqlx::Result<()> {
     .bind(chat_id)
     .execute(db)
     .await?;
+    Ok(())
+}
+
+async fn load_reminder(db: &Db, chat_id: i64) -> sqlx::Result<Option<ReminderRow>> {
+    sqlx::query_as(
+        "SELECT chat_id, message_id, stale_message_id, render, first_at, sent_at, repeats \
+         FROM tg_reminders WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_optional(db)
+    .await
+}
+
+async fn delete_reminder(db: &Db, chat_id: i64) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM tg_reminders WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn finalize_stale_reminder(db: &Db, chat_id: i64, message_id: i64) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE tg_reminders SET stale_message_id = NULL, repeats = repeats + 1 \
+         WHERE chat_id = $1 AND stale_message_id = $2",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn update_reminder_render(db: &Db, chat_id: i64, render: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE tg_reminders SET render = $2 WHERE chat_id = $1")
+        .bind(chat_id)
+        .bind(render)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
@@ -1534,6 +1923,147 @@ pub fn plan_transitions(
     plan
 }
 
+pub fn plan_reminder(
+    row: Option<&ReminderRow>,
+    content: Option<&str>,
+    now: DateTime<Utc>,
+) -> ReminderPlan {
+    let Some(content) = content else {
+        return if row.is_some() {
+            ReminderPlan::Remove
+        } else {
+            ReminderPlan::Nothing
+        };
+    };
+    let Some(row) = row else {
+        return ReminderPlan::Send;
+    };
+    if reminder_repeat_due(row, now) {
+        return ReminderPlan::Repeat;
+    }
+    if row.message_id.is_none() {
+        return ReminderPlan::Nothing;
+    }
+    if row.render != content {
+        return ReminderPlan::Edit;
+    }
+    ReminderPlan::Nothing
+}
+
+fn reminder_repeat_due(row: &ReminderRow, now: DateTime<Utc>) -> bool {
+    let due = match row.repeats {
+        0 => row.first_at + chrono::Duration::hours(2),
+        1 => row.first_at + chrono::Duration::hours(8),
+        _ => row.sent_at + chrono::Duration::hours(24),
+    };
+    now >= due
+}
+
+const REMINDER_TITLE_CAP: usize = 60;
+const REMINDER_TASK_LIMIT: usize = 10;
+const REMINDER_BUTTON_TASKS: usize = 5;
+
+fn reminder_wait_text(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - since).num_seconds().max(0);
+    if secs < 3600 {
+        format!("{} мин", (secs / 600) * 10)
+    } else {
+        pending::wait_text(since, now)
+    }
+}
+
+pub fn render_reminder(tasks: &[db::TaskRow], now: DateTime<Utc>) -> String {
+    let total = tasks.len();
+    let mut lines = vec![format!("⏰ Ждут решения: {total}")];
+    let shown = &tasks[..total.min(REMINDER_TASK_LIMIT)];
+    let mut repos: Vec<&str> = Vec::new();
+    for task in tasks {
+        if !repos.contains(&task.repo.as_str()) {
+            repos.push(&task.repo);
+        }
+    }
+    let grouped = repos.len() > 1;
+    let task_line = |task: &db::TaskRow| {
+        format!(
+            "#{} {}, {} — {}",
+            task.id,
+            escape_html(status_label(&task.status)),
+            escape_html(&reminder_wait_text(pending::since(task), now)),
+            escape_html(&cut_title(&task.title, REMINDER_TITLE_CAP)),
+        )
+    };
+    if grouped {
+        let mut groups: Vec<(&str, Vec<&db::TaskRow>)> = Vec::new();
+        for task in shown {
+            if let Some((_, items)) = groups
+                .iter_mut()
+                .find(|(repo, _)| *repo == task.repo.as_str())
+            {
+                items.push(task);
+            } else {
+                groups.push((task.repo.as_str(), vec![task]));
+            }
+        }
+        for (repo, items) in groups {
+            lines.push(escape_html(repo));
+            for task in items {
+                lines.push(task_line(task));
+            }
+        }
+    } else {
+        for task in shown {
+            lines.push(task_line(task));
+        }
+    }
+    if total > shown.len() {
+        lines.push(format!("и ещё {}", total - shown.len()));
+    }
+    lines.join("\n")
+}
+
+fn valid_http_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+pub fn reminder_keyboard(tasks: &[db::TaskRow], public_url: Option<&str>) -> Value {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let admin_base = public_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/'));
+    for task in tasks.iter().take(REMINDER_BUTTON_TASKS) {
+        let mut row = Vec::new();
+        if let Some(base) = admin_base {
+            let url = format!("{base}/#/tasks?task={}", task.id);
+            if valid_http_url(&url) {
+                row.push(json!({
+                    "text": format!("#{} в админке", task.id),
+                    "url": url,
+                }));
+            }
+        }
+        if let Some(pr_url) = task.pr_url.as_deref().filter(|url| !url.is_empty())
+            && valid_http_url(pr_url)
+        {
+            let label = match task.pr_number {
+                Some(number) => format!("PR #{number}"),
+                None => "PR".to_string(),
+            };
+            row.push(json!({"text": label, "url": pr_url}));
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    rows.push(vec![json!({
+        "text": "Скрыть до следующего напоминания",
+        "callback_data": "snooze",
+    })]);
+    json!({"inline_keyboard": rows})
+}
+
 fn hide_keyboard() -> Value {
     json!({"inline_keyboard": [[{"text": "Скрыть", "callback_data": "hide"}]]})
 }
@@ -1794,6 +2324,278 @@ mod tests {
         assert_eq!(plan.notices, vec![1]);
     }
 
+    fn reminder_task(
+        id: i64,
+        repo: &str,
+        title: &str,
+        status: &str,
+        minutes_ago: i64,
+        now: DateTime<Utc>,
+    ) -> db::TaskRow {
+        db::TaskRow {
+            id,
+            title: title.into(),
+            repo: repo.into(),
+            base_branch: "main".into(),
+            branch: format!("agent/task-{id}"),
+            spec: String::new(),
+            acceptance: Json(vec![]),
+            verify_cmd: None,
+            model: None,
+            effort: None,
+            timeout_sec: 60,
+            priority: 0,
+            status: status.into(),
+            failure_reason: None,
+            worker: None,
+            attempt: 1,
+            iteration: 1,
+            lease_until: None,
+            head_sha: None,
+            pr_number: None,
+            pr_url: None,
+            merge_sha: None,
+            report: None,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            finished_at: Some(now - chrono::Duration::minutes(minutes_ago)),
+            sandbox: None,
+            key_id: None,
+            key_name: None,
+            pinned_worker: None,
+            review_enabled: true,
+            verify_retry: false,
+            review_note: None,
+            activity: None,
+            memory_mb: None,
+            memory_request_mb: None,
+            cpus_request: None,
+            memory_peak_mb: None,
+            resolution: None,
+            resolution_note: None,
+            resolution_commit: None,
+        }
+    }
+
+    fn reminder_row(
+        message_id: Option<i64>,
+        render: &str,
+        first_at: DateTime<Utc>,
+        sent_at: DateTime<Utc>,
+        repeats: i32,
+    ) -> ReminderRow {
+        ReminderRow {
+            chat_id: 1,
+            message_id,
+            stale_message_id: None,
+            render: render.into(),
+            first_at,
+            sent_at,
+            repeats,
+        }
+    }
+
+    #[test]
+    fn plan_reminder_sends_edits_and_removes() {
+        let now = at(12, 0);
+        assert_eq!(plan_reminder(None, Some("a"), now), ReminderPlan::Send);
+        assert_eq!(plan_reminder(None, None, now), ReminderPlan::Nothing);
+
+        let row = reminder_row(
+            Some(10),
+            "a",
+            now - chrono::Duration::hours(1),
+            now - chrono::Duration::hours(1),
+            0,
+        );
+        assert_eq!(
+            plan_reminder(Some(&row), Some("a"), now),
+            ReminderPlan::Nothing
+        );
+        assert_eq!(
+            plan_reminder(Some(&row), Some("b"), now),
+            ReminderPlan::Edit
+        );
+        assert_eq!(plan_reminder(Some(&row), None, now), ReminderPlan::Remove);
+
+        let hidden = reminder_row(
+            None,
+            "a",
+            now - chrono::Duration::hours(1),
+            now - chrono::Duration::hours(1),
+            0,
+        );
+        assert_eq!(
+            plan_reminder(Some(&hidden), Some("b"), now),
+            ReminderPlan::Nothing
+        );
+        assert_eq!(
+            plan_reminder(Some(&hidden), None, now),
+            ReminderPlan::Remove
+        );
+    }
+
+    #[test]
+    fn plan_reminder_repeats_at_two_and_eight_hours_then_daily() {
+        let t0 = at(12, 0);
+        let mut row = reminder_row(Some(10), "a", t0, t0, 0);
+        assert_eq!(
+            plan_reminder(Some(&row), Some("a"), t0 + chrono::Duration::minutes(119)),
+            ReminderPlan::Nothing
+        );
+        assert_eq!(
+            plan_reminder(Some(&row), Some("a"), t0 + chrono::Duration::hours(2)),
+            ReminderPlan::Repeat
+        );
+        row.sent_at = t0 + chrono::Duration::hours(2);
+        row.repeats = 1;
+        assert_eq!(
+            plan_reminder(
+                Some(&row),
+                Some("a"),
+                t0 + chrono::Duration::hours(8) - chrono::Duration::minutes(1)
+            ),
+            ReminderPlan::Nothing
+        );
+        assert_eq!(
+            plan_reminder(Some(&row), Some("a"), t0 + chrono::Duration::hours(8)),
+            ReminderPlan::Repeat
+        );
+        row.sent_at = t0 + chrono::Duration::hours(8);
+        row.repeats = 2;
+        assert_eq!(
+            plan_reminder(
+                Some(&row),
+                Some("a"),
+                t0 + chrono::Duration::hours(32) - chrono::Duration::minutes(1)
+            ),
+            ReminderPlan::Nothing
+        );
+        assert_eq!(
+            plan_reminder(Some(&row), Some("a"), t0 + chrono::Duration::hours(32)),
+            ReminderPlan::Repeat
+        );
+        row.sent_at = t0 + chrono::Duration::hours(32);
+        row.repeats = 3;
+        assert_eq!(
+            plan_reminder(Some(&row), Some("a"), t0 + chrono::Duration::hours(56)),
+            ReminderPlan::Repeat
+        );
+
+        let hidden = reminder_row(None, "a", t0, t0, 0);
+        assert_eq!(
+            plan_reminder(
+                Some(&hidden),
+                Some("changed"),
+                t0 + chrono::Duration::hours(1)
+            ),
+            ReminderPlan::Nothing
+        );
+        assert_eq!(
+            plan_reminder(Some(&hidden), Some("a"), t0 + chrono::Duration::hours(2)),
+            ReminderPlan::Repeat
+        );
+    }
+
+    #[test]
+    fn reminder_text_groups_limits_rounds_and_escapes() {
+        let now = at(12, 0);
+        let one = vec![
+            reminder_task(
+                29,
+                "a/b",
+                "feat(admin): add editorial controls",
+                "review",
+                600,
+                now,
+            ),
+            reminder_task(27, "a/b", "feat(cover): <fix> & more", "failed", 660, now),
+            reminder_task(31, "a/b", "question", "needs_input", 47, now),
+        ];
+        let text = render_reminder(&one, now);
+        assert_eq!(
+            text,
+            "⏰ Ждут решения: 3\n#29 на ревью, 10 ч — feat(admin): add editorial controls\n\
+             #27 ошибка, 11 ч — feat(cover): &lt;fix&gt; &amp; more\n\
+             #31 вопрос, 40 мин — question"
+        );
+
+        let two = vec![
+            reminder_task(1, "a/b", "first", "review", 60, now),
+            reminder_task(2, "c/d", "second", "review", 30, now),
+        ];
+        let text = render_reminder(&two, now);
+        assert_eq!(
+            text,
+            "⏰ Ждут решения: 2\na/b\n#1 на ревью, 1 ч — first\nc/d\n#2 на ревью, 30 мин — second"
+        );
+
+        let many: Vec<_> = (0..12)
+            .map(|i| reminder_task(i + 1, "a/b", &format!("task {i}"), "review", 60, now))
+            .collect();
+        let text = render_reminder(&many, now);
+        assert!(text.starts_with("⏰ Ждут решения: 12\n"));
+        assert_eq!(text.matches("\n#").count(), 10);
+        assert!(text.ends_with("\nи ещё 2"));
+
+        let long = "x".repeat(70);
+        let text = render_reminder(&[reminder_task(1, "a/b", &long, "review", 60, now)], now);
+        assert!(text.contains(&format!("{}…", "x".repeat(60))));
+        assert!(!text.contains(&long));
+    }
+
+    #[test]
+    fn reminder_buttons_respect_urls_and_limit() {
+        let now = at(12, 0);
+        let mut first = reminder_task(29, "a/b", "one", "review", 60, now);
+        first.pr_url = Some("https://github.com/a/b/pull/119".into());
+        first.pr_number = Some(119);
+        let second = reminder_task(30, "a/b", "two", "review", 60, now);
+        let tasks = vec![first, second];
+
+        let kb = reminder_keyboard(&tasks, Some("https://admin.example"));
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0]["text"], "#29 в админке");
+        assert_eq!(rows[0][0]["url"], "https://admin.example/#/tasks?task=29");
+        assert_eq!(rows[0][1]["text"], "PR #119");
+        assert_eq!(rows[0][1]["url"], "https://github.com/a/b/pull/119");
+        assert_eq!(rows[1].as_array().unwrap().len(), 1);
+        assert_eq!(rows[1][0]["text"], "#30 в админке");
+        assert_eq!(rows[2][0]["text"], "Скрыть до следующего напоминания");
+        assert_eq!(rows[2][0]["callback_data"], "snooze");
+
+        let kb = reminder_keyboard(&tasks, Some("https://admin.example/"));
+        assert_eq!(
+            kb["inline_keyboard"][0][0]["url"],
+            "https://admin.example/#/tasks?task=29"
+        );
+
+        let kb = reminder_keyboard(&tasks, None);
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].as_array().unwrap().len(), 1);
+        assert_eq!(rows[0][0]["text"], "PR #119");
+        assert_eq!(rows[1][0]["callback_data"], "snooze");
+
+        let mut bad = reminder_task(31, "a/b", "bad", "review", 60, now);
+        bad.pr_url = Some("ftp://example.com/pr/1".into());
+        bad.pr_number = Some(1);
+        let kb = reminder_keyboard(&[bad], Some("ftp://admin.example"));
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0]["callback_data"], "snooze");
+
+        let many: Vec<_> = (0..6)
+            .map(|i| reminder_task(i + 1, "a/b", "task", "review", 60, now))
+            .collect();
+        let kb = reminder_keyboard(&many, Some("https://admin.example"));
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[4][0]["text"], "#5 в админке");
+    }
+
     #[test]
     fn renderers_budget_oversized_dynamic_values() {
         let anchor = AnchorData {
@@ -1985,6 +2787,8 @@ mod tests {
             locks: StdMutex::new(HashMap::new()),
             rate_until: StdMutex::new(HashMap::new()),
             last_edit_attempt: StdMutex::new(HashMap::new()),
+            reminder_edit_attempt: StdMutex::new(HashMap::new()),
+            public_url: None,
         }
     }
 
@@ -2072,6 +2876,116 @@ mod tests {
                 .fetch_one(&db)
                 .await?;
         assert_eq!(count, 1);
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn reminder_sends_once_and_removes_when_resolved(db: crate::db::Db) -> sqlx::Result<()> {
+        let state = Arc::new(StdMutex::new(TestTgState {
+            next_message_id: 2000,
+            delete_errors: HashMap::new(),
+        }));
+        let (base, handle) = spawn_telegram_server(Arc::clone(&state)).await;
+        let bot = test_bot(&db, base, vec![201]);
+        crate::ui::save_reminder_min(&db, 30).await.unwrap();
+        sqlx::query("INSERT INTO tg_chats (chat_id) VALUES (201)")
+            .execute(&db)
+            .await?;
+        let task_id: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (title, repo, base_branch, branch, spec, timeout_sec, status, \
+                 finished_at, updated_at) \
+             VALUES ('waiting task', 'a/b', 'main', 'feature', 'spec', 120, 'review', \
+                 now() - interval '40 minutes', now() - interval '40 minutes') RETURNING id",
+        )
+        .fetch_one(&db)
+        .await?;
+
+        bot.update_reminders().await?;
+        let row: Option<(Option<i64>, String, i32)> = sqlx::query_as(
+            "SELECT message_id, render, repeats FROM tg_reminders WHERE chat_id = 201",
+        )
+        .fetch_optional(&db)
+        .await?;
+        let (message_id, render, repeats) = row.expect("reminder row");
+        assert!(message_id.is_some());
+        assert_eq!(repeats, 0);
+        assert!(render.contains("⏰ Ждут решения: 1"));
+        assert!(render.contains(&format!("#{task_id} на ревью, 40 мин")));
+
+        let sent_before = state.lock().unwrap().next_message_id;
+        bot.update_reminders().await?;
+        assert_eq!(state.lock().unwrap().next_message_id, sent_before);
+
+        sqlx::query("UPDATE tasks SET status = 'merged', finished_at = now() WHERE id = $1")
+            .bind(task_id)
+            .execute(&db)
+            .await?;
+        bot.update_reminders().await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM tg_reminders WHERE chat_id = 201")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(count, 0);
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn reminder_repeat_retries_failed_delete_of_old_message(
+        db: crate::db::Db,
+    ) -> sqlx::Result<()> {
+        let state = Arc::new(StdMutex::new(TestTgState {
+            next_message_id: 3000,
+            delete_errors: HashMap::from([(7, 429)]),
+        }));
+        let (base, handle) = spawn_telegram_server(Arc::clone(&state)).await;
+        let bot = test_bot(&db, base, vec![301]);
+        crate::ui::save_reminder_min(&db, 30).await.unwrap();
+        sqlx::query("INSERT INTO tg_chats (chat_id) VALUES (301)")
+            .execute(&db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO tasks (title, repo, base_branch, branch, spec, timeout_sec, status, \
+                 finished_at, updated_at) \
+             VALUES ('waiting task', 'a/b', 'main', 'feature', 'spec', 120, 'review', \
+                 now() - interval '40 minutes', now() - interval '40 minutes')",
+        )
+        .execute(&db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO tg_reminders (chat_id, message_id, render, first_at, sent_at, repeats) \
+             VALUES (301, 7, 'old', now() - interval '3 hours', now() - interval '3 hours', 0)",
+        )
+        .execute(&db)
+        .await?;
+        bot.update_reminders().await?;
+        let (message_id, stale, repeats): (Option<i64>, Option<i64>, i32) = sqlx::query_as(
+            "SELECT message_id, stale_message_id, repeats FROM tg_reminders WHERE chat_id = 301",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(message_id, Some(3000));
+        assert_eq!(stale, Some(7));
+        assert_eq!(repeats, 0);
+        assert_eq!(state.lock().unwrap().next_message_id, 3001);
+
+        state.lock().unwrap().delete_errors.clear();
+        bot.update_reminders().await?;
+        let (message_id, stale, repeats): (Option<i64>, Option<i64>, i32) = sqlx::query_as(
+            "SELECT message_id, stale_message_id, repeats FROM tg_reminders WHERE chat_id = 301",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(message_id, Some(3000));
+        assert_eq!(stale, None);
+        assert_eq!(repeats, 1);
+        assert_eq!(state.lock().unwrap().next_message_id, 3001);
 
         handle.abort();
         Ok(())
