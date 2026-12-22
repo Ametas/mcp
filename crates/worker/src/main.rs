@@ -4,6 +4,7 @@ mod images;
 mod llm;
 mod memory;
 mod repo_tools;
+mod review_agent;
 mod runner;
 mod slots;
 
@@ -112,9 +113,6 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("CLUSTER_CONFIG").ok())
         .unwrap_or_else(|| "/etc/ai-cluster/worker.toml".into());
     let cfg = Config::load(&PathBuf::from(&path))?;
-    if cfg.role == WorkerRole::Reviewer && cfg.agent.isolation != config::Isolation::Docker {
-        bail!("reviewer workers require Docker isolation");
-    }
     let secrets = Secrets::from_env()?;
     let instance = new_instance()?;
     std::fs::create_dir_all(&cfg.workspace_dir)
@@ -262,7 +260,7 @@ impl Worker {
                 role: self.cfg.role,
                 instance: self.instance.clone(),
                 answers: true,
-                builtin: false,
+                builtin: true,
             })
             .send()
             .await?;

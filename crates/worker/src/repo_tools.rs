@@ -1,6 +1,3 @@
-#![allow(dead_code)]
-// Used by the built-in reviewer (next change).
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1362,14 +1359,14 @@ fn glob_match_segment(pattern: &str, text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
             .args(["-c", "init.defaultBranch=main"])
@@ -1387,10 +1384,10 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
-    struct Fixture {
-        dir: PathBuf,
-        base: String,
-        head: String,
+    pub(crate) struct Fixture {
+        pub(crate) dir: PathBuf,
+        pub(crate) base: String,
+        pub(crate) head: String,
     }
 
     impl Drop for Fixture {
@@ -1399,7 +1396,7 @@ mod tests {
         }
     }
 
-    fn fixture_dir() -> PathBuf {
+    pub(crate) fn fixture_dir() -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "repo-tools-test-{}-{}-{}",
@@ -1414,7 +1411,7 @@ mod tests {
         dir
     }
 
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         let dir = fixture_dir();
         git(&dir, &["init", "-q"]);
         std::fs::create_dir_all(dir.join("src")).unwrap();

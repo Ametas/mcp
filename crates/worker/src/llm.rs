@@ -1,6 +1,3 @@
-#![allow(dead_code)]
-// Used by the built-in reviewer (next change).
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -1192,7 +1189,7 @@ async fn parse_anthropic(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1209,14 +1206,14 @@ mod tests {
     const KEY: &str = "sk-secret-key-123";
 
     #[derive(Clone)]
-    struct RecordedRequest {
-        method: String,
-        path: String,
-        headers: HashMap<String, String>,
-        body: Value,
+    pub(crate) struct RecordedRequest {
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) headers: HashMap<String, String>,
+        pub(crate) body: Value,
     }
 
-    struct Reply {
+    pub(crate) struct Reply {
         status: u16,
         headers: Vec<(&'static str, String)>,
         chunks: Vec<Vec<u8>>,
@@ -1225,7 +1222,7 @@ mod tests {
     }
 
     impl Reply {
-        fn sse(body: impl Into<String>) -> Self {
+        pub(crate) fn sse(body: impl Into<String>) -> Self {
             Self {
                 status: 200,
                 headers: vec![("Content-Type", "text/event-stream".into())],
@@ -1235,7 +1232,7 @@ mod tests {
             }
         }
 
-        fn sse_chunks(chunks: Vec<Vec<u8>>) -> Self {
+        pub(crate) fn sse_chunks(chunks: Vec<Vec<u8>>) -> Self {
             Self {
                 status: 200,
                 headers: vec![("Content-Type", "text/event-stream".into())],
@@ -1245,7 +1242,7 @@ mod tests {
             }
         }
 
-        fn status(status: u16, body: impl Into<String>) -> Self {
+        pub(crate) fn status(status: u16, body: impl Into<String>) -> Self {
             Self {
                 status,
                 headers: vec![("Content-Type", "application/json".into())],
@@ -1255,18 +1252,18 @@ mod tests {
             }
         }
 
-        fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        pub(crate) fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
             self.headers.push((name, value.into()));
             self
         }
 
-        fn delay_between(mut self, delay: Duration) -> Self {
+        pub(crate) fn delay_between(mut self, delay: Duration) -> Self {
             self.delay_between = delay;
             self
         }
     }
 
-    async fn spawn_server(
+    pub(crate) async fn spawn_server(
         replies: Vec<Reply>,
     ) -> (
         String,
@@ -1380,7 +1377,7 @@ mod tests {
         (format!("http://{addr}"), recorded, handle)
     }
 
-    fn test_endpoint(api_format: ApiFormat, base: String) -> LlmEndpoint {
+    pub(crate) fn test_endpoint(api_format: ApiFormat, base: String) -> LlmEndpoint {
         LlmEndpoint {
             key_name: "test".into(),
             api_format,
@@ -1395,7 +1392,7 @@ mod tests {
         }
     }
 
-    fn fast_client(endpoint: LlmEndpoint) -> Client {
+    pub(crate) fn fast_client(endpoint: LlmEndpoint) -> Client {
         let mut client = Client::new(endpoint).unwrap();
         client.retry_delays = [Duration::from_millis(5); 3];
         client.idle_timeout = Duration::from_secs(2);
@@ -1418,7 +1415,7 @@ mod tests {
         }]
     }
 
-    fn sse(events: &[Value]) -> String {
+    pub(crate) fn sse(events: &[Value]) -> String {
         let mut out = String::new();
         for event in events {
             out.push_str("data: ");
