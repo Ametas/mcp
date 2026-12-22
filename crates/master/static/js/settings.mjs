@@ -104,9 +104,9 @@ function filterGithubRepos() {
 const checkEdits = { review: null, spec_check: null };
 const checkError = { review: "", spec_check: "" };
 
-function currentCheck(kind) {
-  const saved = kind === "review" ? state.review : state.spec_check;
-  const edits = checkEdits[kind];
+function currentCheck(kind, savedIn, editsIn) {
+  const saved = savedIn !== undefined ? savedIn : (kind === "review" ? state.review : state.spec_check);
+  const edits = editsIn !== undefined ? editsIn : checkEdits[kind];
   const draft = checkDraft(saved, edits || {}, kind === "review" ? "review" : "spec");
   const pick = (key, fallback) => edits && Object.prototype.hasOwnProperty.call(edits, key) ? edits[key] : fallback;
   const enabled = edits && Object.prototype.hasOwnProperty.call(edits, "enabled")
@@ -116,16 +116,32 @@ function currentCheck(kind) {
   return { saved, edits, draft, enabled, model };
 }
 
-function checkCardHtml(kind, capacity, names) {
-  const { saved, edits, draft, enabled, model } = currentCheck(kind);
+export function checkCardHtml(kind, capacity, names, savedIn, editsIn) {
+  const { saved, edits, draft, enabled, model } = currentCheck(kind, savedIn, editsIn);
   const title = checkTitle(kind);
   const editing = edits != null;
+  const engine = draft.body.engine === "opencode" ? "opencode" : "builtin";
+  const builtin = engine !== "opencode";
+  const mode = kind === "review"
+    ? `<div class="check-mode">
+        <label class="field"><span class="label">Режим</span>
+          <select data-check-engine="review">
+            <option value="builtin"${builtin ? " selected" : ""}>Встроенный</option>
+            <option value="opencode"${!builtin ? " selected" : ""}>OpenCode в контейнере</option>
+          </select></label>
+        <div class="field-hint">${builtin ? "Читает код без контейнера, почти не занимает память" : "Полный агент, занимает память ниже на каждое ревью"}</div>
+      </div>`
+    : "";
   const limits = kind === "review"
     ? `<div class="check-limits">
         <label class="field"><span class="label">Максимум раундов</span><input name="max_rounds" type="number" min="0" max="20" required value="${esc(draft.body.max_rounds ?? "")}"></label>
         <label class="field"><span class="label">Тайм-аут, мин</span><input name="timeout_min" type="number" min="1" max="1440" required value="${esc(draft.body.timeout_min ?? "")}"></label>
-        <label class="field"><span class="label">Память, МБ</span><input name="memory_mb" type="number" min="64" required value="${esc(draft.body.memory_mb ?? "")}"></label>
-        <label class="field"><span class="label">CPU, ядер</span><input name="cpus" type="number" min="0.01" step="any" required value="${esc(draft.body.cpus ?? "")}"></label>
+        <label class="field" data-builtin-only${builtin ? "" : " hidden"}><span class="label">Максимум шагов</span><input name="max_steps" type="number" min="5" max="100" required value="${esc(draft.body.max_steps ?? "")}"></label>
+        <label class="field"><span class="label">Глубина размышлений</span>
+          <select name="effort">${[["", "По умолчанию модели"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"]]
+            .map(([v, l]) => `<option value="${v}"${(draft.body.effort || "") === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></label>
+        <label class="field" data-open-only${builtin ? " hidden" : ""}><span class="label">Память, МБ</span><input name="memory_mb" type="number" min="64" required value="${esc(draft.body.memory_mb ?? "")}"></label>
+        <label class="field" data-open-only${builtin ? " hidden" : ""}><span class="label">CPU, ядер</span><input name="cpus" type="number" min="0.01" step="any" required value="${esc(draft.body.cpus ?? "")}"></label>
       </div>`
     : "";
   const list = modelOptions([...names, ...(saved?.model ? [saved.model] : []), ...(model ? [model] : [])]);
@@ -158,6 +174,7 @@ function checkCardHtml(kind, capacity, names) {
         <select data-check-model="${kind}"${noModel ? ' aria-invalid="true" class="invalid"' : ""}>${options}</select>
         ${message}
       </label>
+      ${mode}
       ${limits}
     </div>
     <div class="check-foot">
@@ -183,6 +200,8 @@ function applyCheckEdit(kind, patch) {
   const saved = kind === "review" ? state.review : state.spec_check;
   if (!saved) return;
   const next = { ...(checkEdits[kind] || {}), ...patch };
+  // An empty effort is the model's default: treat "" and null the same.
+  if (Object.prototype.hasOwnProperty.call(patch, "effort") && !patch.effort) next.effort = null;
   if (Object.prototype.hasOwnProperty.call(patch, "model") && patch.model && !Object.prototype.hasOwnProperty.call(patch, "enabled")) {
     // Choosing a model while the switch is off turns the switch on.
     next.enabled = true;
@@ -203,8 +222,8 @@ async function saveCheck(kind) {
     return;
   }
   // The limits are not in a <form>, so check them here.
-  const inputs = $("checks-box")?.querySelectorAll(`[data-check-card="${kind}"] input[name]`) || [];
-  if (![...inputs].every(input => input.reportValidity())) return;
+  const controls = $("checks-box")?.querySelectorAll(`[data-check-card="${kind}"] input[name], [data-check-card="${kind}"] select[name]`) || [];
+  if (![...controls].filter(el => !el.closest("[hidden]")).every(input => input.reportValidity())) return;
   const errEl = $("checks-box")?.querySelector(`[data-check-card="${kind}"] [data-check-save-err]`);
   const ok = kind === "review"
     ? await send("PUT", "api/review-settings", draft.body, errEl, "Настройки сохранены")
@@ -395,7 +414,12 @@ export function mount(root) {
     if (model) {
       const kind = model.dataset.checkModel;
       applyCheckEdit(kind, model.value ? { model: model.value, enabled: true } : { model: null, enabled: false });
+      return;
     }
+    const engine = e.target.closest("[data-check-engine]");
+    if (engine) applyCheckEdit("review", { engine: engine.value });
+    const effort = e.target.closest('[data-check-card="review"] select[name="effort"]');
+    if (effort) applyCheckEdit("review", { effort: effort.value });
   });
   box.addEventListener("input", e => {
     if (!e.target || typeof e.target.closest !== "function") return;
@@ -403,7 +427,7 @@ export function mount(root) {
     if (!input) return;
     const card = input.closest("[data-check-card]");
     const kind = card.dataset.checkCard;
-    if (["max_rounds", "timeout_min", "memory_mb", "cpus"].includes(input.name)) {
+    if (["max_rounds", "timeout_min", "memory_mb", "cpus", "max_steps"].includes(input.name)) {
       applyCheckEdit(kind, { [input.name]: input.value });
     }
   });

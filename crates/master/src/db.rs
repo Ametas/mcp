@@ -177,9 +177,11 @@ pub struct ReviewRow {
     pub finished_at: Option<DateTime<Utc>>,
     pub activity: Option<Json<Activity>>,
     pub memory_peak_mb: Option<i64>,
+    #[sqlx(default)]
+    pub engine: Option<String>,
 }
 
-const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, kind, status, worker, lease_until, attempt, verdict, summary, findings, answer, model, key_id, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb";
+const REVIEW_COLS: &str = "id, task_id, iteration, head_sha, kind, status, worker, lease_until, attempt, verdict, summary, findings, answer, model, key_id, usage, token_stats, created_at, started_at, finished_at, activity, memory_peak_mb, engine";
 
 pub async fn get_reviews(db: &Db, task_id: i64) -> sqlx::Result<Vec<ReviewRow>> {
     sqlx::query_as(&format!(
@@ -724,7 +726,7 @@ pub async fn list_workers(db: &Db, offline_sec: i64) -> sqlx::Result<Vec<WorkerR
               (SELECT count(*) FROM reviews r WHERE r.worker = w.name AND r.status = 'running'))::int AS slots_busy, \
             (SELECT COALESCE(SUM(t.memory_mb), 0) FROM tasks t \
                 WHERE t.worker = w.name AND t.status = 'running')::bigint + \
-              (SELECT COALESCE(SUM(r.memory_mb), 0)::bigint FROM reviews r \
+              (SELECT COALESCE(SUM(COALESCE(r.reserved_mb, r.memory_mb)), 0)::bigint FROM reviews r \
                 WHERE r.worker = w.name AND r.status = 'running') AS memory_reserved_mb, \
             (SELECT SUM(used)::bigint FROM ( \
                 SELECT COALESCE((t.activity->>'memory_used_mb')::bigint, 0) AS used \

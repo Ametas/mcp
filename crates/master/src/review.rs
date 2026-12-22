@@ -1,7 +1,7 @@
 //! Persistence and transitions for the optional reviewer queue.
 use cluster_protocol::{
-    ClaimRequest, Report, Resources, ReviewReport, ReviewResult, ReviewSeverity, ReviewVerdict,
-    WorkerRole,
+    ClaimRequest, Report, Resources, ReviewEngine, ReviewReport, ReviewResult, ReviewSeverity,
+    ReviewVerdict, WorkerRole,
 };
 use sqlx::{Postgres, Transaction, types::Json};
 
@@ -17,14 +17,30 @@ pub async fn settings(db: &Db, defaults: &ReviewConfig) -> sqlx::Result<ReviewCo
     Ok(value.map_or_else(|| defaults.clone(), |v| v.0))
 }
 
+fn normalized_settings(cfg: &ReviewConfig) -> ReviewConfig {
+    let mut cfg = cfg.clone();
+    if cfg.effort.as_deref() == Some("") {
+        cfg.effort = None;
+    }
+    cfg
+}
+
+fn valid_limits(cfg: &ReviewConfig) -> bool {
+    (0..=20).contains(&cfg.max_rounds)
+        && (1..=1440).contains(&cfg.timeout_min)
+        && (64..=1_048_576).contains(&cfg.memory_mb)
+        && (0.01..=1024.0).contains(&cfg.cpus)
+        && (5..=100).contains(&cfg.max_steps)
+        && cfg
+            .effort
+            .as_deref()
+            .is_none_or(|e| ["low", "medium", "high", "xhigh"].contains(&e))
+}
+
 pub async fn save_settings(db: &Db, cfg: &ReviewConfig) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (0..=20).contains(&cfg.max_rounds)
-            && (1..=1440).contains(&cfg.timeout_min)
-            && (64..=1_048_576).contains(&cfg.memory_mb)
-            && (0.01..=1024.0).contains(&cfg.cpus),
-        "некорректные лимиты пред-ревью"
-    );
+    let cfg = normalized_settings(cfg);
+    anyhow::ensure!(valid_limits(&cfg), "некорректные лимиты пред-ревью");
+
     if cfg.enabled {
         let valid: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM provider_keys WHERE enabled AND $1 = ANY(models))",
@@ -35,7 +51,7 @@ pub async fn save_settings(db: &Db, cfg: &ReviewConfig) -> anyhow::Result<()> {
         anyhow::ensure!(valid, "выберите модель включённого ключа");
     }
     sqlx::query("INSERT INTO review_settings VALUES (true, $1) ON CONFLICT (singleton) DO UPDATE SET value = EXCLUDED.value")
-        .bind(Json(cfg)).execute(db).await?;
+        .bind(Json(&cfg)).execute(db).await?;
     Ok(())
 }
 
@@ -60,7 +76,7 @@ pub(crate) async fn queue_answer_tx(
         .clone()
         .or_else(|| task.head_sha.clone())
         .unwrap_or_default();
-    sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,'answer',$4,$5,now() + interval '6 hours',$6,$7)")
+    sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus, engine, max_steps, effort) VALUES ($1,$2,$3,'answer',$4,$5,now() + interval '6 hours',$6,$7,$8,$9,$10)")
         .bind(task.id)
         .bind(task.iteration)
         .bind(&head_sha)
@@ -68,6 +84,9 @@ pub(crate) async fn queue_answer_tx(
         .bind(cfg.timeout_min.clamp(1, 1440) as i32 * 60)
         .bind(cfg.memory_mb.clamp(64, 1_048_576) as i64)
         .bind(cfg.cpus.clamp(0.01, 1024.0))
+        .bind(cfg.engine.as_str())
+        .bind(cfg.max_steps)
+        .bind(&cfg.effort)
         .execute(&mut **tx)
         .await?;
     Ok(())
@@ -164,10 +183,12 @@ pub async fn after_pr(
                 .await?;
         }
         AfterPush::Queue => {
-            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, model, timeout_sec, queue_deadline, memory_mb, cpus) VALUES ($1,$2,$3,$4,$5,now() + interval '6 hours',$6,$7)")
+            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, model, timeout_sec, queue_deadline, memory_mb, cpus, engine, max_steps, effort) VALUES ($1,$2,$3,$4,$5,now() + interval '6 hours',$6,$7,$8,$9,$10)")
                 .bind(task.id).bind(task.iteration).bind(&report.head_sha).bind(&cfg.model)
                 .bind(cfg.timeout_min.clamp(1, 1440) as i32 * 60).bind(cfg.memory_mb.clamp(64, 1_048_576) as i64)
-                .bind(cfg.cpus.clamp(0.01, 1024.0)).execute(&mut *tx).await?;
+                .bind(cfg.cpus.clamp(0.01, 1024.0))
+                .bind(cfg.engine.as_str()).bind(cfg.max_steps).bind(&cfg.effort)
+                .execute(&mut *tx).await?;
             db::add_event_tx(
                 &mut tx,
                 task.id,
@@ -194,6 +215,9 @@ async fn skip(tx: &mut Transaction<'_, Postgres>, task: i64, reason: &str) -> sq
     promote(tx, task, Some(&format!("пред-ревью пропущено: {reason}"))).await
 }
 
+/// Memory reserved by a claim on the built-in engine, which needs almost none.
+pub const BUILTIN_REVIEW_MEMORY_MB: i64 = 128;
+
 #[derive(sqlx::FromRow)]
 pub struct ClaimedReview {
     pub id: i64,
@@ -204,12 +228,18 @@ pub struct ClaimedReview {
     pub attempt: i32,
     pub key_id: i32,
     pub model: String,
+    pub max_steps: Option<i32>,
+    pub effort: Option<String>,
     timeout_sec: i64,
     memory_mb: i64,
     cpus: f64,
+    engine: String,
 }
 
 impl ClaimedReview {
+    pub fn engine(&self) -> ReviewEngine {
+        ReviewEngine::parse(&self.engine).unwrap_or_default()
+    }
     pub fn timeout_sec(&self) -> u64 {
         self.timeout_sec.max(1) as u64
     }
@@ -237,7 +267,10 @@ pub async fn claim(
         .await?;
     let job = sqlx::query_as(
         "WITH free AS (SELECT k.id, k.models, k.max_concurrent - (SELECT count(*) FROM active_key_runs b WHERE b.key_id = k.id) AS slots FROM provider_keys k WHERE k.enabled),
-         pick AS (SELECT r.id, f.id AS key_id FROM reviews r JOIN tasks t ON t.id = r.task_id
+         need AS (SELECT r.id, r.memory_mb, CASE WHEN r.engine = 'builtin' AND $6 THEN 'builtin' ELSE 'opencode' END AS engine FROM reviews r WHERE r.status = 'queued'),
+         pick AS (SELECT n.id, f.id AS key_id, n.engine,
+            CASE WHEN n.engine = 'builtin' THEN $7::bigint ELSE n.memory_mb END AS reserved_mb
+           FROM reviews r JOIN need n ON n.id = r.id JOIN tasks t ON t.id = r.task_id
            JOIN workers w ON w.name = $1 AND w.role = 'reviewer' AND w.instance IS NOT DISTINCT FROM NULLIF($2, '')
            CROSS JOIN LATERAL (SELECT id FROM free WHERE slots > 0 AND r.model = ANY(models) ORDER BY slots DESC, id LIMIT 1) f
            WHERE t.status = 'pre_review' AND t.iteration = r.iteration
@@ -247,15 +280,18 @@ pub async fn claim(
               AND r.status = 'queued' AND r.queue_deadline > statement_timestamp()
               AND w.last_seen > statement_timestamp() - make_interval(secs => $4)
              AND (SELECT count(*) FROM reviews b WHERE b.worker = w.name AND b.status = 'running') < w.slots_total
-             AND (w.memory_capacity_mb IS NULL OR r.memory_mb <= w.memory_capacity_mb -
-                 (SELECT COALESCE(sum(b.memory_mb), 0) FROM reviews b WHERE b.worker = w.name AND b.status = 'running'))
+             AND (w.memory_capacity_mb IS NULL OR
+                 (CASE WHEN n.engine = 'builtin' THEN $7::bigint ELSE n.memory_mb END) <= w.memory_capacity_mb -
+                 (SELECT COALESCE(sum(COALESCE(b.reserved_mb, b.memory_mb)), 0) FROM reviews b WHERE b.worker = w.name AND b.status = 'running'))
            ORDER BY r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED)
           UPDATE reviews r SET status = 'running', worker = $1, instance = $2, lease_until = statement_timestamp() + make_interval(secs => $3),
              attempt = attempt + 1, key_id = pick.key_id, started_at = statement_timestamp(),
-             deadline = statement_timestamp() + make_interval(secs => r.timeout_sec)
+             deadline = statement_timestamp() + make_interval(secs => r.timeout_sec),
+             reserved_mb = pick.reserved_mb
          FROM pick WHERE r.id = pick.id RETURNING r.id, r.task_id, r.iteration, r.head_sha, r.kind, r.attempt, r.key_id, r.model,
-          r.timeout_sec::bigint AS timeout_sec, r.memory_mb, r.cpus")
-        .bind(&req.worker).bind(&req.instance).bind(lease as f64).bind(offline as f64).bind(req.answers).fetch_optional(&mut *tx).await?;
+          r.timeout_sec::bigint AS timeout_sec, pick.reserved_mb AS memory_mb, r.cpus,
+          pick.engine AS engine, r.max_steps, r.effort")
+        .bind(&req.worker).bind(&req.instance).bind(lease as f64).bind(offline as f64).bind(req.answers).bind(req.builtin).bind(BUILTIN_REVIEW_MEMORY_MB).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(job)
 }
@@ -583,6 +619,33 @@ mod tests {
     use cluster_protocol::ReviewFinding;
 
     #[test]
+    fn settings_normalize_empty_effort_and_validate_limits() {
+        let empty = ReviewConfig {
+            effort: Some(String::new()),
+            ..Default::default()
+        };
+        let normalized = normalized_settings(&empty);
+        assert_eq!(normalized.effort, None);
+        assert!(valid_limits(&normalized));
+        assert!(valid_limits(&ReviewConfig {
+            effort: Some("high".into()),
+            ..Default::default()
+        }));
+        assert!(!valid_limits(&ReviewConfig {
+            effort: Some("max".into()),
+            ..Default::default()
+        }));
+        assert!(!valid_limits(&ReviewConfig {
+            max_steps: 4,
+            ..Default::default()
+        }));
+        assert!(!valid_limits(&ReviewConfig {
+            max_steps: 101,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
     fn state_machine() {
         assert_eq!(
             after_push(false, true, false, true, true),
@@ -660,6 +723,47 @@ mod tests {
         assert_eq!(action(55, false, false), ReapAction::Skip(NO_REVIEWER));
         assert_eq!(action(55, true, false), ReapAction::Keep);
         assert_eq!(action(0, false, true), ReapAction::Skip("истёк тайм-аут"));
+    }
+
+    /// Run with `DATABASE_URL=... cargo test -p cluster-master review_engine -- --ignored`.
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn review_engine_capacity(db: Db) -> sqlx::Result<()> {
+        sqlx::query("INSERT INTO provider_keys (name,base_url,api_key,models,max_concurrent) VALUES ('key','https://example.invalid','test',ARRAY['cheap'],3)")
+            .execute(&db).await?;
+        sqlx::query("INSERT INTO workers (name,version,slots_total,slots_busy,role,memory_capacity_mb) VALUES ('coder','test',1,0,'coder',NULL),('reviewer','test',2,0,'reviewer',300),('big','test',1,0,'reviewer',3000),('mid','test',2,0,'reviewer',300)")
+            .execute(&db).await?;
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for _ in 0..3 {
+            let id: i64 = sqlx::query_scalar("INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status,head_sha) VALUES ('test','a/b','main','feature','spec',120,'pre_review',$1) RETURNING id")
+                .bind(sha).fetch_one(&db).await?;
+            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus, engine, max_steps, effort) VALUES ($1,1,$2,'review','cheap',1200,now() + interval '6 hours',1500,1.0,'builtin',40,'high')")
+                .bind(id).bind(sha).execute(&db).await?;
+        }
+        let req = |worker: &str, builtin: bool| ClaimRequest {
+            worker: worker.into(),
+            instance: String::new(),
+            role: WorkerRole::Reviewer,
+            answers: true,
+            builtin,
+        };
+        // A built-in worker with 300 MB and two slots reserves 128 MB per job.
+        let a = claim(&db, &req("reviewer", true), 90, 45).await?.unwrap();
+        assert_eq!(a.engine(), ReviewEngine::Builtin);
+        assert_eq!(a.resources().memory_mb, Some(128));
+        assert_eq!(a.max_steps, Some(40));
+        assert_eq!(a.effort.as_deref(), Some("high"));
+        let b = claim(&db, &req("reviewer", true), 90, 45).await?.unwrap();
+        assert_eq!(b.engine(), ReviewEngine::Builtin);
+        assert_eq!(b.resources().memory_mb, Some(128));
+        assert!(claim(&db, &req("reviewer", true), 90, 45).await?.is_none());
+        // An old worker on 300 MB takes none; one on 3000 MB takes one as OpenCode.
+        assert!(claim(&db, &req("mid", false), 90, 45).await?.is_none());
+        let c = claim(&db, &req("big", false), 90, 45).await?.unwrap();
+        assert_eq!(c.engine(), ReviewEngine::Opencode);
+        assert_eq!(c.resources().memory_mb, Some(1500));
+        assert!(claim(&db, &req("big", false), 90, 45).await?.is_none());
+        Ok(())
     }
 
     /// Run with `DATABASE_URL=... cargo test -p cluster-master review_queue -- --ignored`.
