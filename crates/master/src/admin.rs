@@ -253,6 +253,7 @@ pub fn router(st: AppState) -> Router<AppState> {
                 )
                 .route("/api/sandboxes/{name}/rebuild", post(rebuild_sandbox))
                 .route("/api/tasks/{id}/cancel", post(cancel_task))
+                .route("/api/tasks/{id}/resolve", post(resolve_task))
                 .route_layer(middleware::from_fn(same_origin)),
         )
         .route_layer(middleware::from_fn_with_state(st, auth::require_admin));
@@ -668,6 +669,47 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
     Ok(Some(v))
 }
 
+#[derive(serde::Deserialize)]
+struct ResolveInput {
+    resolution: String,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+impl ResolveInput {
+    fn trimmed(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn commit(&self) -> Option<&str> {
+        Self::trimmed(self.commit.as_deref())
+    }
+
+    fn note(&self) -> Option<&str> {
+        Self::trimmed(self.note.as_deref())
+    }
+}
+
+async fn resolve_task(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<ResolveInput>,
+) -> Response {
+    match st
+        .resolve(id, &input.resolution, input.note(), input.commit(), true)
+        .await
+    {
+        Ok(warning) => Json(json!({ "warning": warning })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn cancel_task(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
     let reason = "отменено из админки";
     match st.cancel(id, reason).await {
@@ -783,7 +825,9 @@ async fn rebuild_sandbox(State(st): State<AppState>, Path(name): Path<String>) -
 
 #[cfg(test)]
 mod tests {
-    use super::{ASSETS, PAGE, activity_json, asset_entry, origin_matches, usage_json};
+    use super::{
+        ASSETS, PAGE, ResolveInput, activity_json, asset_entry, origin_matches, usage_json,
+    };
     use crate::db;
     use axum::http::{HeaderMap, HeaderValue, header};
     use chrono::Utc;
@@ -969,6 +1013,48 @@ mod tests {
             h.insert(*k, HeaderValue::from_static(v));
         }
         h
+    }
+
+    #[test]
+    fn resolve_input_trims_and_drops_missing_null_and_empty_fields() {
+        let parse =
+            |value: serde_json::Value| serde_json::from_value::<ResolveInput>(value).unwrap();
+
+        let missing = parse(json!({ "resolution": "integrated" }));
+        assert_eq!(missing.commit(), None);
+        assert_eq!(missing.note(), None);
+
+        let nulls = parse(json!({
+            "resolution": "integrated",
+            "commit": null,
+            "note": null
+        }));
+        assert_eq!(nulls.commit(), None);
+        assert_eq!(nulls.note(), None);
+
+        let empty = parse(json!({
+            "resolution": "integrated",
+            "commit": "",
+            "note": ""
+        }));
+        assert_eq!(empty.commit(), None);
+        assert_eq!(empty.note(), None);
+
+        let filled = parse(json!({
+            "resolution": "integrated",
+            "commit": " 27fe1a9 ",
+            "note": "  взял кусок  "
+        }));
+        assert_eq!(filled.commit(), Some("27fe1a9"));
+        assert_eq!(filled.note(), Some("взял кусок"));
+
+        let blank = parse(json!({
+            "resolution": "rejected",
+            "commit": "   ",
+            "note": " \n "
+        }));
+        assert_eq!(blank.commit(), None);
+        assert_eq!(blank.note(), None);
     }
 
     #[test]
