@@ -2,6 +2,7 @@ mod agent_output;
 mod config;
 mod images;
 mod memory;
+mod repo_tools;
 mod runner;
 mod slots;
 
