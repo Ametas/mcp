@@ -7,6 +7,7 @@ mod github;
 mod github_setup;
 mod key_check;
 mod mcp;
+mod pending;
 mod prompt;
 mod review;
 mod service;
