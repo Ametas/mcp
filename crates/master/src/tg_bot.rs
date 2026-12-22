@@ -2984,6 +2984,8 @@ mod tests {
         assert_eq!(state.lock().unwrap().next_message_id, 3001);
 
         state.lock().unwrap().delete_errors.clear();
+        // Telegram asked to wait after the 429.
+        bot.rate_until.lock().unwrap().clear();
         bot.update_reminders().await?;
         let (message_id, stale, repeats): (Option<i64>, Option<i64>, i32) = sqlx::query_as(
             "SELECT message_id, stale_message_id, repeats FROM tg_reminders WHERE chat_id = 301",
