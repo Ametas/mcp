@@ -18,6 +18,8 @@ const REMINDER: &str = "Call the submit tool now with your result.";
 const FORCE_TEXT: &str = "No more reading: submit the result now, based on what you have seen.";
 const STEPS_LEFT_TEXT: &str = "5 steps left: finish the open question and submit.";
 const TOO_MANY_CALLS: &str = "too many calls in one turn, repeat this one";
+const CUT_OFF: &str =
+    "your answer was cut off by the output limit; repeat the call with shorter arguments";
 const ALREADY_HAVE: &str = "you already have this result above";
 const MAX_CALLS_PER_STEP: usize = 12;
 const MAX_FORCED_STEPS: u32 = 2;
@@ -126,7 +128,9 @@ fn first_user_message(kind: ReviewKind, prompt: &str, diff: &crate::repo_tools::
     let mut msg = String::new();
     msg.push_str(prompt);
     msg.push_str("\n\n## The change\n");
-    if diff.text.trim().is_empty() {
+    if diff.text.trim().is_empty() && !diff.omitted.is_empty() {
+        msg.push_str("No patch is shown here: every changed file is in the list below.");
+    } else if diff.text.trim().is_empty() {
         msg.push_str("The diff is empty: there are no changes between the base and the head.");
     } else {
         let fence = "`".repeat((longest_backtick_run(&diff.text) + 1).max(3));
@@ -487,7 +491,8 @@ pub async fn run(
     let mut last_context = 0u64;
 
     loop {
-        if steps_taken >= limits.max_steps {
+        // The final phase may go one step over, to correct an invalid submission.
+        if !force_phase && steps_taken >= limits.max_steps {
             return Err(anyhow!("ревьюер не дал результата за {steps_taken} шагов"));
         }
         let next_step = steps_taken + 1;
@@ -522,7 +527,6 @@ pub async fn run(
                 .await
                 .map_err(|e| anyhow!("step {next_step}: {e}"))?
         };
-        let _ = turn.truncated;
         steps_taken += 1;
         if force_phase {
             forced_steps += 1;
@@ -592,7 +596,11 @@ pub async fn run(
                         &event_input,
                         &event_title,
                         &call.id,
-                        format!("invalid JSON in arguments: {e}"),
+                        if turn.truncated {
+                            CUT_OFF.to_string()
+                        } else {
+                            format!("invalid JSON in arguments: {e}")
+                        },
                         &mut results,
                     );
                     continue;
@@ -1271,6 +1279,51 @@ mod tests {
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["submit_review"]);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_submission_on_the_last_step_gets_one_more_try() {
+        let (_f, tools) = fixture_tools().await;
+        let bad = r#"{"verdict":"changes","summary":"s","findings":[{"severity":"high","file":"a","line":1,"issue":"i","fix":"f"}]}"#;
+        let good = r#"{"verdict":"changes","summary":"s","findings":[{"severity":"major","file":"a","line":1,"issue":"i","fix":"f"}]}"#;
+        for (replies, ok) in [(vec![bad, good], true), (vec![bad, bad, good], false)] {
+            let (base, recorded, _server) = spawn_server(
+                replies
+                    .iter()
+                    .map(|args| {
+                        Reply::sse(chat_sse(
+                            None,
+                            &[("a", "submit_review", args)],
+                            (10, 0, 5, 0),
+                        ))
+                    })
+                    .collect(),
+            )
+            .await;
+            let client = fast_client(test_endpoint(ApiFormat::OpenaiChat, base));
+            let outcome = run(
+                &client,
+                &tools,
+                ReviewKind::Review,
+                "Review.",
+                &limits(1),
+                &mut |_| {},
+            )
+            .await;
+            assert_eq!(outcome.is_ok(), ok);
+            assert_eq!(recorded.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_change_of_omitted_files_only_is_not_called_empty() {
+        let diff = crate::repo_tools::Diff {
+            text: String::new(),
+            omitted: vec!["Cargo.lock".into()],
+        };
+        let msg = first_user_message(ReviewKind::Review, "Review.", &diff);
+        assert!(!msg.contains("no changes"), "{msg}");
+        assert!(msg.ends_with("read_file): Cargo.lock"), "{msg}");
     }
 
     #[tokio::test]
