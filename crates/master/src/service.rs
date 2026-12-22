@@ -167,6 +167,8 @@ impl AppState {
             files,
             run,
             kind,
+            engine: Default::default(),
+            max_steps: None,
         })
     }
 

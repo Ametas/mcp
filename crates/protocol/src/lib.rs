@@ -247,6 +247,9 @@ pub struct ClaimRequest {
     /// The worker understands answer jobs (`ReviewKind::Answer`).
     #[serde(default)]
     pub answers: bool,
+    /// The worker has the built-in reviewer (`ReviewEngine::Builtin`).
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 /// Everything a worker needs to execute one run of a task. The master builds
@@ -309,6 +312,35 @@ impl ReviewKind {
     }
 }
 
+/// What runs a review on the worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEngine {
+    /// OpenCode in a container of the task's sandbox. Also what an old master means.
+    #[default]
+    Opencode,
+    /// A model loop inside the worker with read-only repository tools: no
+    /// container, no shell, little memory.
+    Builtin,
+}
+
+impl ReviewEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Builtin => "builtin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "opencode" => Self::Opencode,
+            "builtin" => Self::Builtin,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewAssignment {
     pub review_id: i64,
@@ -320,6 +352,11 @@ pub struct ReviewAssignment {
     pub run: Assignment,
     #[serde(default)]
     pub kind: ReviewKind,
+    #[serde(default)]
+    pub engine: ReviewEngine,
+    /// Model requests the built-in reviewer may make; `None`: its own default.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 mod agent_output;
 mod config;
 mod images;
+mod llm;
 mod memory;
 mod repo_tools;
 mod runner;
@@ -261,6 +262,7 @@ impl Worker {
                 role: self.cfg.role,
                 instance: self.instance.clone(),
                 answers: true,
+                builtin: false,
             })
             .send()
             .await?;
