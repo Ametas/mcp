@@ -82,7 +82,7 @@ pub fn classify(
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
             {
-                return Some(pending("manual_review", note.to_string()));
+                return Some(pending("manual_review", one_line(note, 200)));
             }
             if last_verdict == Some("approve") {
                 let mut reason = String::from("пред-ревью одобрило");
@@ -206,6 +206,9 @@ mod tests {
             memory_request_mb: None,
             cpus_request: None,
             memory_peak_mb: None,
+            resolution: None,
+            resolution_note: None,
+            resolution_commit: None,
         }
     }
 

@@ -1791,7 +1791,7 @@ fn render_pending_actions(items: &[Pending], running: i64, now: DateTime<Utc>) -
         ("answer_question", "answer_question → answer_task"),
         (
             "manual_review",
-            "manual_review → get_task, get_diff, затем merge_task или request_changes",
+            "manual_review → get_task, get_diff, затем merge_task, request_changes или resolve_task (PR не нужен)",
         ),
         ("merge", "merge → merge_task"),
         (
@@ -1800,7 +1800,7 @@ fn render_pending_actions(items: &[Pending], running: i64, now: DateTime<Utc>) -
         ),
         (
             "decide_failed",
-            "decide_failed → request_changes (повторить) или cancel_task",
+            "decide_failed → request_changes (повторить) или resolve_task (закрыть)",
         ),
     ]
     .into_iter()
@@ -1823,6 +1823,7 @@ const FOOTER_TOOLS: &[&str] = &[
     "request_changes",
     "merge_task",
     "cancel_task",
+    "resolve_task",
 ];
 
 fn footer_skip_ids(tool: &str, args: &serde_json::Map<String, serde_json::Value>) -> Vec<i64> {
@@ -2635,7 +2636,7 @@ mod tests {
             "Требуют решения: 2 · в работе: 1\n\
 #29 manual_review · ждёт 10 ч · Ametas/anime-digest · PR #119 · head 99fd145 · ревьюер не одобрил после 2 кругов — feat(admin): add editorial controls\n\
 #27 decide_failed · ждёт 11 ч · Ametas/anime-digest · error: … — feat(cover): …\n\n\
-manual_review → get_task, get_diff, затем merge_task или request_changes; decide_failed → request_changes (повторить) или cancel_task"
+manual_review → get_task, get_diff, затем merge_task, request_changes или resolve_task (PR не нужен); decide_failed → request_changes (повторить) или resolve_task (закрыть)"
         );
         assert!(!text.contains("answer_question →"));
         assert!(!text.contains("merge →"));
