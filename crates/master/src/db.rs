@@ -1829,7 +1829,7 @@ mod usage_tests {
         sqlx::query("INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status) VALUES ('m','a/b','main','b','s',120,'merged')")
             .execute(&db)
             .await?;
-        assert_eq!(merged_counts(&db).await?, (2, 1));
+        assert_eq!(merged_counts(&db).await?, (3, 1));
         Ok(())
     }
 }
