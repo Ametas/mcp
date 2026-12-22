@@ -1,7 +1,7 @@
 import { confirmDialog } from "./ui.mjs";
 import {
   $, esc, tok, money, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
-  statusLabel, statusClass, ICON, state, toast, send, scanTimes, copyText,
+  statusLabel, statusClass, resolutionText, ICON, state, toast, send, scanTimes, copyText,
 } from "./core.mjs";
 import { md } from "./md.mjs";
 import { formatHash, parseHash } from "./route.mjs";
@@ -264,9 +264,15 @@ function stepsHtml(t) {
     </li>`).join("")}</ol>`;
 }
 
-function importantHtml(t) {
+export function importantHtml(t) {
   const parts = [];
-  if (t.failure_reason) {
+  // A resolved task is settled: its result replaces the old error.
+  if (t.status === "resolved") {
+    const text = resolutionText(t);
+    if (text) parts.push(`<div class="task-important-item" data-key="resolution">
+      <div><div class="ti-title">Итог: ${esc(statusLabel(t))}</div><div class="ti-body">${esc(text)}</div></div>
+    </div>`);
+  } else if (t.failure_reason) {
     parts.push(`<div class="task-important-item bad" data-key="failure">
       <span class="ti-icon">${ICON.alert}</span>
       <div><div class="ti-title">Причина ошибки</div><div class="ti-body">${esc(t.failure_reason)}</div></div>

@@ -23,6 +23,11 @@ export function statusLabel(t) {
   }
   return LABEL[t?.status] || t?.status || "";
 }
+/* What a resolved task came to: the commit and the note, "" when there is neither. */
+export function resolutionText(t) {
+  if (!t || t.status !== "resolved") return "";
+  return [t.resolution_commit ? `коммит ${t.resolution_commit}` : "", t.resolution_note || ""].filter(Boolean).join(" — ");
+}
 export function statusClass(t) {
   if (t && t.status === "resolved" && t.resolution && RESOLUTION_CLASS[t.resolution]) {
     return RESOLUTION_CLASS[t.resolution];

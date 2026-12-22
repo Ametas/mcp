@@ -140,3 +140,12 @@ test("task card shows batch_id when set, escaped", async () => {
   const empty = taskCardHtml({ ...base, batch_id: "" }, { currency: "USD" });
   assert.ok(!empty.includes('class="batch"'));
 });
+
+test("a resolved card shows its result instead of the old error", async () => {
+  const { taskCardHtml } = await import("../js/tasks.mjs");
+  const t = { id: 3, title: "t", status: "resolved", resolution: "integrated", failure_reason: "cancelled" };
+  const html = taskCardHtml({ ...t, resolution_commit: "27fe1a9", resolution_note: "<b>" }, {});
+  assert.ok(html.includes("коммит 27fe1a9 — &lt;b&gt;"));
+  assert.ok(!html.includes("cancelled"));
+  assert.ok(!taskCardHtml(t, {}).includes("tc-note"));
+});

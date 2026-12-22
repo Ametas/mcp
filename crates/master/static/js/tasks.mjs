@@ -1,6 +1,6 @@
 import {
   $, esc, ago, money, tok, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
-  STATUSES, LABEL, statusLabel, statusClass, state, scanTimes, requestRender, eventKeys,
+  STATUSES, LABEL, statusLabel, statusClass, resolutionText, state, scanTimes, requestRender, eventKeys,
 } from "./core.mjs";
 import { morph } from "./morph.mjs";
 import { countTo } from "./motion.mjs";
@@ -166,7 +166,10 @@ export function taskCardHtml(t, d = state, activeKey = null) {
     : `<span class="tc-cost" data-cost="${esc(t.cost_usd)}">${esc(money(t.cost_usd, d.currency))}</span>`;
   const pr = t.pr_url
     ? `<a class="tc-pr" href="${esc(t.pr_url)}" target="_blank" rel="noopener">PR #${esc(t.pr_number)}</a>` : "";
-  const note = t.failure_reason
+  const result = resolutionText(t);
+  const note = t.status === "resolved"
+    ? (result ? `<div class="tc-note muted clamp2" title="${esc(result)}">${esc(result)}</div>` : "")
+    : t.failure_reason
     ? `<div class="tc-note err clamp2" title="${esc(t.failure_reason)}">${esc(t.failure_reason)}</div>`
     : t.review_note
       ? `<div class="tc-note clamp2" title="${esc(t.review_note)}">${esc(t.review_note)}</div>` : "";
