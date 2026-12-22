@@ -1,13 +1,14 @@
 #![allow(dead_code)]
 // Used by the built-in reviewer (next change).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdout, Command};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_STDOUT_BYTES: usize = 4 << 20;
@@ -15,6 +16,7 @@ const DIFF_CONTEXT: usize = 8;
 const READ_MAX_LINES: usize = 400;
 const READ_MAX_CHARS: usize = 40_000;
 const READ_MAX_LINE_CHARS: usize = 2000;
+const READ_MAX_LINE_BYTES: usize = READ_MAX_LINE_CHARS * 4 + 4;
 const SEARCH_MAX_LINES: usize = 200;
 const SEARCH_MAX_CHARS: usize = 30_000;
 const SEARCH_MAX_LINE_CHARS: usize = 300;
@@ -34,8 +36,10 @@ const LOCK_FILES: &[&str] = &[
     "uv.lock",
 ];
 
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
 pub struct RepoTools {
-    dir: std::path::PathBuf,
+    attr: AttrTree,
     base: String,
     head: String,
 }
@@ -53,13 +57,79 @@ struct CmdOutput {
     cut: bool,
 }
 
+struct Patch {
+    text: String,
+    cut: bool,
+}
+
+enum BlobOutcome {
+    Binary,
+    Lines {
+        total: usize,
+        lines: Vec<(usize, String)>,
+        stopped_early: bool,
+    },
+}
+
+struct AttrTree {
+    root: PathBuf,
+}
+
+impl AttrTree {
+    fn git_dir(&self) -> PathBuf {
+        self.root.join("git")
+    }
+
+    fn work_tree(&self) -> PathBuf {
+        self.root.join("wt")
+    }
+}
+
+impl Drop for AttrTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl AttrTree {
+    async fn create(repo: &Path, git_dir: &Path, head: &str) -> Result<Self> {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "opencode-repo-attrs-{}-{}-{}",
+            std::process::id(),
+            n,
+            nanos
+        ));
+        std::fs::create_dir_all(&root).context("creating temporary git directory")?;
+        let attr = Self { root };
+        std::fs::create_dir_all(attr.git_dir().join("objects/info"))
+            .context("creating temporary git directory")?;
+        std::fs::create_dir_all(attr.git_dir().join("refs/heads"))
+            .context("creating temporary git directory")?;
+        std::fs::create_dir_all(attr.work_tree()).context("creating temporary work tree")?;
+        let objects = git_dir.join("objects");
+        std::fs::write(
+            attr.git_dir().join("objects/info/alternates"),
+            format!("{}\n", objects.display()),
+        )
+        .context("writing git alternates")?;
+        std::fs::write(attr.git_dir().join("HEAD"), "ref: refs/heads/main\n")
+            .context("writing temporary git HEAD")?;
+        populate_attributes(repo, head, &attr.work_tree()).await?;
+        Ok(attr)
+    }
+}
+
 impl RepoTools {
     /// `base` is the merge base of the base branch and `head`.
     pub async fn open(repo: &Path, base_ref: &str, head_sha: &str) -> Result<Self> {
-        let dir = repo.to_path_buf();
-        let base = rev_parse(&dir, base_ref).await?;
-        let head = rev_parse(&dir, head_sha).await?;
-        let out = run_git(&dir, &["merge-base", &base, &head]).await?;
+        let base = rev_parse(repo, base_ref).await?;
+        let head = rev_parse(repo, head_sha).await?;
+        let out = run_git(repo, &["merge-base", &base, &head]).await?;
         if !out.status.success() {
             bail!(
                 "git merge-base failed: {}",
@@ -70,7 +140,15 @@ impl RepoTools {
         if base.is_empty() {
             bail!("git merge-base returned no commit");
         }
-        Ok(Self { dir, base, head })
+        let git_dir = absolute_git_dir(repo).await?;
+        let attr = AttrTree::create(repo, &git_dir, &head).await?;
+        Ok(Self { attr, base, head })
+    }
+
+    async fn git(&self, args: &[&str]) -> Result<CmdOutput> {
+        let work_tree = self.attr.work_tree();
+        let git_dir = self.attr.git_dir();
+        run_git_in(&work_tree, Some(&git_dir), Some(&work_tree), args).await
     }
 
     /// The whole change: `git diff base head`; files over the limit are listed, not shown.
@@ -83,10 +161,16 @@ impl RepoTools {
                 omitted.push(name);
                 continue;
             }
-            let Some(part) = self.file_diff_text(&self.base, &self.head, &name).await? else {
+            let Some(patch) = self.file_diff_text(&self.base, &self.head, &name).await? else {
                 omitted.push(name);
                 continue;
             };
+            let mut part = patch.text;
+            if patch.cut {
+                part.push_str(&format!(
+                    "… diff for {name} truncated at {MAX_STDOUT_BYTES} bytes\n"
+                ));
+            }
             if text.chars().count() as u64 + part.chars().count() as u64 > max_chars as u64 {
                 omitted.push(name);
                 continue;
@@ -190,9 +274,9 @@ impl RepoTools {
     }
 
     async fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>> {
-        let out = run_git(
-            &self.dir,
-            &[
+        let out = self
+            .git(&[
+                "--literal-pathspecs",
                 "diff",
                 "--name-status",
                 "-z",
@@ -201,9 +285,11 @@ impl RepoTools {
                 base,
                 head,
                 "--",
-            ],
-        )
-        .await?;
+            ])
+            .await?;
+        if out.cut {
+            bail!("git diff --name-status output was truncated");
+        }
         if !out.status.success() {
             bail!(
                 "git diff --name-status failed: {}",
@@ -242,11 +328,11 @@ impl RepoTools {
         Ok(files)
     }
 
-    async fn file_diff_text(&self, base: &str, head: &str, path: &str) -> Result<Option<String>> {
+    async fn file_diff_text(&self, base: &str, head: &str, path: &str) -> Result<Option<Patch>> {
         let unified = format!("--unified={DIFF_CONTEXT}");
-        let out = run_git(
-            &self.dir,
-            &[
+        let out = self
+            .git(&[
+                "--literal-pathspecs",
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -256,41 +342,32 @@ impl RepoTools {
                 head,
                 "--",
                 path,
-            ],
-        )
-        .await?;
-        if !out.status.success() {
+            ])
+            .await?;
+        if !out.status.success() && !out.cut {
             bail!(
                 "git diff failed for {path}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        if out.cut {
-            return Ok(None);
-        }
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && !out.cut {
             return Ok(None);
         }
         if is_binary_diff(&text) {
-            return Ok(Some(format!(
-                "diff --git a/{path} b/{path}\nBinary files differ\n"
-            )));
+            return Ok(Some(Patch {
+                text: format!("diff --git a/{path} b/{path}\nBinary files differ\n"),
+                cut: out.cut,
+            }));
         }
-        if self
-            .file_tree_size(&format!("{head}:{path}"))
-            .await
-            .is_some_and(|size| size > FILE_DIFF_MAX_CHARS as u64)
-        {
-            return Ok(None);
-        }
-        Ok(Some(text))
+        Ok(Some(Patch { text, cut: out.cut }))
     }
 
     async fn tool_read_file(
         &self,
         args: &serde_json::Value,
     ) -> std::result::Result<String, String> {
+        ensure_object(args, "read_file", READ_PARAMS)?;
         let path = arg_string(args, "path", READ_PARAMS)?;
         let start_line = opt_usize(args, "start_line", READ_PARAMS)?.unwrap_or(1);
         let end_line = opt_usize(args, "end_line", READ_PARAMS)?;
@@ -305,56 +382,44 @@ impl RepoTools {
                 "read_file: end_line ({end}) must not be less than start_line ({start_line})"
             ));
         }
-        let path = match normalize_path(&path) {
-            Ok(p) => p,
-            Err(e) => return Err(format!("read_file: {e}")),
-        };
+        let path = normalize_path(&path).map_err(|e| format!("read_file: {e}"))?;
         let sha = self.version_sha(version);
+        let entry = self.ls_tree_entry(sha, &path).await.map_err(map_err)?;
+        let Some((mode, kind, _oid)) = entry else {
+            return Err(format!(
+                "read_file: {path} does not exist in the {sha} commit"
+            ));
+        };
+        if kind == "tree" || mode == "040000" {
+            return Err(self.directory_message(sha, &path).await);
+        }
+        if kind == "commit" || mode == "160000" {
+            return Err(format!("read_file: {path} is a submodule"));
+        }
         let spec = format!("{sha}:{path}");
-        let out = run_git(&self.dir, &["cat-file", "-t", &spec])
-            .await
-            .map_err(map_err)?;
-        if !out.status.success() {
-            return Err(self.missing_message(sha, &path).await);
-        }
-        let kind = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if kind != "blob" {
-            return Err(self.missing_message(sha, &path).await);
-        }
-        let out = run_git(&self.dir, &["cat-file", "blob", &spec])
-            .await
-            .map_err(map_err)?;
-        if !out.status.success() {
-            return Err(self.missing_message(sha, &path).await);
-        }
-        let data = out.stdout;
-        let mode = run_git(&self.dir, &["ls-tree", sha, "--", &path])
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        if mode.starts_with("120000 ") {
-            let target = String::from_utf8_lossy(&data);
+        if mode == "120000" {
+            let out = self
+                .git(&["cat-file", "blob", &spec])
+                .await
+                .map_err(map_err)?;
+            if !out.status.success() {
+                return Err(format!(
+                    "read_file: {path} does not exist in the {sha} commit"
+                ));
+            }
+            let target = String::from_utf8_lossy(&out.stdout);
             return Err(format!(
                 "read_file: {path} is a symlink to {}",
                 target.trim_end_matches('\n')
             ));
         }
-        if mode.starts_with("160000 ") {
-            return Err(format!("read_file: {path} is a submodule"));
-        }
-        if data.iter().take(BINARY_PROBE_BYTES).any(|&b| b == 0) {
+        let outcome = self
+            .read_blob_lines(&spec, start_line, end_line)
+            .await
+            .map_err(map_err)?;
+        let BlobOutcome::Lines { total, lines, .. } = outcome else {
             return Err(format!("read_file: {path} is a binary file"));
-        }
-        let text = String::from_utf8_lossy(&data);
-        let lines: Vec<&str> = text.split('\n').collect();
-        let lines = if text.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
-            &lines[..lines.len() - 1]
-        } else {
-            &lines[..]
         };
-        let total = lines.len();
         if total == 0 {
             return Ok(String::new());
         }
@@ -365,103 +430,185 @@ impl RepoTools {
             ));
         }
         let end_requested = end_line.map(|e| e.min(total)).unwrap_or(total);
-        let mut out_text = String::new();
-        let mut shown = 0usize;
-        let mut current = start_line;
-        while current <= end_requested && shown < READ_MAX_LINES {
-            let line = lines[current - 1];
-            let line = cut_chars(line, READ_MAX_LINE_CHARS);
-            let formatted = format!("{:>5}\t{}\n", current, line);
-            if out_text.chars().count() + formatted.chars().count() > READ_MAX_CHARS {
+        let mut formatted: Vec<(usize, String)> = Vec::new();
+        let mut used = 0usize;
+        let mut next_line = start_line;
+        for (line_no, raw) in lines {
+            if line_no < start_line {
+                continue;
+            }
+            let line = cut_chars(&raw, READ_MAX_LINE_CHARS);
+            let formatted_line = format!("{:>5}\t{}\n", line_no, line);
+            let len = formatted_line.chars().count();
+            if used + len > READ_MAX_CHARS {
+                next_line = line_no;
                 break;
             }
-            out_text.push_str(&formatted);
-            current += 1;
-            shown += 1;
+            used += len;
+            formatted.push((line_no, formatted_line));
+            next_line = line_no + 1;
         }
-        let next = current;
-        let last_shown = current.saturating_sub(1);
-        if last_shown < end_requested {
-            let stop = if end_line.is_some() {
-                end_requested
-            } else {
-                total
-            };
-            out_text.push_str(&format!(
-                "… lines {}-{} not shown, call read_file with start_line\n",
-                next, stop
-            ));
+        let truncated = next_line <= end_requested;
+        let mut out_text = String::new();
+        if truncated {
+            loop {
+                let notice = format!(
+                    "… lines {}-{} not shown, call read_file with start_line\n",
+                    next_line, end_requested
+                );
+                if used + notice.chars().count() <= READ_MAX_CHARS || formatted.is_empty() {
+                    for (_, line) in &formatted {
+                        out_text.push_str(line);
+                    }
+                    out_text.push_str(&notice);
+                    break;
+                }
+                if let Some((line_no, line)) = formatted.pop() {
+                    used -= line.chars().count();
+                    next_line = line_no;
+                }
+            }
+        } else {
+            for (_, line) in &formatted {
+                out_text.push_str(line);
+            }
         }
         Ok(out_text)
     }
 
-    async fn missing_message(&self, sha: &str, path: &str) -> String {
-        let tree = format!("{sha}:{path}");
-        let Ok(out) = run_git(&self.dir, &["cat-file", "-t", &tree]).await else {
-            return format!("read_file: {path} does not exist in the {sha} commit");
-        };
+    async fn ls_tree_entry(
+        &self,
+        sha: &str,
+        path: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let out = self
+            .git(&["--literal-pathspecs", "ls-tree", "-z", sha, "--", path])
+            .await?;
+        if out.cut {
+            bail!("git ls-tree output was truncated");
+        }
         if !out.status.success() {
-            return format!("read_file: {path} does not exist in the {sha} commit");
+            bail!(
+                "git ls-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
-        let kind = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        match kind.as_str() {
-            "tree" => {
-                let listing = run_git(&self.dir, &["ls-tree", "--name-only", "-z", &tree])
-                    .await
-                    .ok()
-                    .filter(|o| o.status.success());
-                let Some(listing) = listing else {
-                    return format!("read_file: {path} is a directory");
-                };
-                let names: Vec<String> = String::from_utf8_lossy(&listing.stdout)
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect();
-                if names.is_empty() {
-                    return format!("read_file: {path} is an empty directory");
-                }
-                let lines: Vec<String> = names
-                    .iter()
-                    .take(200)
-                    .map(|n| format!("{path}/{n}"))
-                    .collect();
-                let mut msg = format!(
-                    "read_file: {path} is a directory, entries:\n{}",
-                    lines.join("\n")
-                );
-                if names.len() > 200 {
-                    msg.push_str(&format!("\n… and {} more", names.len() - 200));
-                }
-                msg
-            }
-            "blob" => {
-                let target = run_git(&self.dir, &["cat-file", "blob", &tree])
-                    .await
-                    .ok()
-                    .filter(|o| o.status.success());
-                if let Some(target) = target {
-                    let t = String::from_utf8_lossy(&target.stdout);
-                    if let Some(rest) = t.strip_prefix("L ") {
-                        return format!(
-                            "read_file: {path} is a symlink to {}",
-                            rest.trim_end_matches('\n')
-                        );
-                    }
-                }
-                format!("read_file: {path} does not exist in the {sha} commit")
-            }
-            "commit" => format!("read_file: {path} is a submodule"),
-            _ => format!("read_file: {path} does not exist in the {sha} commit"),
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(entry) = text.split('\0').find(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some((meta, entry_path)) = entry.split_once('\t') else {
+            return Ok(None);
+        };
+        if entry_path != path {
+            return Ok(None);
         }
+        let mut parts = meta.split(' ');
+        let mode = parts.next().unwrap_or("").to_string();
+        let kind = parts.next().unwrap_or("").to_string();
+        let oid = parts.next().unwrap_or("").to_string();
+        Ok(Some((mode, kind, oid)))
     }
 
-    async fn file_tree_size(&self, spec: &str) -> Option<u64> {
-        let out = run_git(&self.dir, &["cat-file", "-s", spec]).await.ok()?;
-        if !out.status.success() {
-            return None;
+    async fn directory_message(&self, sha: &str, path: &str) -> String {
+        let spec = format!("{sha}:{path}");
+        let listing = self
+            .git(&["ls-tree", "--name-only", "-z", &spec])
+            .await
+            .ok()
+            .filter(|o| o.status.success());
+        let Some(listing) = listing else {
+            return format!("read_file: {path} is a directory");
+        };
+        let names: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if names.is_empty() && !listing.cut {
+            return format!("read_file: {path} is an empty directory");
         }
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        let lines: Vec<String> = names
+            .iter()
+            .take(200)
+            .map(|n| format!("{path}/{n}"))
+            .collect();
+        let mut msg = format!(
+            "read_file: {path} is a directory, entries:\n{}",
+            lines.join("\n")
+        );
+        if names.len() > 200 {
+            msg.push_str(&format!("\n… and {} more", names.len() - 200));
+        } else if listing.cut {
+            msg.push_str("\n… more entries not shown");
+        }
+        msg
+    }
+
+    async fn read_blob_lines(
+        &self,
+        spec: &str,
+        start_line: usize,
+        end_line: Option<usize>,
+    ) -> Result<BlobOutcome> {
+        let work_tree = self.attr.work_tree();
+        let git_dir = self.attr.git_dir();
+        let mut command = git_command_in(
+            &work_tree,
+            Some(&git_dir),
+            Some(&work_tree),
+            &["cat-file", "blob", spec],
+        );
+        let mut child = command.spawn().context("running git")?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stderr_fut = async {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            buf
+        };
+        let combined = tokio::time::timeout(GIT_TIMEOUT, async {
+            let (stream_res, stderr) = tokio::join!(
+                read_stdout_lines(&mut child, &mut stdout, start_line, end_line),
+                stderr_fut
+            );
+            let outcome = stream_res?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((outcome, status, stderr))
+        })
+        .await;
+        match combined {
+            Ok(Ok((outcome, status, stderr))) => match outcome {
+                BlobOutcome::Binary => Ok(BlobOutcome::Binary),
+                BlobOutcome::Lines {
+                    total,
+                    lines,
+                    stopped_early,
+                } => {
+                    if !stopped_early && !status.success() {
+                        bail!(
+                            "git cat-file failed: {}",
+                            String::from_utf8_lossy(&stderr).trim()
+                        );
+                    }
+                    Ok(BlobOutcome::Lines {
+                        total,
+                        lines,
+                        stopped_early,
+                    })
+                }
+            },
+            Ok(Err(e)) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                bail!("git io failed: {e}")
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                bail!("git timed out after {} seconds", GIT_TIMEOUT.as_secs())
+            }
+        }
     }
 
     fn version_sha(&self, version: &str) -> &str {
@@ -473,6 +620,7 @@ impl RepoTools {
     }
 
     async fn tool_search(&self, args: &serde_json::Value) -> std::result::Result<String, String> {
+        ensure_object(args, "search", SEARCH_PARAMS)?;
         let pattern = arg_string(args, "pattern", SEARCH_PARAMS)?;
         let path_glob = opt_string(args, "path_glob", SEARCH_PARAMS)?;
         let version = opt_version(args, SEARCH_PARAMS)?;
@@ -510,11 +658,11 @@ impl RepoTools {
             cmd.push(format!(":(glob){glob}"));
         }
         let refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
-        let out = run_git(&self.dir, &refs).await.map_err(map_err)?;
-        if out.status.code() == Some(1) {
+        let out = self.git(&refs).await.map_err(map_err)?;
+        if !out.cut && out.status.code() == Some(1) {
             return Ok("no matches".to_string());
         }
-        if !out.status.success() {
+        if !out.cut && !out.status.success() {
             return Err(format!(
                 "search: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -522,34 +670,52 @@ impl RepoTools {
         }
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let prefix = format!("{sha}:");
-        let raw_lines: Vec<&str> = text.lines().collect();
-        let mut lines: Vec<String> = Vec::new();
+        let mut raw_lines: Vec<&str> = text.lines().collect();
+        if out.cut && !out.stdout.ends_with(b"\n") {
+            raw_lines.pop();
+        }
+        let mut selected: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let mut cut = out.cut;
         for raw in raw_lines {
+            if selected.len() >= SEARCH_MAX_LINES {
+                cut = true;
+                break;
+            }
             let line = raw.strip_prefix(&prefix).unwrap_or(raw);
-            lines.push(cut_chars(line, SEARCH_MAX_LINE_CHARS));
+            let line = cut_chars(line, SEARCH_MAX_LINE_CHARS);
+            let len = line.chars().count() + 1;
+            if used + len > SEARCH_MAX_CHARS {
+                cut = true;
+                break;
+            }
+            used += len;
+            selected.push(line);
         }
         let mut result = String::new();
-        let mut shown = 0usize;
-        let mut cut = false;
-        for line in &lines {
-            if shown >= SEARCH_MAX_LINES {
-                cut = true;
-                break;
-            }
-            let candidate_len = result.chars().count() + line.chars().count() + 1;
-            if candidate_len > SEARCH_MAX_CHARS {
-                cut = true;
-                break;
-            }
-            result.push_str(line);
-            result.push('\n');
-            shown += 1;
-        }
         if cut {
-            result.push_str(&format!(
-                "… results cut after {} lines; narrow the search with a stricter pattern or path_glob\n",
-                shown
-            ));
+            loop {
+                let notice = format!(
+                    "… results cut after {} lines; narrow the search with a stricter pattern or path_glob\n",
+                    selected.len()
+                );
+                if used + notice.chars().count() <= SEARCH_MAX_CHARS || selected.is_empty() {
+                    for line in &selected {
+                        result.push_str(line);
+                        result.push('\n');
+                    }
+                    result.push_str(&notice);
+                    break;
+                }
+                if let Some(line) = selected.pop() {
+                    used -= line.chars().count() + 1;
+                }
+            }
+        } else {
+            for line in &selected {
+                result.push_str(line);
+                result.push('\n');
+            }
         }
         Ok(result)
     }
@@ -558,6 +724,7 @@ impl RepoTools {
         &self,
         args: &serde_json::Value,
     ) -> std::result::Result<String, String> {
+        ensure_object(args, "list_files", LIST_PARAMS)?;
         let path_glob = opt_string(args, "path_glob", LIST_PARAMS)?;
         let version = opt_version(args, LIST_PARAMS)?;
         if let Some(g) = &path_glob
@@ -566,32 +733,33 @@ impl RepoTools {
             return Err("list_files: path_glob must not be empty".to_string());
         }
         let sha = self.version_sha(version);
-        let out = run_git(
-            &self.dir,
-            &[
+        let out = self
+            .git(&[
                 "--literal-pathspecs",
                 "ls-tree",
                 "-r",
                 "--name-only",
                 "-z",
                 sha,
-            ],
-        )
-        .await
-        .map_err(map_err)?;
-        if !out.status.success() {
+            ])
+            .await
+            .map_err(map_err)?;
+        if !out.cut && !out.status.success() {
             return Err(format!(
                 "list_files: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let mut all: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
-        if let Some(glob) = &path_glob {
-            all.retain(|name| glob_match_path(glob, name));
+        let mut names: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+        if out.cut && !out.stdout.ends_with(b"\0") {
+            names.pop();
         }
-        let total = all.len();
-        let shown: Vec<&str> = all.into_iter().take(LIST_MAX_NAMES).collect();
+        if let Some(glob) = &path_glob {
+            names.retain(|name| glob_match_path(glob, name));
+        }
+        let total = names.len();
+        let shown: Vec<&str> = names.into_iter().take(LIST_MAX_NAMES).collect();
         let mut result = String::new();
         for name in &shown {
             result.push_str(name);
@@ -600,6 +768,9 @@ impl RepoTools {
         if total > LIST_MAX_NAMES {
             result.push_str(&format!("… and {} more\n", total - LIST_MAX_NAMES));
         }
+        if out.cut {
+            result.push_str("… list output truncated; narrow with path_glob\n");
+        }
         Ok(result)
     }
 
@@ -607,21 +778,35 @@ impl RepoTools {
         &self,
         args: &serde_json::Value,
     ) -> std::result::Result<String, String> {
+        ensure_object(args, "file_diff", FILEDIFF_PARAMS)?;
         let path = arg_string(args, "path", FILEDIFF_PARAMS)?;
         let path = normalize_path(&path).map_err(|e| format!("file_diff: {e}"))?;
-        let Some(text) = self
+        let Some(patch) = self
             .file_diff_text(&self.base, &self.head, &path)
             .await
             .map_err(|e| format!("file_diff: {e}"))?
         else {
             return Err(format!("file_diff: no change for {path}"));
         };
+        let text = patch.text;
         let count = text.chars().count();
-        if count > FILE_DIFF_MAX_CHARS {
-            return Ok(format!(
-                "{}\n… diff cut at {FILE_DIFF_MAX_CHARS} characters",
-                cut_chars(&text, FILE_DIFF_MAX_CHARS)
-            ));
+        if patch.cut || count > FILE_DIFF_MAX_CHARS {
+            let notice = if patch.cut {
+                format!("… diff cut at {FILE_DIFF_MAX_CHARS} characters (git output truncated)\n")
+            } else {
+                format!("… diff cut at {FILE_DIFF_MAX_CHARS} characters\n")
+            };
+            let budget = FILE_DIFF_MAX_CHARS.saturating_sub(notice.chars().count() + 1);
+            let body = cut_chars(&text, budget);
+            let sep = if body.is_empty() || body.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            let mut result = body;
+            result.push_str(sep);
+            result.push_str(&notice);
+            return Ok(result);
         }
         Ok(text)
     }
@@ -630,6 +815,7 @@ impl RepoTools {
         &self,
         args: &serde_json::Value,
     ) -> std::result::Result<String, String> {
+        ensure_object(args, "file_history", HISTORY_PARAMS)?;
         let path = arg_string(args, "path", HISTORY_PARAMS)?;
         let count = opt_usize(args, "count", HISTORY_PARAMS)?.unwrap_or(HISTORY_DEFAULT);
         if count == 0 {
@@ -638,9 +824,9 @@ impl RepoTools {
         let count = count.min(HISTORY_MAX);
         let path = normalize_path(&path).map_err(|e| format!("file_history: {e}"))?;
         let n = count.to_string();
-        let out = run_git(
-            &self.dir,
-            &[
+        let out = self
+            .git(&[
+                "--literal-pathspecs",
                 "log",
                 "--format=%h %ad %s",
                 "--date=short",
@@ -649,17 +835,23 @@ impl RepoTools {
                 &self.base,
                 "--",
                 &path,
-            ],
-        )
-        .await
-        .map_err(map_err)?;
-        if !out.status.success() {
+            ])
+            .await
+            .map_err(map_err)?;
+        if !out.cut && !out.status.success() {
             return Err(format!(
                 "file_history: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+        if out.cut {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("… history output truncated\n");
+        }
+        Ok(text)
     }
 }
 
@@ -686,7 +878,78 @@ async fn rev_parse(dir: &Path, rev: &str) -> Result<String> {
     Ok(sha)
 }
 
-async fn run_git(dir: &Path, args: &[&str]) -> Result<CmdOutput> {
+async fn absolute_git_dir(repo: &Path) -> Result<PathBuf> {
+    let out = run_git(repo, &["rev-parse", "--absolute-git-dir"]).await?;
+    if !out.status.success() {
+        bail!(
+            "git rev-parse --absolute-git-dir failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if dir.is_empty() {
+        bail!("git rev-parse --absolute-git-dir returned no path");
+    }
+    Ok(PathBuf::from(dir))
+}
+
+async fn populate_attributes(repo: &Path, head: &str, work_tree: &Path) -> Result<()> {
+    let out = run_git(repo, &["ls-tree", "-r", "-z", "--full-tree", head]).await?;
+    if !out.status.success() {
+        bail!(
+            "git ls-tree failed while reading attributes: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let data = &out.stdout;
+    let mut entries: Vec<&[u8]> = data.split(|&b| b == 0).filter(|e| !e.is_empty()).collect();
+    if out.cut && !data.ends_with(&[0]) {
+        entries.pop();
+    }
+    for entry in entries {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab]);
+        let mode = meta.split(' ').next().unwrap_or("");
+        if !mode.starts_with("100") {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) else {
+            continue;
+        };
+        if path.rsplit('/').next() != Some(".gitattributes") || !safe_attr_path(path) {
+            continue;
+        }
+        let spec = format!("{head}:{path}");
+        let blob = run_git(repo, &["cat-file", "blob", &spec]).await?;
+        if !blob.status.success() || blob.cut {
+            continue;
+        }
+        let target = work_tree.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).context("creating attribute directory")?;
+        }
+        std::fs::write(&target, &blob.stdout).context("writing attributes")?;
+    }
+    Ok(())
+}
+
+fn safe_attr_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.chars().any(|c| c.is_control())
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && c != ".git")
+}
+
+fn git_command_in(
+    dir: &Path,
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    args: &[&str],
+) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -698,33 +961,45 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<CmdOutput> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(git_dir) = git_dir {
+        command.env("GIT_DIR", git_dir);
+    }
+    if let Some(work_tree) = work_tree {
+        command.env("GIT_WORK_TREE", work_tree);
+    }
+    command
+}
+
+async fn run_git(dir: &Path, args: &[&str]) -> Result<CmdOutput> {
+    run_git_in(dir, None, None, args).await
+}
+
+async fn run_git_in(
+    dir: &Path,
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    args: &[&str],
+) -> Result<CmdOutput> {
+    let mut command = git_command_in(dir, git_dir, work_tree, args);
     let mut child = command.spawn().context("running git")?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
-
-    let read_out = async {
-        let mut buf = Vec::new();
-        let mut limited = (&mut stdout).take((MAX_STDOUT_BYTES + 1) as u64);
-        limited.read_to_end(&mut buf).await?;
-        let cut = buf.len() > MAX_STDOUT_BYTES;
-        if cut {
-            buf.truncate(MAX_STDOUT_BYTES);
-        }
-        Ok::<_, std::io::Error>((buf, cut))
-    };
-    let read_err = async {
+    let stderr_fut = async {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf).await;
-        Ok::<_, std::io::Error>(buf)
+        buf
     };
     let combined = tokio::time::timeout(GIT_TIMEOUT, async {
-        let (out_res, err_res) = tokio::join!(read_out, read_err);
+        let (out_res, stderr) =
+            tokio::join!(read_limited_stdout(&mut child, &mut stdout), stderr_fut);
         let (stdout, cut) = out_res?;
-        let stderr = err_res?;
         let status = child.wait().await?;
         Ok::<_, std::io::Error>(CmdOutput {
             status,
@@ -736,16 +1011,137 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<CmdOutput> {
     .await;
     match combined {
         Ok(Ok(out)) => Ok(out),
-        Ok(Err(e)) => bail!("git io failed: {e}"),
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            bail!("git io failed: {e}")
+        }
         Err(_) => {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             bail!("git timed out after {} seconds", GIT_TIMEOUT.as_secs())
         }
     }
 }
 
+async fn read_limited_stdout(
+    child: &mut Child,
+    stdout: &mut ChildStdout,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stdout.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_STDOUT_BYTES {
+            let take = MAX_STDOUT_BYTES - buf.len();
+            buf.extend_from_slice(&chunk[..take]);
+            let _ = child.start_kill();
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok((buf, false))
+}
+
+async fn read_stdout_lines(
+    child: &mut Child,
+    stdout: &mut ChildStdout,
+    start_line: usize,
+    end_line: Option<usize>,
+) -> std::io::Result<BlobOutcome> {
+    let mut total = 0usize;
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut current_has_bytes = false;
+    let mut bytes_seen = 0usize;
+    let mut binary = false;
+    let mut stopped_early = false;
+    let mut pending_stop = false;
+    let mut collect_current =
+        start_line <= 1 && end_line.is_none_or(|e| 1 <= e) && lines.len() < READ_MAX_LINES;
+    let mut chunk = [0u8; 8192];
+    'outer: loop {
+        let n = stdout.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let probe_remaining = BINARY_PROBE_BYTES.saturating_sub(bytes_seen);
+        if probe_remaining > 0 {
+            let check_len = n.min(probe_remaining);
+            if chunk[..check_len].contains(&0) {
+                binary = true;
+                stopped_early = true;
+                let _ = child.start_kill();
+                break 'outer;
+            }
+        }
+        bytes_seen = bytes_seen.saturating_add(n);
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                total += 1;
+                if collect_current {
+                    lines.push((total, String::from_utf8_lossy(&current).to_string()));
+                }
+                current.clear();
+                current_has_bytes = false;
+                if let Some(end) = end_line
+                    && total >= end
+                {
+                    pending_stop = true;
+                }
+                let next_line = total + 1;
+                collect_current = !pending_stop
+                    && next_line >= start_line
+                    && end_line.is_none_or(|e| next_line <= e)
+                    && lines.len() < READ_MAX_LINES;
+            } else {
+                current_has_bytes = true;
+                if collect_current && current.len() < READ_MAX_LINE_BYTES {
+                    current.push(b);
+                }
+            }
+        }
+        if pending_stop && bytes_seen >= BINARY_PROBE_BYTES {
+            stopped_early = true;
+            let _ = child.start_kill();
+            break 'outer;
+        }
+    }
+    if binary {
+        return Ok(BlobOutcome::Binary);
+    }
+    if !stopped_early && current_has_bytes {
+        total += 1;
+        if collect_current {
+            lines.push((total, String::from_utf8_lossy(&current).to_string()));
+        }
+    }
+    Ok(BlobOutcome::Lines {
+        total,
+        lines,
+        stopped_early,
+    })
+}
+
 fn map_err(e: anyhow::Error) -> String {
     e.to_string()
+}
+
+fn ensure_object(
+    args: &serde_json::Value,
+    tool: &str,
+    params: &str,
+) -> std::result::Result<(), String> {
+    if args.is_object() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{tool}: arguments must be a JSON object ({params})"
+        ))
+    }
 }
 
 fn arg_string(
@@ -768,7 +1164,7 @@ fn opt_string(
     params: &str,
 ) -> std::result::Result<Option<String>, String> {
     match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(v) => match v.as_str() {
             Some(s) => Ok(Some(s.to_string())),
             None => Err(format!("argument `{key}` must be a string ({params})")),
@@ -782,7 +1178,7 @@ fn opt_bool(
     params: &str,
 ) -> std::result::Result<Option<bool>, String> {
     match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(v) => match v.as_bool() {
             Some(b) => Ok(Some(b)),
             None => Err(format!("argument `{key}` must be a boolean ({params})")),
@@ -796,7 +1192,7 @@ fn opt_usize(
     params: &str,
 ) -> std::result::Result<Option<usize>, String> {
     match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::Number(n)) => match n.as_u64() {
             Some(v) if v <= usize::MAX as u64 => Ok(Some(v as usize)),
             _ => Err(format!(
@@ -820,7 +1216,7 @@ fn opt_version(
     params: &str,
 ) -> std::result::Result<&'static str, String> {
     match args.get("version") {
-        None | Some(serde_json::Value::Null) => Ok("head"),
+        None => Ok("head"),
         Some(serde_json::Value::String(s)) if s == "head" => Ok("head"),
         Some(serde_json::Value::String(s)) if s == "base" => Ok("base"),
         Some(_) => Err(format!(
@@ -1030,8 +1426,16 @@ mod tests {
         std::fs::write(dir.join("src/other.rs"), "fn other() {}\n").unwrap();
         std::fs::write(dir.join("notes/Привет.txt"), "Привет мир\nвторая строка\n").unwrap();
         std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 3, 255, 0]).unwrap();
+        std::fs::write(dir.join("a[1].txt"), "bracket base\n").unwrap();
+        let mut large_base = String::new();
+        for i in 0..2000 {
+            large_base.push_str(&format!("line {i} of the large edit file padding\n"));
+        }
+        std::fs::write(dir.join("large_edit.txt"), &large_base).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", dir.join("link")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("link[1]")).unwrap();
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "base"]);
         let base = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
@@ -1054,6 +1458,12 @@ mod tests {
         std::fs::write(dir.join("small_after.txt"), "small file after big\n").unwrap();
         std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 4, 255, 1]).unwrap();
         std::fs::write(dir.join("notes/Привет.txt"), "Привет мир\nтретья строка\n").unwrap();
+        std::fs::write(dir.join("a[1].txt"), "bracket head\n").unwrap();
+        let large_head = large_base.replace(
+            "line 1000 of the large edit file padding",
+            "edited line 1000 of the large edit file padding",
+        );
+        std::fs::write(dir.join("large_edit.txt"), large_head).unwrap();
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "feature"]);
         let head = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
@@ -1295,6 +1705,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), SEARCH_MAX_LINES + 1, "{}", lines.len());
         assert!(out.contains("narrow"), "{}", lines.last().unwrap());
+        assert!(out.chars().count() <= SEARCH_MAX_CHARS);
     }
 
     #[tokio::test]
@@ -1348,8 +1759,15 @@ mod tests {
         let big = t
             .call("file_diff", &serde_json::json!({"path": "big.txt"}))
             .await
-            .unwrap_err();
-        assert!(big.contains("no change"), "{big}");
+            .unwrap();
+        assert!(big.contains("line 0 of a big file"), "{big}");
+        assert!(big.chars().count() <= FILE_DIFF_MAX_CHARS);
+        assert!(big.contains("diff cut at"), "{big}");
+        let large = t
+            .call("file_diff", &serde_json::json!({"path": "large_edit.txt"}))
+            .await
+            .unwrap();
+        assert!(large.contains("edited line 1000"), "{large}");
         let long = t
             .call("file_diff", &serde_json::json!({"path": "src/hello.rs"}))
             .await
@@ -1431,10 +1849,28 @@ mod tests {
                 serde_json::json!({"pattern": "a", "ignore_case": "no"}),
             ),
             ("list_files", serde_json::json!({"version": 1})),
+            ("list_files", serde_json::json!("not an object")),
+            ("list_files", serde_json::Value::Null),
+            (
+                "search",
+                serde_json::json!({"pattern": "a", "ignore_case": null}),
+            ),
+            (
+                "search",
+                serde_json::json!({"pattern": "a", "context": null}),
+            ),
+            (
+                "read_file",
+                serde_json::json!({"path": "a", "start_line": null}),
+            ),
             ("file_diff", serde_json::json!({})),
             (
                 "file_history",
                 serde_json::json!({"path": "a", "count": -1}),
+            ),
+            (
+                "file_history",
+                serde_json::json!({"path": "a", "count": null}),
             ),
             ("file_history", serde_json::json!({"path": "a", "count": 0})),
         ] {
@@ -1505,5 +1941,145 @@ mod tests {
             .await
             .unwrap();
         assert!(out.is_char_boundary(out.len()));
+    }
+
+    #[tokio::test]
+    async fn diff_ignores_uncommitted_attributes() {
+        let f = fixture();
+        let t = tools(&f).await;
+        std::fs::write(f.dir.join(".gitattributes"), "src.txt -diff\n").unwrap();
+        let d = t.diff(60_000).await.unwrap();
+        assert!(d.text.contains("hello head"), "{}", d.text);
+        assert!(!d.text.contains("Binary files a/src.txt"), "{}", d.text);
+        git(&f.dir, &["add", ".gitattributes"]);
+        let d = t.diff(60_000).await.unwrap();
+        assert!(d.text.contains("hello head"), "{}", d.text);
+        assert!(!d.text.contains("Binary files a/src.txt"), "{}", d.text);
+        let fd = t
+            .call("file_diff", &serde_json::json!({"path": "src.txt"}))
+            .await
+            .unwrap();
+        assert!(fd.contains("hello head"), "{fd}");
+        assert!(!fd.contains("Binary files"), "{fd}");
+    }
+
+    #[tokio::test]
+    async fn literal_paths_and_modes() {
+        let f = fixture();
+        let t = tools(&f).await;
+        let d = t
+            .call("file_diff", &serde_json::json!({"path": "a[1].txt"}))
+            .await
+            .unwrap();
+        assert!(d.contains("bracket head"), "{d}");
+        let h = t
+            .call("file_history", &serde_json::json!({"path": "a[1].txt"}))
+            .await
+            .unwrap();
+        assert!(!h.is_empty(), "history for bracketed path was empty");
+        let link = t
+            .call("read_file", &serde_json::json!({"path": "link[1]"}))
+            .await
+            .unwrap_err();
+        assert!(link.contains("symlink"), "{link}");
+        assert!(link.contains("/etc/passwd"), "{link}");
+        assert!(!link.contains("root:"), "passwd leaked");
+    }
+
+    #[tokio::test]
+    async fn diff_includes_small_patch_in_large_file() {
+        let f = fixture();
+        let t = tools(&f).await;
+        let d = t.diff(60_000).await.unwrap();
+        assert!(d.text.contains("edited line 1000"), "{}", d.text);
+        assert!(
+            !d.omitted.contains(&"large_edit.txt".to_string()),
+            "{:?}",
+            d.omitted
+        );
+        let fd = t
+            .call("file_diff", &serde_json::json!({"path": "large_edit.txt"}))
+            .await
+            .unwrap();
+        assert!(fd.contains("edited line 1000"), "{fd}");
+        assert!(fd.chars().count() <= FILE_DIFF_MAX_CHARS);
+    }
+
+    #[tokio::test]
+    async fn read_file_notice_fits_budget() {
+        let f = fixture();
+        let long = "x".repeat(1993);
+        let mut content = String::new();
+        for _ in 0..25 {
+            content.push_str(&long);
+            content.push('\n');
+        }
+        std::fs::write(f.dir.join("long_lines.txt"), content).unwrap();
+        git(&f.dir, &["add", "long_lines.txt"]);
+        git(&f.dir, &["commit", "-qm", "long lines"]);
+        let head = git(&f.dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let t = RepoTools::open(&f.dir, &f.base, &head).await.unwrap();
+        let out = t
+            .call("read_file", &serde_json::json!({"path": "long_lines.txt"}))
+            .await
+            .unwrap();
+        assert!(
+            out.chars().count() <= READ_MAX_CHARS,
+            "{}",
+            out.chars().count()
+        );
+        assert!(out.contains("call read_file with start_line"), "{out}");
+        assert!(out.lines().last().unwrap().starts_with('…'), "{out}");
+    }
+
+    #[tokio::test]
+    async fn read_file_large_blob_ranges() {
+        let f = fixture();
+        let mut huge = String::new();
+        for i in 1..=60_000 {
+            huge.push_str(&format!(
+                "line {i:06} with some padding to exceed the four megabyte stdout capture limit\n"
+            ));
+        }
+        assert!(huge.len() > MAX_STDOUT_BYTES);
+        std::fs::write(f.dir.join("huge.txt"), huge).unwrap();
+        git(&f.dir, &["add", "huge.txt"]);
+        git(&f.dir, &["commit", "-qm", "huge"]);
+        let head = git(&f.dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let t = RepoTools::open(&f.dir, &f.base, &head).await.unwrap();
+        let out = t
+            .call("read_file", &serde_json::json!({"path": "huge.txt"}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("line 000001"),
+            "{}",
+            &out[..out.len().min(200)]
+        );
+        assert!(out.chars().count() <= READ_MAX_CHARS);
+        assert!(out.contains("call read_file with start_line"), "{out}");
+        let late = t
+            .call(
+                "read_file",
+                &serde_json::json!({"path": "huge.txt", "start_line": 59000}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            late.contains("59000\tline 059000"),
+            "{}",
+            &late[..late.len().min(200)]
+        );
+        assert!(late.chars().count() <= READ_MAX_CHARS);
+        let early = t
+            .call(
+                "read_file",
+                &serde_json::json!({"path": "huge.txt", "start_line": 1, "end_line": 2}),
+            )
+            .await
+            .unwrap();
+        assert!(early.contains("line 000001"), "{early}");
+        assert!(early.contains("line 000002"), "{early}");
+        assert!(!early.contains("line 000003"), "{early}");
     }
 }
