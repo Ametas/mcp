@@ -1,7 +1,7 @@
 import { confirmDialog } from "./ui.mjs";
 import {
   $, esc, tok, money, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
-  LABEL, ICON, state, toast, send, scanTimes, copyText,
+  statusLabel, statusClass, ICON, state, toast, send, scanTimes, copyText,
 } from "./core.mjs";
 import { md } from "./md.mjs";
 import { formatHash, parseHash } from "./route.mjs";
@@ -623,7 +623,7 @@ function renderHeader(t) {
   $("drawer-id").textContent = `#${t.id} · ${t.repo}`;
   $("drawer-title").textContent = t.title || "";
   morph($("drawer-badges"), `
-    <span class="badge s-${esc(t.status)}" data-status="${esc(t.status)}" data-key="badge">${esc(LABEL[t.status] || t.status)}</span>
+    <span class="badge ${esc(statusClass(t))}" data-status="${esc(t.status)}" data-key="badge">${esc(statusLabel(t))}</span>
     ${t.iteration != null ? `<span class="tag" data-key="iter">итерация ${esc(t.iteration)}</span>` : ""}
     ${t.attempt != null ? `<span class="tag" data-key="attempt">попытка ${esc(t.attempt)}</span>` : ""}
   `);

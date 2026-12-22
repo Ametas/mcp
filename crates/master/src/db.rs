@@ -64,6 +64,11 @@ pub struct TaskRow {
     /// Peak memory the agent container used, in MB (from the report or the
     /// running task's samples); `None` when not measured.
     pub memory_peak_mb: Option<i64>,
+    /// How a resolved task was closed: `integrated`, `superseded` or `rejected`.
+    pub resolution: Option<String>,
+    pub resolution_note: Option<String>,
+    /// The commit that used the result (`integrated` only).
+    pub resolution_commit: Option<String>,
 }
 
 impl TaskRow {
@@ -76,7 +81,8 @@ impl TaskRow {
 const TASK_COLS: &str = "id, title, repo, base_branch, branch, spec, acceptance, verify_cmd, model, \
     timeout_sec, priority, status, failure_reason, worker, attempt, iteration, lease_until, head_sha, \
     pr_number, pr_url, merge_sha, report, created_at, updated_at, started_at, finished_at, \
-    sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb, effort, memory_request_mb, cpus_request";
+    sandbox, key_id, pinned_worker, review_enabled, verify_retry, review_note, activity, memory_mb, memory_peak_mb, effort, memory_request_mb, cpus_request, \
+    resolution, resolution_note, resolution_commit";
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WorkerRow {
@@ -719,6 +725,19 @@ pub async fn status_counts(db: &Db) -> sqlx::Result<Vec<(String, i64)>> {
         .await
 }
 
+/// The overview tile: merged tasks count together with `resolved` ones whose
+/// resolution is `integrated`; `manual` is the integrated part.
+pub async fn merged_counts(db: &Db) -> sqlx::Result<(i64, i64)> {
+    let (merged, integrated): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'merged'), \
+                count(*) FILTER (WHERE status = 'resolved' AND resolution = 'integrated') \
+         FROM tasks",
+    )
+    .fetch_one(db)
+    .await?;
+    Ok((merged + integrated, integrated))
+}
+
 pub async fn add_event(db: &Db, task_id: i64, kind: &str, message: &str) -> sqlx::Result<()> {
     sqlx::query("INSERT INTO task_events (task_id, kind, message) VALUES ($1,$2,$3)")
         .bind(task_id)
@@ -1021,6 +1040,69 @@ pub async fn cancel(db: &Db, id: i64, reason: &str) -> sqlx::Result<Option<TaskR
     add_event_tx(&mut tx, id, "cancelled", reason).await?;
     tx.commit().await?;
     Ok(before)
+}
+
+/// Closes a task without merging it. Returns the row before the change.
+/// `note` is already validated; the event text is built here.
+pub async fn resolve(
+    db: &Db,
+    id: i64,
+    resolution: &str,
+    note: Option<&str>,
+    commit: Option<&str>,
+) -> sqlx::Result<Option<TaskRow>> {
+    let mut tx = db.begin().await?;
+    let before = sqlx::query_as(&format!(
+        "SELECT {TASK_COLS} FROM tasks WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let res = sqlx::query(
+        "UPDATE tasks SET status = 'resolved', resolution = $2, resolution_note = $3, \
+             resolution_commit = $4, finished_at = COALESCE(finished_at, now()), \
+             updated_at = now(), activity = NULL, lease_until = NULL \
+         WHERE id = $1 AND status IN ('review', 'failed', 'needs_input', 'cancelled')",
+    )
+    .bind(id)
+    .bind(resolution)
+    .bind(note)
+    .bind(commit)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    sqlx::query(
+        "UPDATE reviews SET status = 'failed', finished_at = now(), lease_until = NULL, \
+                     activity = NULL WHERE task_id = $1 AND status IN ('queued', 'running')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    add_event_tx(
+        &mut tx,
+        id,
+        "resolved",
+        &resolution_text(resolution, note, commit),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(before)
+}
+
+/// The event text and the PR comment of a resolution.
+pub fn resolution_text(resolution: &str, note: Option<&str>, commit: Option<&str>) -> String {
+    let mut s = match resolution {
+        "integrated" => format!("использовано в {}", commit.unwrap_or("")),
+        "superseded" => "заменено".to_string(),
+        _ => "отклонено".to_string(),
+    };
+    if let Some(n) = note {
+        s.push_str(" — ");
+        s.push_str(n);
+    }
+    s
 }
 
 #[cfg(test)]
@@ -1653,5 +1735,98 @@ mod usage_tests {
         assert_eq!(totals.cache_hit_percent(), Some(80.0));
         assert_eq!(totals.cost_usd(), 0.012345);
         assert_eq!(UsageTotals::default().cache_hit_percent(), None);
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a PostgreSQL test server"]
+    async fn resolve_closes_open_tasks_and_counts_integrated(
+        db: crate::db::Db,
+    ) -> sqlx::Result<()> {
+        use super::{events, get_task, merged_counts, resolve};
+
+        let mk = |status: &str| {
+            let db = &db;
+            let status = status.to_string();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status) \
+                     VALUES ('t','a/b','main','b','s',120,$1) RETURNING id",
+                )
+                .bind(status)
+                .fetch_one(db)
+                .await
+            }
+        };
+
+        let review = mk("review").await?;
+        let failed = mk("failed").await?;
+        let cancelled = mk("cancelled").await?;
+        let merged = mk("merged").await?;
+        let running = mk("running").await?;
+
+        let before = resolve(
+            &db,
+            review,
+            "integrated",
+            Some("взял руками"),
+            Some("27fe1a9"),
+        )
+        .await?
+        .unwrap();
+        assert_eq!(before.status, "review");
+        let t = get_task(&db, review).await?.unwrap();
+        assert_eq!(t.status, "resolved");
+        assert_eq!(t.resolution.as_deref(), Some("integrated"));
+        assert_eq!(t.resolution_note.as_deref(), Some("взял руками"));
+        assert_eq!(t.resolution_commit.as_deref(), Some("27fe1a9"));
+        assert!(t.finished_at.is_some());
+        assert!(t.lease_until.is_none());
+        let ev = events(&db, review, 5).await?;
+        assert_eq!(ev.last().unwrap().kind, "resolved");
+        assert_eq!(
+            ev.last().unwrap().message,
+            "использовано в 27fe1a9 — взял руками"
+        );
+
+        assert!(
+            resolve(&db, failed, "superseded", None, None)
+                .await?
+                .is_some()
+        );
+        assert_eq!(
+            events(&db, failed, 5).await?.last().unwrap().message,
+            "заменено"
+        );
+        assert!(
+            resolve(&db, cancelled, "rejected", Some("не то"), None)
+                .await?
+                .is_some()
+        );
+        assert_eq!(
+            events(&db, cancelled, 5).await?.last().unwrap().message,
+            "отклонено — не то"
+        );
+
+        assert!(
+            resolve(&db, running, "rejected", None, None)
+                .await?
+                .is_none()
+        );
+        assert!(
+            resolve(&db, merged, "rejected", None, None)
+                .await?
+                .is_none()
+        );
+        assert!(
+            resolve(&db, review, "rejected", None, None)
+                .await?
+                .is_none()
+        );
+
+        sqlx::query("INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status) VALUES ('m','a/b','main','b','s',120,'merged')")
+            .execute(&db)
+            .await?;
+        assert_eq!(merged_counts(&db).await?, (2, 1));
+        Ok(())
     }
 }

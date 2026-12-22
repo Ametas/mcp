@@ -1,6 +1,6 @@
 import {
   $, esc, ago, money, tok, secs, gb, time, dateTime, cacheHit, liveUsage, idleSec,
-  STATUSES, LABEL, state, scanTimes, requestRender, eventKeys,
+  STATUSES, LABEL, statusLabel, statusClass, state, scanTimes, requestRender, eventKeys,
 } from "./core.mjs";
 import { morph } from "./morph.mjs";
 import { countTo } from "./motion.mjs";
@@ -173,7 +173,7 @@ export function taskCardHtml(t, d = state, activeKey = null) {
   return `<article class="card clickable task-card${selected ? " selected" : ""} ${esc(t.status)}" data-key="${esc(key)}" data-task="${esc(t.id)}" data-status="${esc(t.status)}" data-iteration="${esc(t.iteration || 1)}" tabindex="${focusable ? "0" : "-1"}">
     <a class="tc-link" href="${esc(href)}" tabindex="-1" aria-label="#${esc(t.id)} ${esc(t.title)}"></a>
     ${running ? '<span class="run-line" aria-hidden="true"></span>' : ""}
-    <span class="dot${running ? " pulse-dot" : ""} s-${esc(t.status)}" aria-hidden="true"></span>
+    <span class="dot${running ? " pulse-dot" : ""} ${esc(statusClass(t))}" aria-hidden="true"></span>
     <span class="tc-main">
         <span class="tc-title"><span class="tc-num">#${esc(t.id)}</span> ${esc(t.title)}${it}</span>
         <span class="tc-meta muted">${metaParts.join(" · ")}</span>
@@ -181,7 +181,7 @@ export function taskCardHtml(t, d = state, activeKey = null) {
         ${note}
     </span>
     <div class="tc-side">
-      <span class="badge s-${esc(t.status)}" data-status="${esc(t.status)}">${esc(LABEL[t.status] || t.status)}</span>
+      <span class="badge ${esc(statusClass(t))}" data-status="${esc(t.status)}">${esc(statusLabel(t))}</span>
       <span class="tc-side-row">
         ${verify}
         ${cost}

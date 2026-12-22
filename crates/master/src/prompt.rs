@@ -164,6 +164,9 @@ mod tests {
             memory_request_mb: None,
             cpus_request: None,
             memory_peak_mb: None,
+            resolution: None,
+            resolution_note: None,
+            resolution_commit: None,
         }
     }
 

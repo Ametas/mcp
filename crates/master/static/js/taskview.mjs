@@ -8,6 +8,17 @@ const STEPS = [
   ["merged", "Смержено"],
 ];
 
+const RESOLUTION_LABEL = {
+  integrated: "Использовано",
+  superseded: "Заменено",
+  rejected: "Отклонено",
+};
+const RESOLUTION_STATE = {
+  integrated: "resolved",
+  superseded: "superseded",
+  rejected: "rejected",
+};
+
 export function taskSteps(t) {
   const task = t || {};
   const reviews = Array.isArray(task.reviews) ? task.reviews : [];
@@ -30,6 +41,10 @@ export function taskSteps(t) {
     states = ["done", "question", "todo", "todo", "todo"];
   } else if (status === "failed") {
     states = ["done", "failed", "todo", "todo", "todo"];
+  } else if (status === "resolved") {
+    const res = task.resolution;
+    const last = RESOLUTION_STATE[res] || "resolved";
+    states = ["done", "done", hadPre ? "done" : "skipped", "done", last];
   } else if (status === "cancelled") {
     if (task.pr_number != null) {
       states = ["done", "done", hadPre ? "done" : "skipped", "stopped", "todo"];
@@ -47,6 +62,9 @@ export function taskSteps(t) {
     if (id === "agent" && state === "question") label = "Вопрос";
     if (id === "agent" && state === "failed") label = "Ошибка";
     if (state === "stopped") label = "Отменено";
+    if (id === "merged" && (state === "resolved" || state === "superseded" || state === "rejected")) {
+      label = RESOLUTION_LABEL[task.resolution] || "Закрыта";
+    }
     return { id, label, state };
   });
 }

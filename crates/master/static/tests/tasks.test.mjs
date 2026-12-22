@@ -110,3 +110,21 @@ test("all chip sums all task counts instead of the capped task list", () => {
   assert.equal(chips.find(c => c.key === "all").count, 70);
   assert.equal(chips.find(c => c.key === "active").count, 55);
 });
+
+test("statusLabel and statusClass show the resolution for resolved tasks", async () => {
+  const { statusLabel, statusClass, LABEL } = await import("../js/core.mjs");
+  assert.equal(LABEL.resolved, "закрыта");
+  assert.equal(statusLabel({ status: "resolved", resolution: "integrated" }), "использовано");
+  assert.equal(statusLabel({ status: "resolved", resolution: "superseded" }), "заменено");
+  assert.equal(statusLabel({ status: "resolved", resolution: "rejected" }), "отклонено");
+  assert.equal(statusClass({ status: "resolved", resolution: "integrated" }), "s-merged");
+  assert.equal(statusClass({ status: "resolved", resolution: "superseded" }), "s-cancelled");
+  assert.equal(statusClass({ status: "resolved", resolution: "rejected" }), "s-cancelled");
+  assert.equal(statusClass({ status: "running" }), "s-running");
+});
+
+test("resolved filter chip shows when resolved tasks exist", async () => {
+  const { visibleChips } = await import("../js/tasks.mjs");
+  const chips = visibleChips({ resolved: 2, merged: 1 }, "active");
+  assert.ok(chips.some(c => c.key === "resolved" && c.label === "закрыта" && c.count === 2));
+});

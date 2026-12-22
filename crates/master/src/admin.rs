@@ -366,6 +366,7 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         .into_iter()
         .map(|(s, n)| (s, json!(n)))
         .collect();
+    let (merged_total, integrated_manual) = db::merged_counts(&st.db).await?;
     let rows = db::list_tasks(&st.db, None, 50).await?;
     let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
     let per_task = db::usage_by_task(&st.db, &ids).await?;
@@ -414,6 +415,9 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
                 "effort": t.effort,
                 "key_name": t.key_name,
                 "status": t.status,
+                "resolution": t.resolution,
+                "resolution_note": t.resolution_note,
+                "resolution_commit": t.resolution_commit,
                 "failure_reason": t.failure_reason,
                 "review_note": t.review_note,
                 "worker": t.worker,
@@ -465,7 +469,8 @@ async fn build(st: &AppState) -> anyhow::Result<Value> {
         .map(|(id, e)| json!({ "task_id": id, "at": e.at, "kind": e.kind, "message": e.message }))
         .collect();
     Ok(
-        json!({ "workers": workers, "counts": counts, "tasks": tasks, "events": events, "now": now,
+        json!({ "workers": workers, "counts": counts, "merged_total": merged_total,
+               "integrated_manual": integrated_manual, "tasks": tasks, "events": events, "now": now,
                "telegram_login": auth::telegram_enabled(st), "usage": usage,
                "currency": ui::currency(&st.db, &st.cfg.currency).await?,
                "tg_notice_ttl_min": ui::notice_ttl_min(&st.db).await?,
@@ -600,7 +605,7 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
     } else {
         None
     };
-    Ok(Some(json!({
+    let mut v = json!({
         "id": t.id,
         "title": t.title,
         "repo": t.repo,
@@ -642,7 +647,11 @@ async fn build_task_detail(st: &AppState, id: i64) -> anyhow::Result<Option<Valu
         "feedback": feedback,
         "questions": questions,
         "now": now,
-    })))
+    });
+    v["resolution"] = json!(t.resolution);
+    v["resolution_note"] = json!(t.resolution_note);
+    v["resolution_commit"] = json!(t.resolution_commit);
+    Ok(Some(v))
 }
 
 async fn cancel_task(State(st): State<AppState>, Path(id): Path<i64>) -> Response {

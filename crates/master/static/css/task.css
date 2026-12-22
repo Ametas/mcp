@@ -69,6 +69,12 @@ html[data-motion="on"] .drawer.open { transition: transform var(--d-3) var(--eas
 .task-step.st-failed .step-mark { color: var(--bad); border-color: var(--bad); }
 .task-step.st-stopped { color: var(--idle); border-color: var(--line-2); background: var(--idle-soft); }
 .task-step.st-stopped .step-mark { color: var(--idle); border-color: var(--idle); }
+.task-step.st-resolved { color: var(--fg-2); border-color: var(--line-2); }
+.task-step.st-resolved .step-mark { color: var(--ok); border-color: var(--ok); background: var(--ok-soft); }
+.task-step.st-superseded { color: var(--idle); border-color: var(--line-2); background: var(--idle-soft); }
+.task-step.st-superseded .step-mark { color: var(--idle); border-color: var(--idle); }
+.task-step.st-rejected { color: var(--idle); border-color: var(--line-2); background: var(--idle-soft); }
+.task-step.st-rejected .step-mark { color: var(--idle); border-color: var(--idle); }
 .task-step.st-question { color: var(--ask); border-color: var(--ask); background: var(--ask-soft); }
 .task-step.st-question .step-mark { color: var(--ask); border-color: var(--ask); font-weight: 650; }
 .task-step.st-skipped { color: var(--muted); border-style: dashed; }
@@ -283,7 +289,7 @@ html[data-motion="on"] .drawer.open { transition: transform var(--d-3) var(--eas
   width: 6px; height: 6px; border-radius: var(--r-full); background: var(--line-2);
 }
 .d-ev.k-finished .d { background: var(--warn); }
-.d-ev.k-merged .d { background: var(--ok); }
+.d-ev.k-merged .d, .d-ev.k-resolved .d { background: var(--ok); }
 .d-ev.k-error .d, .d-ev.k-cancelled .d, .d-ev.k-lease_expired .d { background: var(--bad); }
 .d-ev.k-created .d { background: var(--muted); }
 .d-ev.k-pr .d { background: var(--accent); }
