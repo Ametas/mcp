@@ -3,6 +3,7 @@ mod config;
 mod images;
 mod llm;
 mod memory;
+mod repo_tools;
 mod runner;
 mod slots;
 
