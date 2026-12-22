@@ -33,6 +33,13 @@ The branch `{{branch}}` is checked out, based on `{{base_branch}}`.
     `git diff --stat` before a full `git diff`, `| head` / `| tail` on anything long.
   - While working, run the narrowest check (one crate, one test: `cargo test -p NAME TEST`);
     run the full check once at the end.
+- If you change a page or its styles, look at the result in a browser before you finish, when
+  `command -v ui-check` finds it: `ui-check --serve DIR /index.html` (or a URL of a server you
+  started in the background) opens the page at 1440 and 390 px and prints errors, overflow and
+  covered or unnamed controls; `--click`, `--eval` and `--tree` show the state after an action,
+  `ui-check --help` lists the rest. Pages that need an API get a small stub server in `.cluster/`.
+  For a longer scenario write a script there with `require("playwright")`. Say in the report what
+  you opened and what it printed.
 - When fixing review findings, fix the cause. If a suggested fix needs special cases, global flags or changes to unrelated behaviour, look for a simpler one and say in the report why you chose it.
 - When you are done, write a short report to `.cluster/report.md` (this file is not committed),
   at most 30 lines, with these parts:
