@@ -17,19 +17,29 @@ pub async fn settings(db: &Db, defaults: &ReviewConfig) -> sqlx::Result<ReviewCo
     Ok(value.map_or_else(|| defaults.clone(), |v| v.0))
 }
 
+fn normalized_settings(cfg: &ReviewConfig) -> ReviewConfig {
+    let mut cfg = cfg.clone();
+    if cfg.effort.as_deref() == Some("") {
+        cfg.effort = None;
+    }
+    cfg
+}
+
+fn valid_limits(cfg: &ReviewConfig) -> bool {
+    (0..=20).contains(&cfg.max_rounds)
+        && (1..=1440).contains(&cfg.timeout_min)
+        && (64..=1_048_576).contains(&cfg.memory_mb)
+        && (0.01..=1024.0).contains(&cfg.cpus)
+        && (5..=100).contains(&cfg.max_steps)
+        && cfg
+            .effort
+            .as_deref()
+            .is_none_or(|e| ["low", "medium", "high", "xhigh"].contains(&e))
+}
+
 pub async fn save_settings(db: &Db, cfg: &ReviewConfig) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (0..=20).contains(&cfg.max_rounds)
-            && (1..=1440).contains(&cfg.timeout_min)
-            && (64..=1_048_576).contains(&cfg.memory_mb)
-            && (0.01..=1024.0).contains(&cfg.cpus)
-            && (5..=100).contains(&cfg.max_steps)
-            && cfg
-                .effort
-                .as_deref()
-                .is_none_or(|e| ["low", "medium", "high", "xhigh"].contains(&e)),
-        "некорректные лимиты пред-ревью"
-    );
+    let cfg = normalized_settings(cfg);
+    anyhow::ensure!(valid_limits(&cfg), "некорректные лимиты пред-ревью");
 
     if cfg.enabled {
         let valid: bool = sqlx::query_scalar(
@@ -39,10 +49,6 @@ pub async fn save_settings(db: &Db, cfg: &ReviewConfig) -> anyhow::Result<()> {
         .fetch_one(db)
         .await?;
         anyhow::ensure!(valid, "выберите модель включённого ключа");
-    }
-    let mut cfg = cfg.clone();
-    if cfg.effort.as_deref() == Some("") {
-        cfg.effort = None;
     }
     sqlx::query("INSERT INTO review_settings VALUES (true, $1) ON CONFLICT (singleton) DO UPDATE SET value = EXCLUDED.value")
         .bind(Json(&cfg)).execute(db).await?;
@@ -613,6 +619,33 @@ mod tests {
     use cluster_protocol::ReviewFinding;
 
     #[test]
+    fn settings_normalize_empty_effort_and_validate_limits() {
+        let empty = ReviewConfig {
+            effort: Some(String::new()),
+            ..Default::default()
+        };
+        let normalized = normalized_settings(&empty);
+        assert_eq!(normalized.effort, None);
+        assert!(valid_limits(&normalized));
+        assert!(valid_limits(&ReviewConfig {
+            effort: Some("high".into()),
+            ..Default::default()
+        }));
+        assert!(!valid_limits(&ReviewConfig {
+            effort: Some("max".into()),
+            ..Default::default()
+        }));
+        assert!(!valid_limits(&ReviewConfig {
+            max_steps: 4,
+            ..Default::default()
+        }));
+        assert!(!valid_limits(&ReviewConfig {
+            max_steps: 101,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
     fn state_machine() {
         assert_eq!(
             after_push(false, true, false, true, true),
@@ -696,16 +729,16 @@ mod tests {
     #[sqlx::test]
     #[ignore = "requires a PostgreSQL test server"]
     async fn review_engine_capacity(db: Db) -> sqlx::Result<()> {
-        sqlx::query("INSERT INTO provider_keys (name,base_url,api_key,models) VALUES ('key','https://example.invalid','test',ARRAY['cheap'])")
+        sqlx::query("INSERT INTO provider_keys (name,base_url,api_key,models,max_concurrent) VALUES ('key','https://example.invalid','test',ARRAY['cheap'],3)")
             .execute(&db).await?;
         sqlx::query("INSERT INTO workers (name,version,slots_total,slots_busy,role,memory_capacity_mb) VALUES ('coder','test',1,0,'coder',NULL),('reviewer','test',2,0,'reviewer',300),('big','test',1,0,'reviewer',3000),('mid','test',2,0,'reviewer',300)")
             .execute(&db).await?;
-        let mut ids = Vec::new();
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         for _ in 0..3 {
-            let id: i64 = sqlx::query_scalar("INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec) VALUES ('test','a/b','main','feature','spec',120) RETURNING id").fetch_one(&db).await?;
-            ids.push(id);
-            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus, engine, max_steps, effort) VALUES ($1,1,'','review','cheap',1200,now() + interval '6 hours',1500,1.0,'builtin',40,'high')")
-                .bind(id).execute(&db).await?;
+            let id: i64 = sqlx::query_scalar("INSERT INTO tasks (title,repo,base_branch,branch,spec,timeout_sec,status,head_sha) VALUES ('test','a/b','main','feature','spec',120,'pre_review',$1) RETURNING id")
+                .bind(sha).fetch_one(&db).await?;
+            sqlx::query("INSERT INTO reviews (task_id, iteration, head_sha, kind, model, timeout_sec, queue_deadline, memory_mb, cpus, engine, max_steps, effort) VALUES ($1,1,$2,'review','cheap',1200,now() + interval '6 hours',1500,1.0,'builtin',40,'high')")
+                .bind(id).bind(sha).execute(&db).await?;
         }
         let req = |worker: &str, builtin: bool| ClaimRequest {
             worker: worker.into(),

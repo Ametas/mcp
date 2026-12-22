@@ -136,7 +136,7 @@ export function checkCardHtml(kind, capacity, names, savedIn, editsIn) {
     ? `<div class="check-limits">
         <label class="field"><span class="label">Максимум раундов</span><input name="max_rounds" type="number" min="0" max="20" required value="${esc(draft.body.max_rounds ?? "")}"></label>
         <label class="field"><span class="label">Тайм-аут, мин</span><input name="timeout_min" type="number" min="1" max="1440" required value="${esc(draft.body.timeout_min ?? "")}"></label>
-        <label class="field"><span class="label">Максимум шагов</span><input name="max_steps" type="number" min="5" max="100" required value="${esc(draft.body.max_steps ?? "")}"></label>
+        <label class="field" data-builtin-only${builtin ? "" : " hidden"}><span class="label">Максимум шагов</span><input name="max_steps" type="number" min="5" max="100" required value="${esc(draft.body.max_steps ?? "")}"></label>
         <label class="field"><span class="label">Глубина размышлений</span>
           <select name="effort">${[["", "По умолчанию модели"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"]]
             .map(([v, l]) => `<option value="${v}"${(draft.body.effort || "") === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></label>

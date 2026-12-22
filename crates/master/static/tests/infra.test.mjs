@@ -185,8 +185,11 @@ test("review settings card shows only the fields of the chosen mode", async () =
   assert.match(builtin, /data-check-engine="review"/);
   assert.match(builtin, /Читает код без контейнера/);
   assert.equal((builtin.match(/data-open-only hidden/g) || []).length, 2);
+  assert.equal(builtin.indexOf("data-builtin-only hidden"), -1);
   const open = checkCardHtml("review", capacity, ["rev"], { ...base, engine: "opencode" }, null);
   assert.match(open, /Полный агент, занимает память ниже на каждое ревью/);
   assert.equal(open.indexOf("data-open-only hidden"), -1);
   assert.match(open, /name="memory_mb"/);
+  assert.equal((open.match(/data-builtin-only hidden/g) || []).length, 1);
+  assert.match(open, /data-builtin-only hidden><span class="label">Максимум шагов/);
 });
